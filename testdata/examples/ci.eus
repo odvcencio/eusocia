@@ -1,0 +1,28 @@
+swarm "ci" {
+  matrix {
+    os = ["linux", "macos"]
+    runner = ["ubuntu-latest", "macos-latest"]
+  }
+
+  container {
+    image = "golang:1.26"
+  }
+
+  cache {
+    key = "go-build-cache"
+    paths = [".cache/go-build"]
+  }
+
+  stage "tests" {
+    exec "test" {
+      argv = ["go", "test", "./..."]
+    }
+  }
+
+  exec "release" {
+    after tests
+    when = publish
+    env = { RELEASE_TOKEN = secret("RELEASE_TOKEN") }
+    argv = ["./ci/publish.sh", artifacts.linux_amd64]
+  }
+}

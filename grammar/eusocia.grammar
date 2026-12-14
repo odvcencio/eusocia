@@ -1,0 +1,58 @@
+grammar eusocia
+extras = [ /\s+/, line_comment ]
+word = identifier
+rule source = repeat(item)
+rule item = choice(use_decl, target_decl, param_decl, let_decl, defaults_decl, template_decl, fn_decl, for_decl, after_clause, retry_clause, ident_or_attr_stmt, loop_stmt)
+rule use_decl = seq("use", field("source", qualified_name), optional(seq("as", field("alias", identifier))))
+rule target_decl = seq("target", field("name", choice(identifier, string)))
+rule param_decl = seq("param", typed_param, optional(seq("=", field("value", pipe_or_expr))))
+rule typed_param = seq(field("name", identifier), ":", field("type", type_expr))
+rule type_expr = seq(field("name", qualified_name), optional(seq("<", type_expr, repeat(seq(",", type_expr)), ">")))
+rule let_decl = seq("let", field("name", identifier), optional(seq(":", field("type", type_expr))), "=", field("value", pipe_or_expr))
+rule defaults_decl = seq("defaults", optional(field("kind", choice(string, identifier))), block_body)
+rule template_decl = seq("template", field("name", identifier), "(", optional(param_list), ")", block_body)
+rule param_list = seq(typed_param, repeat(seq(",", typed_param)))
+rule fn_decl = seq("fn", field("name", identifier), "(", optional(param_list), ")", "->", field("return_type", type_expr), "=", field("value", pipe_or_expr))
+rule for_decl = seq("for", field("item", identifier), "in", field("source", value_expr), block_body)
+rule after_clause = seq("after", field("dependencies", seq(identifier, repeat(seq(",", identifier)))))
+rule retry_clause = seq("retry", field("attempts", integer), optional(seq("backoff", field("backoff", duration), optional(seq("fallback", field("fallback", call_or_ref))))))
+rule call_or_ref = seq(field("name", qualified_name), optional(field("arguments", args_parens)))
+rule ident_or_attr_stmt = seq(field("head", qualified_name), choice(attribute_tail, invocation_pipe_tail))
+rule attribute_tail = seq("=", field("value", pipe_or_expr))
+rule invocation_pipe_tail = seq(optional(field("label", string)), optional(field("arguments", args_parens)), optional(field("body", block_body)), repeat(seq("|>", pipe_rhs)))
+rule loop_stmt = seq(loop_expr, repeat(seq("|>", pipe_rhs)))
+rule pipe_or_expr = choice(pipe_expr, value_expr)
+rule pipe_expr = seq(pipe_atom, repeat1(seq("|>", pipe_rhs)))
+rule pipe_rhs = choice(fan_out, pipe_atom)
+rule fan_out = seq("[", pipe_atom, repeat(seq(",", pipe_atom)), optional(","), "]")
+rule pipe_atom = choice(loop_expr, invocation_or_ref)
+rule invocation_or_ref = seq(field("name", qualified_name), optional(field("label", string)), optional(field("arguments", args_parens)), optional(field("body", block_body)))
+rule loop_expr = seq("loop", optional(field("label", string)), optional(field("arguments", args_parens)), block_body, "until", field("condition", value_expr))
+rule value_expr = or_expr
+rule or_expr = choice(prec.left(1, seq(or_expr, "||", and_expr)), and_expr)
+rule and_expr = choice(prec.left(2, seq(and_expr, "&&", eq_expr)), eq_expr)
+rule eq_expr = choice(prec.left(3, seq(eq_expr, choice("==", "!="), cmp_expr)), cmp_expr)
+rule cmp_expr = choice(prec.left(4, seq(cmp_expr, choice("<", "<=", ">", ">="), unary_expr)), unary_expr)
+rule unary_expr = choice(seq("!", unary_expr), primary_expr)
+rule primary_expr = choice(literal, list_expr, record_expr, parenthesized_expr, call_or_ref)
+rule args_parens = seq("(", optional(seq(argument, repeat(seq(",", argument)), optional(","))), ")")
+rule argument = choice(named_argument, value_expr)
+rule named_argument = seq(field("name", identifier), "=", field("value", value_expr))
+rule list_expr = seq("[", optional(seq(value_expr, repeat(seq(",", value_expr)), optional(","))), "]")
+rule record_expr = seq("{", optional(seq(record_entry, repeat(seq(",", record_entry)), optional(","))), "}")
+rule record_entry = seq(field("key", choice(identifier, string)), "=", field("value", value_expr))
+rule parenthesized_expr = seq("(", value_expr, ")")
+rule block_body = seq("{", repeat(item), "}")
+rule qualified_name = seq(identifier, repeat(seq(".", identifier)))
+rule literal = choice(multiline_string, string, raw_command, boolean, "null", decimal, duration, byte_size, money, integer)
+rule boolean = choice("true", "false")
+rule identifier = /[A-Za-z_][A-Za-z0-9_]*(-[A-Za-z0-9_]+)*/
+rule integer = /-?(0|[1-9][0-9]*)/
+rule decimal = /-?(0|[1-9][0-9]*)(\.[0-9]+)([eE][+-]?[0-9]+)?/
+rule duration = /[0-9]+(ns|us|ms|s|m|h|d)/
+rule byte_size = /[0-9]+(Ki|Mi|Gi|Ti|KB|MB|GB|TB)/
+rule money = /\$[0-9]+(\.[0-9]+)?/
+rule multiline_string = token(/"""([^"\\]|\\.|"[^"\\]|""[^"\\])*"""/)
+rule string = token(/"([^"\\]|\\.)*"/)
+rule raw_command = token(/`[^`]*`/)
+rule line_comment = token(choice(seq("#", /[^\r\n]*/), seq("//", /[^\r\n]*/)))

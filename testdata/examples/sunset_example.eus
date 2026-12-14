@@ -1,0 +1,14 @@
+lifecycle {
+  version = "2025.01"
+  status = "sunset"
+  replaced_by = "ci.eus"
+  reason = "Superseded by v2 CI"
+  retention {
+    keep_detailed_runs = 5
+    keep_detailed_for = 7d
+    rollup_by = "env"
+    archive_source = "compressed"
+  }
+}
+
+shell "legacy" { command = `echo legacy` }

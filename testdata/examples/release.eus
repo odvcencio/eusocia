@@ -1,0 +1,37 @@
+lifecycle {
+  version = "2026.12"
+  status = "active"
+  sunset_after = 90d
+  retention {
+    keep_detailed_runs = 20
+    keep_detailed_for = 30d
+    rollup_by = "env"
+    archive_source = "hash"
+  }
+}
+
+telemetry {
+  capture_environment = true
+  capture_step_timings = true
+  capture_costs = true
+  slow_step_warn = 30s
+  tags = { team = "platform" }
+}
+
+swarm "release" {
+  scatter "fanout"(max = 8, from = scope.slices) {
+    stage "build" {
+      exec "build" {
+        argv = ["go", "build", "./..."]
+      }
+    }
+
+    gate "checks" {
+      command = `go test ./...`
+    }
+
+    approve "ship" {
+      when = checks.ok
+    }
+  }
+}

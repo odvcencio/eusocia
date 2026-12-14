@@ -1,0 +1,38 @@
+# Perf swarm: decode, dispatch and execmode workers under quality gates.
+swarm "perf" {
+  defaults "worker" {
+    timeout = 30m
+    budget = $0.50
+  }
+
+  worker_defaults {
+    model = "decode-large"
+    timeout = 30m
+  }
+
+  quality_gates {
+    min_score = 0.95
+    require_tests = true
+  }
+
+  worker "decode" {
+    command = `go test ./...`
+    notes = """Decode workers run the perf profile.
+They emit timings for every step."""
+  }
+
+  worker "dispatch" {
+    command = `go test ./internal/...`
+  }
+
+  worker "execmode" {
+    command = `go test ./grammar/...`
+  }
+
+  stage "perf" {
+    after decode, dispatch, execmode
+    exec "bench" {
+      argv = ["go", "test", "./..."]
+    }
+  }
+}

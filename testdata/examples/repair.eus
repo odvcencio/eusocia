@@ -1,0 +1,20 @@
+swarm "repair" {
+  race "proposals" {
+    worker "alpha" {
+      model = "primary"
+      retry 2 backoff 5s fallback model("backup")
+    }
+
+    worker "beta" {
+      model = "candidate"
+      retry 3
+    }
+  }
+
+  loop "converge"(max = 3, seed = baseline.report) {
+    stage "converge" {
+      command = `go test ./...`
+      retry 2 backoff 5s fallback model("backup")
+    }
+  } until state.ok
+}

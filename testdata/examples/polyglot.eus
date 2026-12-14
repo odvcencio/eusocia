@@ -1,0 +1,27 @@
+use rust
+use py
+use bun
+
+pipeline "eval-and-fix" {
+  rust.cargo "build_kernel" {
+    package = "sim-core"
+    profile = "release"
+    outputs = { bin = artifact("target/release/sim-core") }
+  }
+    |> py.uv "benchmark" {
+         script = "eval/bench.py"
+         python = "3.13"
+         input = build_kernel.bin
+         outputs = { metrics = artifact("out/metrics.parquet") }
+       }
+    |> [
+         bun.run "report" {
+           argv = ["tools/render_report.ts", benchmark.metrics]
+         },
+         verify "perf_gate" {
+           input = benchmark.metrics
+           argv = ["uv", "run", "eval/check_regression.py", benchmark.metrics]
+         }
+       ]
+    |> join "summary" {}
+}

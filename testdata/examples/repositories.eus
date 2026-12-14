@@ -1,0 +1,19 @@
+param owner: string = "m31labs"
+param repos: list = ["eusocia", "gotreesitter"]
+
+fn ready(repo: string) -> bool = repo != ""
+
+template each(repo: string) {
+  stage "audit" {
+    exec "audit" {
+      argv = ["go", "test", "./..."]
+      working_dir = repo
+    }
+  }
+}
+
+for repo in repos {
+  stage "check" {
+    working_dir = repo
+  }
+}
