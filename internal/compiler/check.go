@@ -13,7 +13,7 @@ import (
 // Compile statically compiles a parsed AST file to IR: it binds
 // dialects and schemas, lowers the AST to the canonical IR graph, and
 // validates the result. Diagnostics from all three phases are returned
-// (deduplicated by code and message); the IR is returned on a
+// (deduplicated by code, severity, message, and span); the IR is returned on a
 // best-effort basis even when errors are reported. Compilation never
 // executes user code.
 func Compile(file *ast.File, opts Options) (*eusocia.IR, []eusocia.Diagnostic) {
@@ -40,10 +40,27 @@ func Compile(file *ast.File, opts Options) (*eusocia.IR, []eusocia.Diagnostic) {
 }
 
 func dedupeDiags(in []eusocia.Diagnostic) []eusocia.Diagnostic {
-	seen := make(map[string]bool)
+	type diagKey struct {
+		code      string
+		severity  eusocia.Severity
+		message   string
+		startLine uint32
+		startCol  uint32
+		endLine   uint32
+		endCol    uint32
+	}
+	seen := make(map[diagKey]bool)
 	out := make([]eusocia.Diagnostic, 0, len(in))
 	for _, d := range in {
-		key := d.Code + "\x00" + d.Message
+		key := diagKey{
+			code:      d.Code,
+			severity:  d.Severity,
+			message:   d.Message,
+			startLine: d.Primary.StartLine,
+			startCol:  d.Primary.StartCol,
+			endLine:   d.Primary.EndLine,
+			endCol:    d.Primary.EndCol,
+		}
 		if seen[key] {
 			continue
 		}

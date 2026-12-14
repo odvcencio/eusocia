@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -216,6 +217,11 @@ func (s *Store) CreateRun(meta RunMeta) (*RunLog, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, err := os.Stat(filepath.Join(dir, "journal.jsonl")); err == nil {
+		return nil, fmt.Errorf("journal: run %s already exists: journal.jsonl present", runID)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("journal: stat journal for run %s: %w", runID, err)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("journal: create run dir %s: %w", runID, err)
 	}
@@ -273,22 +279,44 @@ func (s *Store) OpenRun(runID string) (*RunLog, RunState, error) {
 		return nil, RunState{}, err
 	}
 	jpath := filepath.Join(dir, "journal.jsonl")
-	state, seq, err := replayJournalFile(jpath)
+	state, seq, validEnd, err := replayJournalFile(jpath)
 	if err != nil {
 		return nil, RunState{}, fmt.Errorf("journal: open run %s: %w", runID, err)
 	}
 	if state.RunID == "" {
 		state.RunID = runID
 	}
+	info, err := os.Stat(jpath)
+	if err != nil {
+		return nil, RunState{}, fmt.Errorf("journal: stat journal for run %s: %w", runID, err)
+	}
+	if validEnd < info.Size() {
+		// Torn trailing bytes from a hard crash: truncate to the last
+		// valid newline-terminated line and sync before any future
+		// append reuses this handle, so appends never glue onto it.
+		jf, err := os.OpenFile(jpath, os.O_WRONLY, 0o644)
+		if err != nil {
+			return nil, RunState{}, fmt.Errorf("journal: open journal for torn-tail truncation run %s: %w", runID, err)
+		}
+		if err := jf.Truncate(validEnd); err != nil {
+			_ = jf.Close()
+			return nil, RunState{}, fmt.Errorf("journal: truncate torn tail for run %s: %w", runID, err)
+		}
+		if err := jf.Sync(); err != nil {
+			_ = jf.Close()
+			return nil, RunState{}, fmt.Errorf("journal: sync torn-tail truncation for run %s: %w", runID, err)
+		}
+		if err := jf.Close(); err != nil {
+			return nil, RunState{}, fmt.Errorf("journal: close journal for run %s: %w", runID, err)
+		}
+	}
 	rl := &RunLog{
 		dir:         dir,
 		journalPath: jpath,
 		statePath:   filepath.Join(dir, "state.json"),
 		nextSeq:     seq,
+		lastSize:    validEnd,
 		state:       state,
-	}
-	if info, err := os.Stat(jpath); err == nil {
-		rl.lastSize = info.Size()
 	}
 	return rl, cloneRunState(state), nil
 }
@@ -567,14 +595,43 @@ func (l *RunLog) RecordRunCompleted(status string, totalCostMicros int64) error 
 
 func (l *RunLog) syncExternalLocked() {
 	info, err := os.Stat(l.journalPath)
-	if err == nil && info.Size() > l.lastSize {
-		state, seq, rerr := replayJournalFile(l.journalPath)
+	if err != nil || info.Size() == l.lastSize {
+		return
+	}
+	if info.Size() < l.lastSize {
+		// File shrank (e.g. torn-tail truncation by another handle or an
+		// external rewrite): the tail offset is stale, so fall back to a
+		// full replay.
+		state, seq, validEnd, rerr := replayJournalFile(l.journalPath)
 		if rerr == nil {
 			l.state = state
 			l.nextSeq = seq
-			l.lastSize = info.Size()
+			l.lastSize = validEnd
 		}
+		return
 	}
+	// Incremental path: read only bytes appended since lastSize instead of
+	// replaying the entire journal on every PollControl tick.
+	f, err := os.Open(l.journalPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if _, err := f.Seek(l.lastSize, io.SeekStart); err != nil {
+		return
+	}
+	chunks, err := readJournalChunks(f, l.lastSize)
+	if err != nil {
+		return
+	}
+	work := cloneRunState(l.state)
+	validEnd, seq, err := applyJournalChunks(chunks, &work, l.nextSeq)
+	if err != nil {
+		return
+	}
+	l.state = work
+	l.nextSeq = seq
+	l.lastSize = validEnd
 }
 
 func (l *RunLog) appendEvent(ev Event) error {
@@ -582,6 +639,27 @@ func (l *RunLog) appendEvent(ev Event) error {
 	defer l.mu.Unlock()
 
 	l.syncExternalLocked()
+	if info, err := os.Stat(l.journalPath); err == nil && info.Size() > l.lastSize {
+		// Unapplied tail bytes remain after sync (a torn write from a
+		// crashed external writer). Drop them before appending so this
+		// write never glues onto partial bytes. OpenRun performs the
+		// same truncation for freshly opened handles.
+		tf, err := os.OpenFile(l.journalPath, os.O_WRONLY, 0o644)
+		if err != nil {
+			return fmt.Errorf("journal: open journal to drop torn tail %s: %w", l.journalPath, err)
+		}
+		if err := tf.Truncate(l.lastSize); err != nil {
+			_ = tf.Close()
+			return fmt.Errorf("journal: truncate torn tail %s: %w", l.journalPath, err)
+		}
+		if err := tf.Sync(); err != nil {
+			_ = tf.Close()
+			return fmt.Errorf("journal: sync torn tail truncation %s: %w", l.journalPath, err)
+		}
+		if err := tf.Close(); err != nil {
+			return fmt.Errorf("journal: close journal %s: %w", l.journalPath, err)
+		}
+	}
 
 	if ev.At == "" {
 		ev.At = time.Now().UTC().Format(time.RFC3339Nano)
@@ -636,6 +714,11 @@ func (l *RunLog) writeStateLocked() error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("journal: write state tmp: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("journal: sync state tmp: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("journal: close state tmp: %w", err)
@@ -651,12 +734,17 @@ func (l *RunLog) writeStateLocked() error {
 	return nil
 }
 
-func replayJournalFile(path string) (RunState, uint64, error) {
+func replayJournalFile(path string) (RunState, uint64, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return RunState{}, 0, err
+		return RunState{}, 0, 0, err
 	}
 	defer f.Close()
+
+	chunks, err := readJournalChunks(f, 0)
+	if err != nil {
+		return RunState{}, 0, 0, err
+	}
 
 	state := RunState{
 		Completed: make(map[string]CompletedNode),
@@ -664,31 +752,100 @@ func replayJournalFile(path string) (RunState, uint64, error) {
 		Approvals: make(map[string]ApprovalRecord),
 		Signals:   make(map[string]SignalRecord),
 	}
-	var maxSeq uint64
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	validEnd, maxSeq, err := applyJournalChunks(chunks, &state, 0)
+	if err != nil {
+		return RunState{}, 0, validEnd, fmt.Errorf("journal: replay %s: %w", path, err)
+	}
+	if state.RunID == "" && maxSeq == 0 {
+		return RunState{}, 0, validEnd, fmt.Errorf("empty journal %s", path)
+	}
+	return state, maxSeq, validEnd, nil
+}
+
+// journalChunk is one physical line (with its terminating newline, if any)
+// read from journal.jsonl, together with its absolute byte offsets.
+type journalChunk struct {
+	start int64
+	end   int64
+	hasNL bool
+	raw   []byte
+}
+
+// readJournalChunks reads newline-delimited chunks from r starting at the
+// absolute file offset start. The final chunk may lack a trailing newline
+// when the writer stopped mid-line.
+func readJournalChunks(r io.Reader, start int64) ([]journalChunk, error) {
+	br := bufio.NewReader(r)
+	var chunks []journalChunk
+	offset := start
+	for {
+		raw, err := br.ReadBytes('\n')
+		if len(raw) > 0 {
+			chunks = append(chunks, journalChunk{
+				start: offset,
+				end:   offset + int64(len(raw)),
+				hasNL: raw[len(raw)-1] == '\n',
+				raw:   raw,
+			})
+			offset += int64(len(raw))
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return chunks, nil
+}
+
+// applyJournalChunks applies chunks to st in order and returns the byte
+// offset just after the last valid newline-terminated line (validEnd),
+// along with the highest sequence seen. A malformed final non-empty line
+// is treated as a torn write left by a hard crash: it is not applied, does
+// not advance validEnd, and is not an error. A malformed non-final line is
+// corruption and returns an error; callers should discard the working
+// state in that case.
+func applyJournalChunks(chunks []journalChunk, st *RunState, maxSeq uint64) (int64, uint64, error) {
+	var validEnd int64
+	if len(chunks) > 0 {
+		validEnd = chunks[0].start
+	}
+	lastNonEmpty := -1
+	for i, ch := range chunks {
+		if strings.TrimSpace(string(ch.raw)) != "" {
+			lastNonEmpty = i
+		}
+	}
+	for i, ch := range chunks {
+		line := strings.TrimSpace(string(ch.raw))
 		if line == "" {
+			if ch.hasNL {
+				validEnd = ch.end
+			}
 			continue
+		}
+		if !ch.hasNL {
+			// Unterminated trailing bytes are an incomplete write: the
+			// newline is the commit terminator for a journal line, so
+			// do not apply or advance past them.
+			break
 		}
 		var ev Event
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			// Ignore a torn trailing line after a hard crash; fail only on unreadable IO.
-			continue
+			if i == lastNonEmpty {
+				// Torn trailing line at EOF.
+				break
+			}
+			return validEnd, maxSeq, fmt.Errorf("journal: corrupt event at byte %d: %w", ch.start, err)
 		}
 		if ev.Seq > maxSeq {
 			maxSeq = ev.Seq
 		}
-		applyEvent(&state, ev)
+		applyEvent(st, ev)
+		validEnd = ch.end
 	}
-	if err := scanner.Err(); err != nil {
-		return RunState{}, 0, err
-	}
-	if state.RunID == "" && maxSeq == 0 {
-		return RunState{}, 0, fmt.Errorf("empty journal %s", path)
-	}
-	return state, maxSeq, nil
+	return validEnd, maxSeq, nil
 }
 
 func applyEvent(st *RunState, ev Event) {
@@ -721,6 +878,11 @@ func applyEvent(st *RunState, ev Event) {
 		var step eusocia.StepDiagnostic
 		if ev.Step != nil {
 			step = *ev.Step
+		}
+		// Re-completing a node replaces its previous cost contribution
+		// instead of double-counting it in TotalCostMicros.
+		if prev, ok := st.Completed[ev.NodeID]; ok {
+			st.TotalCostMicros -= prev.CostMicros
 		}
 		st.Completed[ev.NodeID] = CompletedNode{
 			NodeID:      ev.NodeID,

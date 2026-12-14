@@ -118,12 +118,42 @@ type QueryResult struct {
 // at 1), generates a RunID when empty, fills in the environment
 // fingerprint when empty, writes the detailed run JSON atomically and
 // updates index.json. It returns the stored diagnostic.
+func validateAndNormalizeRunDiagnostic(diag *eusocia.RunDiagnostic) error {
+	if diag.TotalCostMicrosUSD < 0 {
+		return fmt.Errorf("history: negative total_cost_micros_usd %d", diag.TotalCostMicrosUSD)
+	}
+	if diag.TotalDurationMS < 0 {
+		return fmt.Errorf("history: negative total_duration_ms %d", diag.TotalDurationMS)
+	}
+	var stepCostSum int64
+	for _, st := range diag.Steps {
+		if st.CostMicrosUSD < 0 {
+			return fmt.Errorf("history: negative step cost_micros_usd %d on step %q", st.CostMicrosUSD, st.NodeID)
+		}
+		if st.DurationMS < 0 {
+			return fmt.Errorf("history: negative step duration_ms %d on step %q", st.DurationMS, st.NodeID)
+		}
+		stepCostSum += st.CostMicrosUSD
+	}
+	if diag.TotalCostMicrosUSD == 0 && stepCostSum > 0 {
+		diag.TotalCostMicrosUSD = stepCostSum
+	}
+	return nil
+}
+
 func (s *Store) RecordRun(diag eusocia.RunDiagnostic) (eusocia.RunDiagnostic, error) {
 	if s == nil {
 		return eusocia.RunDiagnostic{}, fmt.Errorf("history: nil store")
 	}
 	if strings.TrimSpace(diag.PipelineID) == "" {
 		return eusocia.RunDiagnostic{}, fmt.Errorf("history: RecordRun requires a pipeline_id")
+	}
+	if err := validateAndNormalizeRunDiagnostic(&diag); err != nil {
+		return eusocia.RunDiagnostic{}, err
+	}
+
+	if err := validateAndNormalizeRunDiagnostic(&diag); err != nil {
+		return eusocia.RunDiagnostic{}, err
 	}
 
 	s.mu.Lock()

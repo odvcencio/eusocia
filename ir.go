@@ -25,6 +25,7 @@ const (
 	RegionScatter  RegionKind = "scatter"
 	RegionRace     RegionKind = "race"
 	RegionLoop     RegionKind = "loop"
+	RegionSeq      RegionKind = "seq"
 )
 
 // EdgeKind is the kind of an Edge.
@@ -206,7 +207,9 @@ type Effect string
 // Metadata.SourceDigest are excluded, so formatting, comments, and
 // whitespace never change the hash, and unordered collections (dialects,
 // inputs, nodes, edges, config attributes, claims, effects, maps, ...) are
-// sorted deterministically before hashing. The receiver is not mutated.
+// sorted deterministically before hashing. The exception is RegionSeq
+// regions, whose node and child order is sequential and therefore
+// semantic and preserved. The receiver is not mutated.
 func (ir *IR) SemanticHash() (string, error) {
 	if ir == nil {
 		return "", fmt.Errorf("eusocia: semantic hash: nil IR")
@@ -320,7 +323,12 @@ func cloneSemanticRegion(r Region) Region {
 		for _, n := range r.Nodes {
 			nodes = append(nodes, cloneSemanticNode(n))
 		}
-		out.Nodes = sortSemanticByJSON(nodes)
+		if r.Kind == RegionSeq {
+			// Sequential order is semantic: preserve node order.
+			out.Nodes = nodes
+		} else {
+			out.Nodes = sortSemanticByJSON(nodes)
+		}
 	}
 	if len(r.Edges) > 0 {
 		edges := make([]Edge, 0, len(r.Edges))
@@ -334,7 +342,12 @@ func cloneSemanticRegion(r Region) Region {
 		for _, ch := range r.Children {
 			children = append(children, cloneSemanticRegion(ch))
 		}
-		out.Children = sortSemanticByJSON(children)
+		if r.Kind == RegionSeq {
+			// Sequential order is semantic: preserve child order.
+			out.Children = children
+		} else {
+			out.Children = sortSemanticByJSON(children)
+		}
 	}
 	if len(r.Exports) > 0 {
 		exports := make([]Output, 0, len(r.Exports))

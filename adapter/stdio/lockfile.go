@@ -43,6 +43,7 @@ func DecodeLockfile(r io.Reader) (eusocia.AdapterLockfile, error) {
 		return eusocia.AdapterLockfile{}, fmt.Errorf("eusocia stdio: decode lockfile: nil reader")
 	}
 	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
 	var lf eusocia.AdapterLockfile
 	if err := dec.Decode(&lf); err != nil {
 		return eusocia.AdapterLockfile{}, fmt.Errorf("eusocia stdio: decode lockfile: %w", err)

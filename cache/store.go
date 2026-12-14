@@ -74,13 +74,41 @@ func (c *ActionCache) actionPath(key string) string {
 	return filepath.Join(c.actionsDir(), clean+".json")
 }
 
-func (c *ActionCache) blobPath(digest string) string {
-	hexPart := strings.TrimPrefix(digest, "sha256:")
-	prefix := "00"
-	if len(hexPart) >= 2 {
-		prefix = hexPart[:2]
+// isValidDigest reports whether digest matches ^sha256:[0-9a-f]{64}$.
+func isValidDigest(digest string) bool {
+	const prefix = "sha256:"
+	if len(digest) != len(prefix)+64 || !strings.HasPrefix(digest, prefix) {
+		return false
 	}
-	return filepath.Join(c.blobsDir(), prefix, hexPart)
+	for _, r := range digest[len(prefix):] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// blobPathChecked validates digest before constructing any path from it,
+// so a traversal digest such as "sha256:../../etc/passwd" can never escape
+// the blob store. It returns an error for any malformed digest.
+func (c *ActionCache) blobPathChecked(digest string) (string, error) {
+	if !isValidDigest(digest) {
+		return "", fmt.Errorf("cache: invalid digest %q", digest)
+	}
+	hexPart := strings.TrimPrefix(digest, "sha256:")
+	prefix := hexPart[:2]
+	return filepath.Join(c.blobsDir(), prefix, hexPart), nil
+}
+
+// blobPath returns the blob path for a valid digest, or "" for an invalid
+// one (the invalid-path signal; callers that can fail should prefer
+// blobPathChecked).
+func (c *ActionCache) blobPath(digest string) string {
+	p, err := c.blobPathChecked(digest)
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 // Get fetches a cached result and verifies any referenced artifact blobs exist cleanly.
@@ -99,6 +127,9 @@ func (c *ActionCache) Get(key string) (CachedResult, bool, error) {
 	if err := json.Unmarshal(data, &res); err != nil {
 		return CachedResult{}, false, fmt.Errorf("cache: decode action %q: %w", key, err)
 	}
+	if res.Key != key {
+		return CachedResult{}, false, nil
+	}
 	for _, art := range res.Artifacts {
 		if !c.verifyBlob(art.Digest) {
 			return CachedResult{}, false, nil
@@ -108,7 +139,10 @@ func (c *ActionCache) Get(key string) (CachedResult, bool, error) {
 }
 
 func (c *ActionCache) verifyBlob(digest string) bool {
-	p := c.blobPath(digest)
+	p, err := c.blobPathChecked(digest)
+	if err != nil {
+		return false
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		return false
@@ -122,6 +156,13 @@ func (c *ActionCache) verifyBlob(digest string) bool {
 }
 
 // Put stores res atomically after ingesting declared outputPaths from workDir into CAS.
+func pathWithinDir(base, target string) bool {
+	if target == base {
+		return true
+	}
+	return strings.HasPrefix(target, base+string(os.PathSeparator))
+}
+
 func (c *ActionCache) Put(key string, res CachedResult, workDir string, outputPaths []string) error {
 	if c == nil || strings.TrimSpace(key) == "" {
 		return fmt.Errorf("cache: key is required")
@@ -130,16 +171,73 @@ func (c *ActionCache) Put(key string, res CachedResult, workDir string, outputPa
 	if res.CreatedAt.IsZero() {
 		res.CreatedAt = time.Now().UTC()
 	}
+
+	var workAbs, resolvedWork string
+	if workDir != "" {
+		a, err := filepath.Abs(workDir)
+		if err != nil {
+			return fmt.Errorf("cache: abs workDir: %w", err)
+		}
+		workAbs = a
+		resolvedWork = a
+		if r, err := filepath.EvalSymlinks(workAbs); err == nil {
+			resolvedWork = r
+		}
+	}
+
 	res.Artifacts = nil
 	for _, p := range outputPaths {
-		rel := filepath.Clean(p)
-		abs := rel
-		if !filepath.IsAbs(abs) && workDir != "" {
-			abs = filepath.Join(workDir, rel)
+		if strings.TrimSpace(p) == "" {
+			return fmt.Errorf("cache: declared output path is required")
+		}
+		clean := filepath.Clean(p)
+		var abs, rel string
+		if filepath.IsAbs(clean) {
+			abs = clean
+			if workAbs != "" {
+				if !pathWithinDir(workAbs, abs) {
+					return fmt.Errorf("cache: output path %q escapes workspace", p)
+				}
+				r, err := filepath.Rel(workAbs, abs)
+				if err != nil {
+					return fmt.Errorf("cache: output path %q escapes workspace: %w", p, err)
+				}
+				rel = r
+			} else {
+				rel = clean
+			}
+		} else {
+			rel = clean
+			if workAbs != "" {
+				abs = filepath.Join(workAbs, clean)
+				if !pathWithinDir(workAbs, abs) {
+					return fmt.Errorf("cache: output path %q escapes workspace", p)
+				}
+			} else {
+				abs = clean
+			}
+		}
+		if rel == "." || rel == "" {
+			return fmt.Errorf("cache: declared output %q is not a file", p)
 		}
 		fi, err := os.Stat(abs)
-		if err != nil || fi.IsDir() {
-			continue
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("cache: declared output %q is missing: %w", p, err)
+			}
+			return fmt.Errorf("cache: stat declared output %q: %w", p, err)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("cache: declared output %q is a directory", p)
+		}
+		if workAbs != "" {
+			resolved, err := filepath.EvalSymlinks(abs)
+			if err != nil {
+				return fmt.Errorf("cache: resolve declared output %q: %w", p, err)
+			}
+			if !pathWithinDir(resolvedWork, resolved) {
+				return fmt.Errorf("cache: output path %q escapes workspace", p)
+			}
 		}
 		digest, err := c.putBlobFile(abs)
 		if err != nil {
@@ -167,15 +265,72 @@ func (c *ActionCache) Restore(res CachedResult, workDir string) error {
 	if err != nil {
 		return fmt.Errorf("cache: abs workDir: %w", err)
 	}
+	if err := os.MkdirAll(baseAbs, 0o755); err != nil {
+		return fmt.Errorf("cache: mkdir workDir: %w", err)
+	}
+	resolvedBase, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return fmt.Errorf("cache: resolve workDir: %w", err)
+	}
 	for _, art := range res.Artifacts {
-		target := filepath.Join(baseAbs, filepath.FromSlash(art.RelPath))
-		if target != baseAbs && !strings.HasPrefix(target, baseAbs+string(os.PathSeparator)) {
+		if strings.TrimSpace(art.RelPath) == "" {
+			return fmt.Errorf("cache: output path is required")
+		}
+		blobPath, err := c.blobPathChecked(art.Digest)
+		if err != nil {
+			return err
+		}
+		relPath := filepath.FromSlash(art.RelPath)
+		if filepath.IsAbs(relPath) {
 			return fmt.Errorf("cache: output path %q escapes workspace", art.RelPath)
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		target := filepath.Join(baseAbs, relPath)
+		if target == baseAbs || !pathWithinDir(baseAbs, target) {
+			return fmt.Errorf("cache: output path %q escapes workspace", art.RelPath)
+		}
+		parent := filepath.Dir(target)
+		// Refuse a symlinked ancestor that resolves outside workDir
+		// before creating anything through it: find the deepest
+		// existing ancestor of the parent directory and resolve it.
+		ancestor := parent
+		for {
+			if _, err := os.Lstat(ancestor); err == nil {
+				break
+			}
+			up := filepath.Dir(ancestor)
+			if up == ancestor {
+				break
+			}
+			ancestor = up
+		}
+		resolvedAncestor, err := filepath.EvalSymlinks(ancestor)
+		if err != nil {
+			return fmt.Errorf("cache: resolve output parent for %q: %w", art.RelPath, err)
+		}
+		if !pathWithinDir(resolvedBase, resolvedAncestor) {
+			return fmt.Errorf("cache: output path %q escapes workspace", art.RelPath)
+		}
+		if err := os.MkdirAll(parent, 0o755); err != nil {
 			return fmt.Errorf("cache: mkdir output: %w", err)
 		}
-		raw, err := os.ReadFile(c.blobPath(art.Digest))
+		resolvedParent, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return fmt.Errorf("cache: resolve output parent for %q: %w", art.RelPath, err)
+		}
+		if !pathWithinDir(resolvedBase, resolvedParent) {
+			return fmt.Errorf("cache: output path %q escapes workspace", art.RelPath)
+		}
+		if fi, err := os.Lstat(target); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("cache: output path %q is a symlink", art.RelPath)
+			}
+			if fi.IsDir() {
+				return fmt.Errorf("cache: output path %q is a directory", art.RelPath)
+			}
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("cache: stat output %q: %w", art.RelPath, err)
+		}
+		raw, err := os.ReadFile(blobPath)
 		if err != nil {
 			return fmt.Errorf("cache: read blob %s: %w", art.Digest, err)
 		}
@@ -259,7 +414,10 @@ func (c *ActionCache) putBlobFile(path string) (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
-	dst := c.blobPath(digest)
+	dst, err := c.blobPathChecked(digest)
+	if err != nil {
+		return "", err
+	}
 	if _, err := os.Stat(dst); err == nil {
 		return digest, nil
 	}

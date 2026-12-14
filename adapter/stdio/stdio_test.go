@@ -891,3 +891,25 @@ func TestServeStdioInProcess(t *testing.T) {
 		t.Fatal("ServeStdio(nil handler): want error, got nil")
 	}
 }
+
+func TestManifestValidationAndUnknownFieldRejection(t *testing.T) {
+	if _, err := stdio.DecodeManifest(strings.NewReader(`{"version":"eusocia.adapter/v1","name":"a","unknown":1}`)); err == nil {
+		t.Fatal("expected unknown manifest field to be rejected")
+	}
+	if _, err := stdio.DecodeLockfile(strings.NewReader(`{"version":"eusocia.lock/v1","extra":1}`)); err == nil {
+		t.Fatal("expected unknown lockfile field to be rejected")
+	}
+	dup := eusocia.AdapterManifest{
+		Version:        eusocia.AdapterVersion,
+		Name:           "dup",
+		Dialect:        "custom",
+		DialectVersion: "v1",
+		Kinds: []eusocia.AdapterKindManifest{
+			{Name: "task"},
+			{Name: "task"},
+		},
+	}
+	if err := stdio.ValidateManifest(dup); err == nil {
+		t.Fatal("expected duplicate kind in manifest to fail validation")
+	}
+}

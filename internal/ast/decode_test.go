@@ -133,3 +133,19 @@ func TestDecodeInvalidLiterals_EUS1003(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeLabelAndArgsPreserved_AndDepthBounded(t *testing.T) {
+	lang := compileTestLanguage(t)
+	src := "stage \"build\"(x = 1)\n"
+	file, diags := decodeSource(t, lang, "label_args.eus", src)
+	if eusocia.HasErrors(diags) {
+		t.Fatalf("unexpected diagnostics: %+v", diags)
+	}
+	if len(file.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(file.Items))
+	}
+	blk, ok := file.Items[0].(*BlockExpr)
+	if !ok || blk.Label != "build" || len(blk.Args) != 1 {
+		t.Fatalf("item = %#v, want BlockExpr with Label=build and 1 arg", file.Items[0])
+	}
+}

@@ -265,6 +265,90 @@ func TestContractsSemanticHashNilAndNoMutation(t *testing.T) {
 	}
 }
 
+func TestContractsSemanticHashSequentialOrderSensitive(t *testing.T) {
+	makeIR := func(kind RegionKind) *IR {
+		return &IR{
+			Version: IRVersion,
+			Root: Region{
+				ID:   "root",
+				Kind: kind,
+				Nodes: []Node{
+					{ID: "a", Kind: KindRef{Dialect: "core", Name: "run"}},
+					{ID: "b", Kind: KindRef{Dialect: "core", Name: "run"}},
+				},
+				Children: []Region{
+					{ID: "root.x", Kind: RegionStage},
+					{ID: "root.y", Kind: RegionStage},
+				},
+			},
+		}
+	}
+	hash := func(ir *IR) string {
+		t.Helper()
+		h, err := ir.SemanticHash()
+		if err != nil {
+			t.Fatalf("SemanticHash: %v", err)
+		}
+		return h
+	}
+
+	// RegionSeq: node order is semantic, so swapping nodes changes the hash.
+	seq := makeIR(RegionSeq)
+	seqNodesSwapped := makeIR(RegionSeq)
+	seqNodesSwapped.Root.Nodes[0], seqNodesSwapped.Root.Nodes[1] = seqNodesSwapped.Root.Nodes[1], seqNodesSwapped.Root.Nodes[0]
+	if hash(seq) == hash(seqNodesSwapped) {
+		t.Error("RegionSeq node order: swapping nodes did not change SemanticHash, want different")
+	}
+
+	// RegionSeq: child order is semantic, so swapping children changes the hash.
+	seqChildrenSwapped := makeIR(RegionSeq)
+	seqChildrenSwapped.Root.Children[0], seqChildrenSwapped.Root.Children[1] = seqChildrenSwapped.Root.Children[1], seqChildrenSwapped.Root.Children[0]
+	if hash(seq) == hash(seqChildrenSwapped) {
+		t.Error("RegionSeq child order: swapping children did not change SemanticHash, want different")
+	}
+
+	// Identical RegionSeq IRs hash identically.
+	if hash(seq) != hash(makeIR(RegionSeq)) {
+		t.Error("identical RegionSeq IRs: SemanticHash differs")
+	}
+
+	// Non-RegionSeq regions keep sorting: node and child order there is
+	// not semantic, so swapping either leaves the hash unchanged.
+	graph := makeIR(RegionGraph)
+	graphSwapped := makeIR(RegionGraph)
+	graphSwapped.Root.Nodes[0], graphSwapped.Root.Nodes[1] = graphSwapped.Root.Nodes[1], graphSwapped.Root.Nodes[0]
+	graphSwapped.Root.Children[0], graphSwapped.Root.Children[1] = graphSwapped.Root.Children[1], graphSwapped.Root.Children[0]
+	if hash(graph) != hash(graphSwapped) {
+		t.Error("RegionGraph node/child order: swapping did not preserve SemanticHash, want same")
+	}
+
+	// A RegionSeq nested inside a graph region is still order-sensitive:
+	// the parent sorts its children, but the seq child's nodes keep order.
+	nested := func() *IR {
+		return &IR{
+			Version: IRVersion,
+			Root: Region{
+				ID:   "root",
+				Kind: RegionGraph,
+				Children: []Region{{
+					ID:   "root.seq",
+					Kind: RegionSeq,
+					Nodes: []Node{
+						{ID: "a", Kind: KindRef{Dialect: "core", Name: "run"}},
+						{ID: "b", Kind: KindRef{Dialect: "core", Name: "run"}},
+					},
+				}},
+			},
+		}
+	}
+	nestedSwapped := nested()
+	nodes := nestedSwapped.Root.Children[0].Nodes
+	nodes[0], nodes[1] = nodes[1], nodes[0]
+	if hash(nested()) == hash(nestedSwapped) {
+		t.Error("nested RegionSeq node order: swapping nodes did not change SemanticHash, want different")
+	}
+}
+
 func TestContractsParseMoneyUSD(t *testing.T) {
 	tests := []struct {
 		name       string

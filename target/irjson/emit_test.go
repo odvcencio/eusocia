@@ -684,3 +684,34 @@ func TestRoundTripPreservesControlsAndValues(t *testing.T) {
 		t.Fatalf("decoded retries default = %+v, want int 2", decoded.Inputs[1].Default)
 	}
 }
+
+func TestLower_IsolatesSubsequentIRMutations(t *testing.T) {
+	ir := &eusocia.IR{
+		Version:  eusocia.IRVersion,
+		Dialects: []eusocia.DialectRef{{Name: "core", Version: "v1"}},
+		Metadata: eusocia.Metadata{Name: "orig"},
+		Root:     stageRegion("s1"),
+	}
+	tgt := irjson.NewTarget()
+	em := irjson.NewEmitter()
+	plan, diags := tgt.Lower(ir, eusocia.LowerOptions{})
+	if eusocia.HasErrors(diags) {
+		t.Fatalf("Lower diags: %+v", diags)
+	}
+	beforeHash := plan.SemanticHash()
+	ir.Metadata.Name = "mutated-after-lower"
+	var buf bytes.Buffer
+	if err := em.Emit(plan, &buf); err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	decoded, err := irjson.Decode(&buf)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if decoded.Metadata.Name != "orig" {
+		t.Fatalf("emitted IR mutated after Lower: name=%q, want orig", decoded.Metadata.Name)
+	}
+	if gotHash, err := decoded.SemanticHash(); err != nil || gotHash != beforeHash {
+		t.Fatalf("decoded SemanticHash = (%q, %v), want %q", gotHash, err, beforeHash)
+	}
+}

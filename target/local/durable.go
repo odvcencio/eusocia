@@ -52,6 +52,11 @@ func (st *execState) noteWait(nodeID, kind, message, signal, wakeAt string) {
 	if st == nil {
 		return
 	}
+	if kind == "manual_pause" {
+		if wn, _, _, _ := st.currentWait(); wn != "" && wn != nodeID {
+			return
+		}
+	}
 	if st.runLog != nil {
 		_ = st.runLog.RecordNodeWaiting(nodeID, kind, message, signal, wakeAt)
 	}
@@ -74,6 +79,76 @@ func (st *execState) currentWait() (nodeID, kind, signal, until string) {
 	return st.waitNodeID, st.waitKind, st.waitSignal, st.waitUntil
 }
 
+// lookupApproval returns an approval decision for node from the live
+// journal state (polled for externally recorded events) unioned with the
+// replay snapshot taken at resume time. Live state takes precedence.
+func (st *execState) lookupApproval(node *eusocia.Node) (journal.ApprovalRecord, bool) {
+	if st == nil || node == nil {
+		return journal.ApprovalRecord{}, false
+	}
+	if st.runLog != nil {
+		st.runLog.PollControl()
+		live := st.runLog.State()
+		if rec, ok := live.Approvals[node.ID]; ok {
+			return rec, true
+		}
+		if node.Label != "" {
+			if rec, ok := live.Approvals[node.Label]; ok {
+				return rec, true
+			}
+		}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if rec, ok := st.replayState.Approvals[node.ID]; ok {
+		return rec, true
+	}
+	if node.Label != "" {
+		if rec, ok := st.replayState.Approvals[node.Label]; ok {
+			return rec, true
+		}
+	}
+	return journal.ApprovalRecord{}, false
+}
+
+// lookupSignal returns a recorded signal from the live journal state
+// unioned with the replay snapshot.
+func (st *execState) lookupSignal(name string) (journal.SignalRecord, bool) {
+	if st == nil {
+		return journal.SignalRecord{}, false
+	}
+	if st.runLog != nil {
+		st.runLog.PollControl()
+		live := st.runLog.State()
+		if sig, ok := live.Signals[name]; ok {
+			return sig, true
+		}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	sig, ok := st.replayState.Signals[name]
+	return sig, ok
+}
+
+// lookupWait returns a persisted wait for nodeID from the live journal
+// state unioned with the replay snapshot.
+func (st *execState) lookupWait(nodeID string) (journal.WaitingNode, bool) {
+	if st == nil {
+		return journal.WaitingNode{}, false
+	}
+	if st.runLog != nil {
+		st.runLog.PollControl()
+		live := st.runLog.State()
+		if wait, ok := live.Waits[nodeID]; ok {
+			return wait, true
+		}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	wait, ok := st.replayState.Waits[nodeID]
+	return wait, ok
+}
+
 func (st *execState) checkControl(ctx context.Context) (string, bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return statusCanceled, true
@@ -84,7 +159,22 @@ func (st *execState) checkControl(ctx context.Context) (string, bool) {
 			return statusCanceled, true
 		}
 		if pauseReq {
-			st.noteWait("__run__", "manual_pause", pauseReason, "", "")
+			// Do not overwrite an active node wait (approve/pause) with the
+			// run-level manual_pause pointer.
+			preserveWait := false
+			if wn, _, _, _ := st.currentWait(); wn != "" && wn != "__run__" {
+				preserveWait = true
+			}
+			if !preserveWait {
+				if live := st.runLog.State(); live.WaitingNodeID != "" && live.WaitingNodeID != "__run__" {
+					preserveWait = true
+				}
+			}
+			if !preserveWait {
+				if wn, _, _, _ := st.currentWait(); wn == "" {
+					st.noteWait("__run__", "manual_pause", pauseReason, "", "")
+				}
+			}
 			return statusWaiting, true
 		}
 	}
@@ -154,12 +244,7 @@ func execApproveNode(node *eusocia.Node, ec evalCtx) nodeResult {
 	st := ec.st
 	msg, _, _ := ec.attrString(node, "message")
 
-	st.mu.Lock()
-	rec, decided := st.replayState.Approvals[node.ID]
-	if !decided && node.Label != "" {
-		rec, decided = st.replayState.Approvals[node.Label]
-	}
-	st.mu.Unlock()
+	rec, decided := st.lookupApproval(node)
 
 	if decided {
 		outputs := map[string]eusocia.Value{
@@ -191,10 +276,7 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 	sigName, _, _ := ec.attrString(node, "signal")
 
 	if strings.TrimSpace(sigName) != "" {
-		st.mu.Lock()
-		sig, received := st.replayState.Signals[sigName]
-		st.mu.Unlock()
-		if received {
+		if sig, received := st.lookupSignal(sigName); received {
 			return nodeResult{
 				status: statusOK,
 				outputs: map[string]eusocia.Value{
@@ -236,8 +318,8 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 		}
 	}
 
+	_, previouslyPaused := st.lookupWait(node.ID)
 	st.mu.Lock()
-	_, previouslyPaused := st.replayState.Waits[node.ID]
 	resuming := st.isResuming
 	st.mu.Unlock()
 	if resuming && previouslyPaused {
@@ -261,9 +343,7 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 func resolvePauseWakeTime(node *eusocia.Node, ec evalCtx) (time.Time, bool, error) {
 	// If this node previously persisted a WakeAt deadline, keep it stable across resumes.
 	if ec.st != nil {
-		ec.st.mu.Lock()
-		prevWait, ok := ec.st.replayState.Waits[node.ID]
-		ec.st.mu.Unlock()
+		prevWait, ok := ec.st.lookupWait(node.ID)
 		if ok && strings.TrimSpace(prevWait.WakeAt) != "" {
 			t, err := parseTimestamp(prevWait.WakeAt)
 			if err != nil {

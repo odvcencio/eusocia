@@ -756,7 +756,13 @@ func (c *compiler) fillMatrix(region *eusocia.Region, effective []attrPair, lowe
 		}
 		if val, ok2 := c.evalStatic(p.value, bctx.env); ok2 && val.Kind == eusocia.ValueMap {
 			count = 1
-			for _, axis := range val.Map {
+			axisNames := make([]string, 0, len(val.Map))
+			for name := range val.Map {
+				axisNames = append(axisNames, name)
+			}
+			sort.Strings(axisNames)
+			for _, name := range axisNames {
+				axis := val.Map[name]
 				if axis.Kind != eusocia.ValueList {
 					computable = false
 					break

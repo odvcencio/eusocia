@@ -33,6 +33,35 @@ const (
 	CostKindUnknown = "Unknown cost"
 )
 
+// maxExplainDepth bounds recursion over Region trees in Explain.
+// Deeper trees are rejected with an explicit error instead of
+// recursing unboundedly (and potentially overflowing the stack).
+const maxExplainDepth = 512
+
+// checkRegionDepth iteratively verifies that no Region in the tree
+// rooted at root is nested deeper than maxExplainDepth.
+func checkRegionDepth(root *eusocia.Region) error {
+	if root == nil {
+		return nil
+	}
+	type frame struct {
+		r     *eusocia.Region
+		depth int
+	}
+	stack := []frame{{r: root, depth: 0}}
+	for len(stack) > 0 {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if f.depth > maxExplainDepth {
+			return fmt.Errorf("maximum nesting depth exceeded")
+		}
+		for i := range f.r.Children {
+			stack = append(stack, frame{r: &f.r.Children[i], depth: f.depth + 1})
+		}
+	}
+	return nil
+}
+
 // Report is a machine-readable explanation of one IR pipeline.
 type Report struct {
 	Pipeline       string               `json:"pipeline"`
@@ -114,6 +143,9 @@ func Explain(ir *eusocia.IR) (Report, error) {
 	if ir == nil {
 		return Report{}, fmt.Errorf("eusocia explain: nil IR")
 	}
+	if err := checkRegionDepth(&ir.Root); err != nil {
+		return Report{}, fmt.Errorf("eusocia explain: %w", err)
+	}
 	hash, err := ir.SemanticHash()
 	if err != nil {
 		return Report{}, fmt.Errorf("eusocia explain: %w", err)
@@ -146,6 +178,9 @@ func Explain(ir *eusocia.IR) (Report, error) {
 		effectSet:        map[string]bool{},
 	}
 	c.walk(&ir.Root, 0)
+	if c.depthExceeded {
+		return Report{}, fmt.Errorf("eusocia explain: maximum nesting depth exceeded")
+	}
 
 	waves, err := c.waves()
 	if err != nil {
@@ -448,11 +483,19 @@ type collector struct {
 	subtreeIDsByName map[string][]string
 	claimSet         map[string]bool
 	effectSet        map[string]bool
+	depthExceeded    bool
 }
 
 // walk records regions (pre-order) and nodes, returning the subtree
 // node count of r.
 func (c *collector) walk(r *eusocia.Region, depth int) int {
+	if r == nil {
+		return 0
+	}
+	if depth > maxExplainDepth {
+		c.depthExceeded = true
+		return 0
+	}
 	idx := len(c.regions)
 	summary := RegionSummary{
 		ID:              r.ID,
@@ -705,9 +748,16 @@ func (c *collector) waves() ([]Wave, error) {
 // sequentially. A region timeout caps the computed value, or stands
 // in for it when nothing inside declares a timeout.
 func regionCriticalPath(r *eusocia.Region) int64 {
+	return regionCriticalPathAt(r, 0)
+}
+
+func regionCriticalPathAt(r *eusocia.Region, depth int) int64 {
+	if r == nil || depth > maxExplainDepth {
+		return 0
+	}
 	local := localCriticalPath(r)
 
-	childRegion := func(i int) int64 { return regionCriticalPath(&r.Children[i]) }
+	childRegion := func(i int) int64 { return regionCriticalPathAt(&r.Children[i], depth+1) }
 
 	var combined int64
 	switch r.Kind {
@@ -877,6 +927,13 @@ func costSummary(ir *eusocia.IR) CostSummary {
 // alternatives), while scatter, matrix and loop bodies multiply by
 // their bound.
 func regionCost(r *eusocia.Region, applyOwn bool) (micros int64, known bool, hasBudget bool) {
+	return regionCostAt(r, applyOwn, 0)
+}
+
+func regionCostAt(r *eusocia.Region, applyOwn bool, depth int) (micros int64, known bool, hasBudget bool) {
+	if r == nil || depth > maxExplainDepth {
+		return 0, false, false
+	}
 	known = true
 	var sum int64
 	for _, n := range r.Nodes {
@@ -889,7 +946,7 @@ func regionCost(r *eusocia.Region, applyOwn bool) (micros int64, known bool, has
 		sum = satAdd(sum, bound)
 	}
 	for i := range r.Children {
-		cm, ck, ch := regionCost(&r.Children[i], true)
+		cm, ck, ch := regionCostAt(&r.Children[i], true, depth+1)
 		hasBudget = hasBudget || ch
 		if !ck {
 			known = false

@@ -254,4 +254,34 @@ func TestCorkscrewSearchCompareQueryAtAndResolutions(t *testing.T) {
 	if len(recs) != 1 || recs[0].FixCommit != "abc123" {
 		t.Fatalf("RecallResolutions = %+v, want FixCommit abc123", recs)
 	}
+
+	if _, err := store.RecordRun(eusocia.RunDiagnostic{
+		PipelineID:         "verify",
+		RunID:              "neg-cost",
+		TotalCostMicrosUSD: -5,
+	}); err == nil {
+		t.Fatal("expected negative TotalCostMicrosUSD to be rejected")
+	}
+
+	// Compacting/sunsetting old runs must also purge them from search results.
+	if _, err := store.Sunset(SunsetOptions{
+		PipelineID: "verify",
+		Reason:     "superseded",
+	}); err != nil {
+		t.Fatalf("Sunset: %v", err)
+	}
+	afterHits, err := store.Search(SearchQuery{
+		PipelineID: "verify",
+		Kind:       "run",
+		Query:      "concurrent writer revision mismatch",
+		Limit:      5,
+	})
+	if err != nil {
+		t.Fatalf("Search after Sunset: %v", err)
+	}
+	for _, h := range afterHits {
+		if h.RunID == "run-v2-1" {
+			t.Fatalf("sunset run %q remained in search index: %+v", h.RunID, afterHits)
+		}
+	}
 }

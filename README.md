@@ -22,6 +22,15 @@ eusocia check pipeline.eus
 eusocia fmt -w pipeline.eus
 eusocia explain pipeline.eus
 eusocia emit --target eusocia-ir-json pipeline.eus
+eusocia run pipeline.eus
+eusocia runs --status running --pipeline release
+eusocia status <run-id>
+eusocia approve <run-id>
+eusocia signal <run-id> <signal-name>
+eusocia pause <run-id>
+eusocia stop <run-id>
+eusocia cancel <run-id>
+eusocia resume <run-id> [pipeline.eus]
 eusocia history --pipeline release
 eusocia sunset --reason "Migrated to v2" --replaced-by v2/release.eus old.eus
 eusocia adapters verify eusocia.adapters.lock

@@ -502,17 +502,44 @@ func sortedEvidenceDigests(m map[string]string) []string {
 	return out
 }
 
+// maxNDJSONLineBytes bounds a single NDJSON line (including its trailing
+// newline when present) so an unterminated stream cannot force unbounded
+// allocation while looking for '\n'.
+const maxNDJSONLineBytes = 16 * 1024 * 1024
+
+// ErrNDJSONLineTooLong reports an NDJSON line exceeding
+// maxNDJSONLineBytes.
+var ErrNDJSONLineTooLong = errors.New("NDJSON line too long")
+
 func readLine(r *bufio.Reader) ([]byte, error) {
-	line, err := r.ReadBytes('\n')
-	// Data plus EOF on the same read is a complete final line; the next
-	// read observes the EOF.
-	if len(line) > 0 {
-		if errors.Is(err, io.EOF) {
-			return line, nil
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(line)+len(frag) > maxNDJSONLineBytes {
+				return nil, fmt.Errorf("%w: exceeds %d-byte (16 MiB) limit", ErrNDJSONLineTooLong, maxNDJSONLineBytes)
+			}
+			line = append(line, frag...)
 		}
-		return line, err
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			// Data plus EOF on the same read is a complete final
+			// line; the next read observes the EOF.
+			if errors.Is(err, io.EOF) {
+				if len(line) > 0 {
+					return line, nil
+				}
+				return nil, err
+			}
+			if len(line) > 0 {
+				return line, err
+			}
+			return nil, err
+		}
+		return line, nil
 	}
-	return nil, err
 }
 
 // envelopeType returns env.Type, inferring it from payload fields when

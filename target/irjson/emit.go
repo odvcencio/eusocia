@@ -91,11 +91,26 @@ func validateIR(ir *eusocia.IR) []eusocia.Diagnostic {
 
 // Lower lowers a validated IR to a Plan holding the IR. The plan's
 // semantic hash is computed from the IR at lowering time.
+//
+// Lower stores a normalized deep copy of ir rather than ir itself, so
+// later caller mutations of ir cannot change the plan's IR and make
+// Encode/Emit diverge from the hash recorded at lowering time.
 func (*IRTarget) Lower(ir *eusocia.IR, _ eusocia.LowerOptions) (eusocia.Plan, []eusocia.Diagnostic) {
 	if diags := validateIR(ir); eusocia.HasErrors(diags) {
 		return nil, diags
 	}
-	hash, err := ir.SemanticHash()
+	copied, err := normalizedCopy(ir)
+	if err != nil {
+		return nil, []eusocia.Diagnostic{
+			{
+				Code:     "EUS0001",
+				Severity: eusocia.SeverityError,
+				Message:  fmt.Sprintf("copy IR: %v", err),
+				Hint:     "provide a valid eusocia IR",
+			},
+		}
+	}
+	hash, err := copied.SemanticHash()
 	if err != nil {
 		return nil, []eusocia.Diagnostic{
 			{
@@ -106,7 +121,7 @@ func (*IRTarget) Lower(ir *eusocia.IR, _ eusocia.LowerOptions) (eusocia.Plan, []
 			},
 		}
 	}
-	return &Plan{ir: ir, hash: hash}, nil
+	return &Plan{ir: copied, hash: hash}, nil
 }
 
 // Plan is a lowered canonical IR JSON plan wrapping a single IR.

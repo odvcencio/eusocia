@@ -40,10 +40,10 @@ func DecodeTree(filename string, src []byte, tree *gotreesitter.Tree, lang *gotr
 	d := &decoder{filename: filename, src: src, lang: lang}
 	f.Span = d.span(root)
 	if d.typ(root) == "source" {
-		f.Items = d.decodeItemChildren(root)
-	} else if item := d.decodeItem(root); item != nil {
+		f.Items = d.decodeItemChildren(root, 0)
+	} else if item := d.decodeItem(root, 0); item != nil {
 		f.Items = []Item{item}
-	} else if expr := d.decodeExpr(root); expr != nil {
+	} else if expr := d.decodeExpr(root, 0); expr != nil {
 		if it, ok := expr.(Item); ok {
 			f.Items = []Item{it}
 		}
@@ -51,11 +51,35 @@ func DecodeTree(filename string, src []byte, tree *gotreesitter.Tree, lang *gotr
 	return f, d.diags
 }
 
+// maxDecodeDepth bounds recursion in the CST-to-AST decoder. Inputs
+// nested deeper than this are truncated with an EUS1003 diagnostic
+// instead of recursing unboundedly (and potentially overflowing the
+// stack).
+const maxDecodeDepth = 512
+
+// reportDepthExceeded emits the EUS1003 maximum-nesting-depth
+// diagnostic for n, at most once per decode.
+func (d *decoder) reportDepthExceeded(n *gotreesitter.Node) {
+	if d.depthDiagEmitted {
+		return
+	}
+	d.depthDiagEmitted = true
+	d.diags = append(d.diags, eusocia.Diagnostic{
+		Code:     "EUS1003",
+		Severity: eusocia.SeverityError,
+		Message:  "maximum nesting depth exceeded",
+		Primary:  d.span(n),
+	})
+}
+
 type decoder struct {
 	filename string
 	src      []byte
 	lang     *gotreesitter.Language
 	diags    []eusocia.Diagnostic
+	// depthDiagEmitted ensures the maximum-nesting-depth diagnostic is
+	// reported at most once per decode, however deep the input is.
+	depthDiagEmitted bool
 }
 
 func (d *decoder) typ(n *gotreesitter.Node) string {
@@ -376,55 +400,63 @@ func (d *decoder) qualifiedName(n *gotreesitter.Node) string {
 
 // --- types and parameters ----------------------------------------------
 
-func (d *decoder) decodeTypeExpr(n *gotreesitter.Node) TypeExpr {
+func (d *decoder) decodeTypeExpr(n *gotreesitter.Node, depth int) TypeExpr {
 	if n == nil {
 		return TypeExpr{}
+	}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
+		return TypeExpr{Span: d.span(n)}
 	}
 	te := TypeExpr{Span: d.span(n)}
 	te.Name = d.qualifiedName(d.fieldChild(n, "name", "qualified_name"))
 	for _, c := range d.childrenByType(n, "type_expr") {
-		te.Args = append(te.Args, d.decodeTypeExpr(c))
+		te.Args = append(te.Args, d.decodeTypeExpr(c, depth+1))
 	}
 	return te
 }
 
-func (d *decoder) decodeTypedParam(n *gotreesitter.Node) ParamSpec {
+func (d *decoder) decodeTypedParam(n *gotreesitter.Node, depth int) ParamSpec {
 	if n == nil {
 		return ParamSpec{}
 	}
 	nameNode := d.fieldChild(n, "name", "identifier")
 	typeNode := d.fieldChild(n, "type", "type_expr")
-	return ParamSpec{Name: d.text(nameNode), Type: d.decodeTypeExpr(typeNode), Span: d.span(n)}
+	return ParamSpec{Name: d.text(nameNode), Type: d.decodeTypeExpr(typeNode, depth+1), Span: d.span(n)}
 }
 
-func (d *decoder) decodeParamList(n *gotreesitter.Node) []ParamSpec {
+func (d *decoder) decodeParamList(n *gotreesitter.Node, depth int) []ParamSpec {
 	if n == nil {
 		return nil
 	}
 	var out []ParamSpec
 	for _, c := range d.childrenByType(n, "typed_param") {
-		out = append(out, d.decodeTypedParam(c))
+		out = append(out, d.decodeTypedParam(c, depth+1))
 	}
 	return out
 }
 
 // --- arguments ----------------------------------------------------------
 
-func (d *decoder) decodeArgs(n *gotreesitter.Node) []Argument {
+func (d *decoder) decodeArgs(n *gotreesitter.Node, depth int) []Argument {
 	// n is an args_parens node.
 	if n == nil {
+		return nil
+	}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
 		return nil
 	}
 	var out []Argument
 	for _, c := range d.namedChildren(n) {
 		if d.typ(c) == "argument" {
-			out = append(out, d.decodeArgument(c))
+			out = append(out, d.decodeArgument(c, depth+1))
 		}
 	}
 	return out
 }
 
-func (d *decoder) decodeArgument(n *gotreesitter.Node) Argument {
+func (d *decoder) decodeArgument(n *gotreesitter.Node, depth int) Argument {
 	if n == nil {
 		return Argument{}
 	}
@@ -437,67 +469,83 @@ func (d *decoder) decodeArgument(n *gotreesitter.Node) Argument {
 	if d.typ(inner) == "named_argument" {
 		nameNode := d.fieldChild(inner, "name", "identifier")
 		valNode := d.fieldChild(inner, "value", "value_expr")
-		return Argument{Name: d.text(nameNode), Value: d.decodeExpr(valNode), Span: d.span(n)}
+		return Argument{Name: d.text(nameNode), Value: d.decodeExpr(valNode, depth+1), Span: d.span(n)}
 	}
-	return Argument{Value: d.decodeExpr(inner), Span: d.span(n)}
+	return Argument{Value: d.decodeExpr(inner, depth+1), Span: d.span(n)}
 }
 
 // --- block bodies and items --------------------------------------------
 
-func (d *decoder) decodeItemChildren(parent *gotreesitter.Node) []Item {
+func (d *decoder) decodeItemChildren(parent *gotreesitter.Node, depth int) []Item {
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(parent)
+		return nil
+	}
 	var items []Item
 	for _, ch := range d.namedChildren(parent) {
-		items = append(items, d.decodeItemExpanded(ch)...)
+		items = append(items, d.decodeItemExpanded(ch, depth+1)...)
 	}
 	return items
 }
 
-func (d *decoder) decodeItemExpanded(n *gotreesitter.Node) []Item {
+func (d *decoder) decodeItemExpanded(n *gotreesitter.Node, depth int) []Item {
 	if n == nil {
+		return nil
+	}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
 		return nil
 	}
 	switch d.typ(n) {
 	case "item":
 		if ch := d.namedChildren(n); len(ch) > 0 {
-			return d.decodeItemExpanded(ch[0])
+			return d.decodeItemExpanded(ch[0], depth+1)
 		}
 		// Anonymous-only wrapper fallback.
 		if ch := d.children(n); len(ch) > 0 {
-			return d.decodeItemExpanded(ch[0])
+			return d.decodeItemExpanded(ch[0], depth+1)
 		}
 		return nil
 	case "ERROR":
 		var out []Item
 		for _, ch := range d.children(n) {
-			out = append(out, d.decodeItemExpanded(ch)...)
+			out = append(out, d.decodeItemExpanded(ch, depth+1)...)
 		}
 		return out
 	}
-	if it := d.decodeItem(n); it != nil {
+	if it := d.decodeItem(n, depth); it != nil {
 		return []Item{it}
 	}
 	return nil
 }
 
-func (d *decoder) decodeBlockBody(n *gotreesitter.Node) []Item {
+func (d *decoder) decodeBlockBody(n *gotreesitter.Node, depth int) []Item {
 	// n is a block_body node.
 	if n == nil {
 		return nil
 	}
-	return d.decodeItemChildren(n)
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
+		return nil
+	}
+	return d.decodeItemChildren(n, depth)
 }
 
-func (d *decoder) decodeItem(n *gotreesitter.Node) Item {
+func (d *decoder) decodeItem(n *gotreesitter.Node, depth int) Item {
 	if n == nil {
+		return nil
+	}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
 		return nil
 	}
 	switch d.typ(n) {
 	case "item":
 		if ch := d.namedChildren(n); len(ch) > 0 {
-			return d.decodeItem(ch[0])
+			return d.decodeItem(ch[0], depth+1)
 		}
 		if ch := d.children(n); len(ch) > 0 {
-			return d.decodeItem(ch[0])
+			return d.decodeItem(ch[0], depth+1)
 		}
 		return nil
 	case "use_decl":
@@ -514,16 +562,16 @@ func (d *decoder) decodeItem(n *gotreesitter.Node) Item {
 		}
 		return &TargetDecl{Target: target, Span: d.span(n)}
 	case "param_decl":
-		spec := d.decodeTypedParam(d.childByType(n, "typed_param"))
+		spec := d.decodeTypedParam(d.childByType(n, "typed_param"), depth+1)
 		decl := &ParamDecl{Name: spec.Name, Type: spec.Type, Span: d.span(n)}
 		if v := d.fieldChild(n, "value", "pipe_or_expr"); v != nil {
-			decl.Default = d.decodeExpr(v)
+			decl.Default = d.decodeExpr(v, depth+1)
 		}
 		return decl
 	case "let_decl":
 		decl := &LetDecl{Name: d.text(d.fieldChild(n, "name", "identifier")), Span: d.span(n)}
 		if v := d.fieldChild(n, "value", "pipe_or_expr"); v != nil {
-			decl.Value = d.decodeExpr(v)
+			decl.Value = d.decodeExpr(v, depth+1)
 		}
 		return decl
 	case "defaults_decl":
@@ -535,24 +583,24 @@ func (d *decoder) decodeItem(n *gotreesitter.Node) Item {
 				decl.Kind = d.text(k)
 			}
 		}
-		decl.Body = d.decodeBlockBody(d.childByType(n, "block_body"))
+		decl.Body = d.decodeBlockBody(d.childByType(n, "block_body"), depth+1)
 		return decl
 	case "template_decl":
 		return &TemplateDecl{
 			Name:   d.text(d.fieldChild(n, "name", "identifier")),
-			Params: d.decodeParamList(d.childByType(n, "param_list")),
-			Body:   d.decodeBlockBody(d.childByType(n, "block_body")),
+			Params: d.decodeParamList(d.childByType(n, "param_list"), depth+1),
+			Body:   d.decodeBlockBody(d.childByType(n, "block_body"), depth+1),
 			Span:   d.span(n),
 		}
 	case "fn_decl":
 		decl := &FnDecl{
 			Name:       d.text(d.fieldChild(n, "name", "identifier")),
-			Params:     d.decodeParamList(d.childByType(n, "param_list")),
-			ReturnType: d.decodeTypeExpr(d.fieldChild(n, "return_type", "type_expr")),
+			Params:     d.decodeParamList(d.childByType(n, "param_list"), depth+1),
+			ReturnType: d.decodeTypeExpr(d.fieldChild(n, "return_type", "type_expr"), depth+1),
 			Span:       d.span(n),
 		}
 		if v := d.fieldChild(n, "value", "pipe_or_expr"); v != nil {
-			decl.Body = d.decodeExpr(v)
+			decl.Body = d.decodeExpr(v, depth+1)
 		}
 		return decl
 	case "for_decl":
@@ -561,9 +609,9 @@ func (d *decoder) decodeItem(n *gotreesitter.Node) Item {
 			Span:    d.span(n),
 		}
 		if s := d.fieldChild(n, "source", "value_expr"); s != nil {
-			decl.Collection = d.decodeExpr(s)
+			decl.Collection = d.decodeExpr(s, depth+1)
 		}
-		decl.Body = d.decodeBlockBody(d.childByType(n, "block_body"))
+		decl.Body = d.decodeBlockBody(d.childByType(n, "block_body"), depth+1)
 		return decl
 	case "after_clause":
 		decl := &AfterClause{Span: d.span(n)}
@@ -577,24 +625,24 @@ func (d *decoder) decodeItem(n *gotreesitter.Node) Item {
 		}
 		return decl
 	case "retry_clause":
-		return d.decodeRetryClause(n)
+		return d.decodeRetryClause(n, depth)
 	case "ident_or_attr_stmt":
-		return d.decodeIdentOrAttrStmt(n)
+		return d.decodeIdentOrAttrStmt(n, depth)
 	case "loop_stmt":
-		return d.decodeLoopStmt(n)
+		return d.decodeLoopStmt(n, depth)
 	case "loop_expr":
-		return d.decodeLoopExpr(n)
+		return d.decodeLoopExpr(n, depth)
 	case "pipe_expr":
-		return d.decodePipeExpr(n)
+		return d.decodePipeExpr(n, depth)
 	case "invocation_or_ref":
-		if e := d.decodeInvocationOrRef(n); e != nil {
+		if e := d.decodeInvocationOrRef(n, depth); e != nil {
 			if it, ok := e.(Item); ok {
 				return it
 			}
 		}
 		return nil
 	case "call_or_ref":
-		if e := d.decodeCallOrRef(n); e != nil {
+		if e := d.decodeCallOrRef(n, depth); e != nil {
 			if it, ok := e.(Item); ok {
 				return it
 			}
@@ -604,13 +652,13 @@ func (d *decoder) decodeItem(n *gotreesitter.Node) Item {
 		return &IdentExpr{Parts: d.qualifiedParts(n), Span: d.span(n)}
 	case "ERROR":
 		for _, ch := range d.children(n) {
-			if it := d.decodeItem(ch); it != nil {
+			if it := d.decodeItem(ch, depth+1); it != nil {
 				return it
 			}
 		}
 		return nil
 	default:
-		if e := d.decodeExpr(n); e != nil {
+		if e := d.decodeExpr(n, depth); e != nil {
 			if it, ok := e.(Item); ok {
 				return it
 			}
@@ -619,7 +667,7 @@ func (d *decoder) decodeItem(n *gotreesitter.Node) Item {
 	}
 }
 
-func (d *decoder) decodeRetryClause(n *gotreesitter.Node) *RetryClause {
+func (d *decoder) decodeRetryClause(n *gotreesitter.Node, depth int) *RetryClause {
 	decl := &RetryClause{Span: d.span(n)}
 	if a := d.fieldChild(n, "attempts", "integer"); a != nil {
 		raw := d.extendedRaw(a, d.text(a), true)
@@ -636,7 +684,7 @@ func (d *decoder) decodeRetryClause(n *gotreesitter.Node) *RetryClause {
 		decl.Backoff = d.decodeDurationNode(b)
 	}
 	if fb := d.fieldChild(n, "fallback", "call_or_ref"); fb != nil {
-		switch v := d.decodeCallOrRef(fb).(type) {
+		switch v := d.decodeCallOrRef(fb, depth+1).(type) {
 		case *CallExpr:
 			decl.Fallback = v
 		case *IdentExpr:
@@ -654,7 +702,7 @@ func (d *decoder) qualifiedNameFromParts(parts []string) string {
 // yields an Attribute (or YieldStmt for head "yield"), while an
 // invocation_pipe_tail yields a BlockExpr / CallExpr / IdentExpr head,
 // wrapped in a PipeExpr when |> pipe_rhs steps follow.
-func (d *decoder) decodeIdentOrAttrStmt(n *gotreesitter.Node) Item {
+func (d *decoder) decodeIdentOrAttrStmt(n *gotreesitter.Node, depth int) Item {
 	headNode := d.fieldChild(n, "head", "qualified_name")
 	parts := d.qualifiedParts(headNode)
 	head := strings.Join(parts, ".")
@@ -673,7 +721,7 @@ func (d *decoder) decodeIdentOrAttrStmt(n *gotreesitter.Node) Item {
 	if d.typ(tail) == "attribute_tail" {
 		var val Expr
 		if v := d.fieldChild(tail, "value", "pipe_or_expr"); v != nil {
-			val = d.decodeExpr(v)
+			val = d.decodeExpr(v, depth+1)
 		}
 		if head == "yield" {
 			return &YieldStmt{Value: val, Span: d.span(n)}
@@ -701,7 +749,7 @@ func (d *decoder) decodeIdentOrAttrStmt(n *gotreesitter.Node) Item {
 	if len(pipes) == 0 {
 		headSpan = d.span(n)
 	}
-	headExpr := d.makeInvocation(head, parts, labelNode, argsNode, bodyNode, headSpan)
+	headExpr := d.makeInvocation(head, parts, labelNode, argsNode, bodyNode, headSpan, depth)
 	if len(pipes) == 0 {
 		if it, ok := headExpr.(Item); ok {
 			return it
@@ -712,46 +760,50 @@ func (d *decoder) decodeIdentOrAttrStmt(n *gotreesitter.Node) Item {
 	if !ok {
 		headPipe = &IdentExpr{Parts: parts, Span: headSpan}
 	}
-	return &PipeExpr{Head: headPipe, Steps: d.decodePipeSteps(pipes), Span: d.span(n)}
+	return &PipeExpr{Head: headPipe, Steps: d.decodePipeSteps(pipes, depth+1), Span: d.span(n)}
 }
 
-func (d *decoder) decodeLoopStmt(n *gotreesitter.Node) Item {
+func (d *decoder) decodeLoopStmt(n *gotreesitter.Node, depth int) Item {
 	loopNode := d.childByType(n, "loop_expr")
 	if loopNode == nil {
 		return nil
 	}
-	loop := d.decodeLoopExpr(loopNode)
+	loop := d.decodeLoopExpr(loopNode, depth+1)
 	pipes := d.childrenByType(n, "pipe_rhs")
 	if len(pipes) == 0 {
 		return loop
 	}
-	return &PipeExpr{Head: loop, Steps: d.decodePipeSteps(pipes), Span: d.span(n)}
+	return &PipeExpr{Head: loop, Steps: d.decodePipeSteps(pipes, depth+1), Span: d.span(n)}
 }
 
 // --- pipes --------------------------------------------------------------
 
-func (d *decoder) decodePipeSteps(pipes []*gotreesitter.Node) []PipeStep {
+func (d *decoder) decodePipeSteps(pipes []*gotreesitter.Node, depth int) []PipeStep {
 	var steps []PipeStep
 	for _, p := range pipes {
-		steps = append(steps, d.decodePipeRhs(p))
+		steps = append(steps, d.decodePipeRhs(p, depth+1))
 	}
 	return steps
 }
 
 // decodePipeRhs decodes one pipe_rhs node: either a fan_out (multiple
 // targets) or a single pipe_atom.
-func (d *decoder) decodePipeRhs(n *gotreesitter.Node) PipeStep {
+func (d *decoder) decodePipeRhs(n *gotreesitter.Node, depth int) PipeStep {
 	step := PipeStep{Span: d.span(n)}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
+		return step
+	}
 	for _, c := range d.children(n) {
 		switch d.typ(c) {
 		case "fan_out":
 			for _, a := range d.namedChildren(c) {
-				if pn := d.decodePipeNode(a); pn != nil {
+				if pn := d.decodePipeNode(a, depth+1); pn != nil {
 					step.Targets = append(step.Targets, pn)
 				}
 			}
 		case "pipe_atom":
-			if pn := d.decodePipeNode(c); pn != nil {
+			if pn := d.decodePipeNode(c, depth+1); pn != nil {
 				step.Targets = append(step.Targets, pn)
 			}
 		}
@@ -759,21 +811,25 @@ func (d *decoder) decodePipeRhs(n *gotreesitter.Node) PipeStep {
 	return step
 }
 
-func (d *decoder) decodePipeExpr(n *gotreesitter.Node) *PipeExpr {
+func (d *decoder) decodePipeExpr(n *gotreesitter.Node, depth int) *PipeExpr {
 	pe := &PipeExpr{Span: d.span(n)}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
+		return pe
+	}
 	children := d.children(n)
 	for i, c := range children {
 		_ = i
 		switch d.typ(c) {
 		case "pipe_atom":
 			if pe.Head == nil {
-				pe.Head = d.decodePipeNode(c)
+				pe.Head = d.decodePipeNode(c, depth+1)
 			}
 		case "pipe_rhs":
-			pe.Steps = append(pe.Steps, d.decodePipeRhs(c))
+			pe.Steps = append(pe.Steps, d.decodePipeRhs(c, depth+1))
 		default:
 			if pe.Head == nil {
-				if pn := d.decodePipeNode(c); pn != nil {
+				if pn := d.decodePipeNode(c, depth+1); pn != nil {
 					pe.Head = pn
 				}
 			}
@@ -782,30 +838,34 @@ func (d *decoder) decodePipeExpr(n *gotreesitter.Node) *PipeExpr {
 	return pe
 }
 
-func (d *decoder) decodePipeNode(n *gotreesitter.Node) PipeNode {
+func (d *decoder) decodePipeNode(n *gotreesitter.Node, depth int) PipeNode {
 	if n == nil {
+		return nil
+	}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
 		return nil
 	}
 	switch d.typ(n) {
 	case "pipe_atom":
 		if ch := d.namedChildren(n); len(ch) > 0 {
-			return d.decodePipeNode(ch[0])
+			return d.decodePipeNode(ch[0], depth+1)
 		}
 		if ch := d.children(n); len(ch) > 0 {
-			return d.decodePipeNode(ch[0])
+			return d.decodePipeNode(ch[0], depth+1)
 		}
 		return nil
 	case "loop_expr":
-		return d.decodeLoopExpr(n)
+		return d.decodeLoopExpr(n, depth)
 	case "invocation_or_ref":
-		if e := d.decodeInvocationOrRef(n); e != nil {
+		if e := d.decodeInvocationOrRef(n, depth); e != nil {
 			if pn, ok := e.(PipeNode); ok {
 				return pn
 			}
 		}
 		return nil
 	case "call_or_ref":
-		if e := d.decodeCallOrRef(n); e != nil {
+		if e := d.decodeCallOrRef(n, depth); e != nil {
 			if pn, ok := e.(PipeNode); ok {
 				return pn
 			}
@@ -814,7 +874,7 @@ func (d *decoder) decodePipeNode(n *gotreesitter.Node) PipeNode {
 	case "qualified_name":
 		return &IdentExpr{Parts: d.qualifiedParts(n), Span: d.span(n)}
 	default:
-		if e := d.decodeExpr(n); e != nil {
+		if e := d.decodeExpr(n, depth); e != nil {
 			if pn, ok := e.(PipeNode); ok {
 				return pn
 			}
@@ -828,7 +888,7 @@ func (d *decoder) decodePipeNode(n *gotreesitter.Node) PipeNode {
 // body present -> BlockExpr, arguments present -> CallExpr, otherwise
 // IdentExpr (a label without a body still yields a BlockExpr carrying
 // the label).
-func (d *decoder) makeInvocation(name string, parts []string, labelNode, argsNode, bodyNode *gotreesitter.Node, sp eusocia.Span) Expr {
+func (d *decoder) makeInvocation(name string, parts []string, labelNode, argsNode, bodyNode *gotreesitter.Node, sp eusocia.Span, depth int) Expr {
 	label := ""
 	if labelNode != nil {
 		label = d.decodedString(labelNode)
@@ -837,13 +897,16 @@ func (d *decoder) makeInvocation(name string, parts []string, labelNode, argsNod
 		return &BlockExpr{
 			Kind:  name,
 			Label: label,
-			Args:  d.decodeArgs(argsNode),
-			Body:  d.decodeBlockBody(bodyNode),
+			Args:  d.decodeArgs(argsNode, depth+1),
+			Body:  d.decodeBlockBody(bodyNode, depth+1),
 			Span:  sp,
 		}
 	}
 	if argsNode != nil {
-		return &CallExpr{Callee: name, Args: d.decodeArgs(argsNode), Span: sp}
+		if label != "" {
+			return &BlockExpr{Kind: name, Label: label, Args: d.decodeArgs(argsNode, depth+1), Span: sp}
+		}
+		return &CallExpr{Callee: name, Args: d.decodeArgs(argsNode, depth+1), Span: sp}
 	}
 	if labelNode != nil {
 		return &BlockExpr{Kind: name, Label: label, Span: sp}
@@ -851,7 +914,7 @@ func (d *decoder) makeInvocation(name string, parts []string, labelNode, argsNod
 	return &IdentExpr{Parts: parts, Span: sp}
 }
 
-func (d *decoder) decodeInvocationOrRef(n *gotreesitter.Node) Expr {
+func (d *decoder) decodeInvocationOrRef(n *gotreesitter.Node, depth int) Expr {
 	nameNode := d.fieldChild(n, "name", "qualified_name")
 	parts := d.qualifiedParts(nameNode)
 	return d.makeInvocation(
@@ -861,59 +924,68 @@ func (d *decoder) decodeInvocationOrRef(n *gotreesitter.Node) Expr {
 		d.fieldChild(n, "arguments", "args_parens"),
 		d.fieldChild(n, "body", "block_body"),
 		d.span(n),
+		depth,
 	)
 }
 
-func (d *decoder) decodeCallOrRef(n *gotreesitter.Node) Expr {
+func (d *decoder) decodeCallOrRef(n *gotreesitter.Node, depth int) Expr {
 	nameNode := d.fieldChild(n, "name", "qualified_name")
 	parts := d.qualifiedParts(nameNode)
 	if argsNode := d.fieldChild(n, "arguments", "args_parens"); argsNode != nil {
 		return &CallExpr{
 			Callee: strings.Join(parts, "."),
-			Args:   d.decodeArgs(argsNode),
+			Args:   d.decodeArgs(argsNode, depth+1),
 			Span:   d.span(n),
 		}
 	}
 	return &IdentExpr{Parts: parts, Span: d.span(n)}
 }
 
-func (d *decoder) decodeLoopExpr(n *gotreesitter.Node) *LoopExpr {
+func (d *decoder) decodeLoopExpr(n *gotreesitter.Node, depth int) *LoopExpr {
 	le := &LoopExpr{Span: d.span(n)}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
+		return le
+	}
 	if ln := d.fieldChild(n, "label", "string"); ln != nil {
 		le.Label = d.decodedString(ln)
 	}
-	le.Args = d.decodeArgs(d.fieldChild(n, "arguments", "args_parens"))
-	le.Body = d.decodeBlockBody(d.childByType(n, "block_body"))
+	le.Args = d.decodeArgs(d.fieldChild(n, "arguments", "args_parens"), depth+1)
+	le.Body = d.decodeBlockBody(d.childByType(n, "block_body"), depth+1)
 	if cn := d.fieldChild(n, "condition", "value_expr"); cn != nil {
-		le.Condition = d.decodeExpr(cn)
+		le.Condition = d.decodeExpr(cn, depth+1)
 	}
 	return le
 }
 
 // --- expressions --------------------------------------------------------
 
-func (d *decoder) decodeExpr(n *gotreesitter.Node) Expr {
+func (d *decoder) decodeExpr(n *gotreesitter.Node, depth int) Expr {
 	if n == nil {
+		return nil
+	}
+	if depth > maxDecodeDepth {
+		d.reportDepthExceeded(n)
 		return nil
 	}
 	switch d.typ(n) {
 	case "pipe_or_expr", "value_expr", "primary_expr":
 		if ch := d.namedChildren(n); len(ch) > 0 {
-			return d.decodeExpr(ch[0])
+			return d.decodeExpr(ch[0], depth+1)
 		}
 		if ch := d.children(n); len(ch) > 0 {
-			return d.decodeExpr(ch[0])
+			return d.decodeExpr(ch[0], depth+1)
 		}
 		return nil
 	case "pipe_expr":
-		return d.decodePipeExpr(n)
+		return d.decodePipeExpr(n, depth)
 	case "or_expr", "and_expr", "eq_expr", "cmp_expr":
-		return d.decodeBinary(n)
+		return d.decodeBinary(n, depth)
 	case "unary_expr":
-		return d.decodeUnary(n)
+		return d.decodeUnary(n, depth)
 	case "parenthesized_expr":
 		for _, c := range d.namedChildren(n) {
-			return d.decodeExpr(c)
+			return d.decodeExpr(c, depth+1)
 		}
 		return nil
 	case "literal", "string", "multiline_string", "raw_command", "boolean",
@@ -922,7 +994,7 @@ func (d *decoder) decodeExpr(n *gotreesitter.Node) Expr {
 	case "list_expr":
 		le := &ListExpr{Span: d.span(n)}
 		for _, c := range d.namedChildren(n) {
-			if e := d.decodeExpr(c); e != nil {
+			if e := d.decodeExpr(c, depth+1); e != nil {
 				le.Elements = append(le.Elements, e)
 			}
 		}
@@ -931,25 +1003,25 @@ func (d *decoder) decodeExpr(n *gotreesitter.Node) Expr {
 		re := &RecordExpr{Span: d.span(n)}
 		for _, c := range d.namedChildren(n) {
 			if d.typ(c) == "record_entry" {
-				re.Fields = append(re.Fields, d.decodeRecordEntry(c))
+				re.Fields = append(re.Fields, d.decodeRecordEntry(c, depth+1))
 			}
 		}
 		return re
 	case "call_or_ref":
-		return d.decodeCallOrRef(n)
+		return d.decodeCallOrRef(n, depth)
 	case "invocation_or_ref":
-		return d.decodeInvocationOrRef(n)
+		return d.decodeInvocationOrRef(n, depth)
 	case "pipe_atom":
-		if pn := d.decodePipeNode(n); pn != nil {
+		if pn := d.decodePipeNode(n, depth); pn != nil {
 			return pn
 		}
 		return nil
 	case "loop_expr":
-		return d.decodeLoopExpr(n)
+		return d.decodeLoopExpr(n, depth)
 	case "qualified_name":
 		return &IdentExpr{Parts: d.qualifiedParts(n), Span: d.span(n)}
 	case "item":
-		if it := d.decodeItem(n); it != nil {
+		if it := d.decodeItem(n, depth); it != nil {
 			if e, ok := it.(Expr); ok {
 				return e
 			}
@@ -957,7 +1029,7 @@ func (d *decoder) decodeExpr(n *gotreesitter.Node) Expr {
 		return nil
 	case "ERROR":
 		for _, c := range d.children(n) {
-			if e := d.decodeExpr(c); e != nil {
+			if e := d.decodeExpr(c, depth+1); e != nil {
 				return e
 			}
 		}
@@ -966,44 +1038,44 @@ func (d *decoder) decodeExpr(n *gotreesitter.Node) Expr {
 		// Generic fallback: unwrap a single named child, else try each
 		// named child in order.
 		if ch := d.namedChildren(n); len(ch) == 1 {
-			return d.decodeExpr(ch[0])
+			return d.decodeExpr(ch[0], depth+1)
 		}
 		return nil
 	}
 }
 
-func (d *decoder) decodeBinary(n *gotreesitter.Node) Expr {
+func (d *decoder) decodeBinary(n *gotreesitter.Node, depth int) Expr {
 	ch := d.children(n)
 	if len(ch) == 1 {
-		return d.decodeExpr(ch[0])
+		return d.decodeExpr(ch[0], depth+1)
 	}
 	if len(ch) >= 3 {
-		left := d.decodeExpr(ch[0])
-		right := d.decodeExpr(ch[2])
+		left := d.decodeExpr(ch[0], depth+1)
+		right := d.decodeExpr(ch[2], depth+1)
 		if left != nil && right != nil {
 			return &BinaryExpr{Op: d.text(ch[1]), Left: left, Right: right, Span: d.span(n)}
 		}
 	}
 	if named := d.namedChildren(n); len(named) > 0 {
-		return d.decodeExpr(named[0])
+		return d.decodeExpr(named[0], depth+1)
 	}
 	return nil
 }
 
-func (d *decoder) decodeUnary(n *gotreesitter.Node) Expr {
+func (d *decoder) decodeUnary(n *gotreesitter.Node, depth int) Expr {
 	ch := d.children(n)
 	if len(ch) >= 2 && !ch[0].IsNamed() {
-		if right := d.decodeExpr(ch[1]); right != nil {
+		if right := d.decodeExpr(ch[1], depth+1); right != nil {
 			return &UnaryExpr{Op: d.text(ch[0]), Right: right, Span: d.span(n)}
 		}
 	}
 	if len(ch) > 0 {
-		return d.decodeExpr(ch[len(ch)-1])
+		return d.decodeExpr(ch[len(ch)-1], depth+1)
 	}
 	return nil
 }
 
-func (d *decoder) decodeRecordEntry(n *gotreesitter.Node) RecordField {
+func (d *decoder) decodeRecordEntry(n *gotreesitter.Node, depth int) RecordField {
 	keyNode := d.fieldChild(n, "key", "")
 	field := RecordField{Span: d.span(n)}
 	if keyNode != nil {
@@ -1015,7 +1087,7 @@ func (d *decoder) decodeRecordEntry(n *gotreesitter.Node) RecordField {
 		}
 	}
 	if v := d.fieldChild(n, "value", "value_expr"); v != nil {
-		field.Value = d.decodeExpr(v)
+		field.Value = d.decodeExpr(v, depth+1)
 	}
 	return field
 }

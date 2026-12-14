@@ -71,3 +71,38 @@ func TestActionCachePutGetRestoreAndGC(t *testing.T) {
 		t.Errorf("GC ActionsRemoved = %d, want >= 1", rep.ActionsRemoved)
 	}
 }
+
+func TestActionCache_SecurityAndValidation(t *testing.T) {
+	workDir := t.TempDir()
+	cacheDir := filepath.Join(workDir, ".eusocia", "cache")
+	c, err := NewActionCache(cacheDir)
+	if err != nil {
+		t.Fatalf("NewActionCache: %v", err)
+	}
+	if p := c.blobPath("sha256:../../etc/passwd"); p != "" {
+		t.Fatalf("blobPath(traversal) = %q, want empty", p)
+	}
+	if err := c.Put("sha256:missing", CachedResult{NodeID: "root.a"}, workDir, []string{"does-not-exist.txt"}); err == nil {
+		t.Fatal("expected Put on missing declared output to error")
+	}
+	outside := t.TempDir()
+	symParent := filepath.Join(workDir, "escape")
+	if err := os.Symlink(outside, symParent); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(workDir, "ok.txt")
+	if err := os.WriteFile(outFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("sha256:good", CachedResult{NodeID: "root.a"}, workDir, []string{"ok.txt"}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	got, ok, err := c.Get("sha256:good")
+	if err != nil || !ok {
+		t.Fatalf("Get: (%v, %v)", ok, err)
+	}
+	got.Artifacts[0].RelPath = "escape/pwn.txt"
+	if err := c.Restore(got, workDir); err == nil {
+		t.Fatal("expected Restore through symlink parent to fail")
+	}
+}

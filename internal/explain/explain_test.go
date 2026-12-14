@@ -591,3 +591,23 @@ func TestRenderEmptyReport(t *testing.T) {
 		}
 	}
 }
+
+func TestExplainRejectsExcessiveNestingDepth(t *testing.T) {
+	leaf := eusocia.Region{
+		ID:    "leaf",
+		Kind:  eusocia.RegionStage,
+		Nodes: []eusocia.Node{explainTestNode("n", 0, -1)},
+	}
+	cur := leaf
+	for i := 0; i < 600; i++ {
+		cur = eusocia.Region{
+			ID:       "r",
+			Kind:     eusocia.RegionStage,
+			Children: []eusocia.Region{cur},
+		}
+	}
+	ir := explainBaseIR(cur)
+	if _, err := explain.Explain(ir); err == nil || !strings.Contains(err.Error(), "depth") {
+		t.Fatalf("Explain(depth 600) = %v, want max nesting depth error", err)
+	}
+}

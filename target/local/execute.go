@@ -93,6 +93,9 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 			if oerr != nil {
 				return eusocia.Receipt{RunID: opts.ResumeRunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: %w", opts.ResumeRunID, oerr)
 			}
+			if prevState.Status == journal.StatusOK {
+				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: run already completed successfully (status=%q) and cannot be resumed", prevState.RunID, prevState.Status)
+			}
 			if prevState.Status == journal.StatusCanceled || prevState.CancelRequested {
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: run was canceled and cannot be resumed", prevState.RunID)
 			}
@@ -1566,7 +1569,7 @@ func collectHandlerSubgraph(ir *eusocia.IR, nodeID string) ([]eusocia.Node, []eu
 			}
 		}
 		for _, e := range r.Edges {
-			if strings.HasPrefix(e.From.Node, prefix) || strings.HasPrefix(e.To.Node, prefix) {
+			if strings.HasPrefix(e.From.Node, prefix) && strings.HasPrefix(e.To.Node, prefix) {
 				childEdges = append(childEdges, e)
 			}
 		}
@@ -1574,6 +1577,7 @@ func collectHandlerSubgraph(ir *eusocia.IR, nodeID string) ([]eusocia.Node, []eu
 			ch := &r.Children[i]
 			if strings.HasPrefix(ch.ID, prefix) {
 				childRegions = append(childRegions, *ch)
+				continue
 			}
 			walk(ch)
 		}
@@ -1617,8 +1621,12 @@ func execKindHandler(ctx context.Context, node *eusocia.Node, handler NodeHandle
 		return infraResult(err)
 	}
 	status := strings.TrimSpace(resp.Status)
-	if status == "" {
+	switch status {
+	case "":
 		status = statusOK
+	case statusOK, statusSkipped, statusCanceled, statusWaiting, statusDomain, statusInfra:
+	default:
+		return infraResult(fmt.Errorf("kind handler %q returned unsupported status %q", kindName(node), status))
 	}
 	if status == statusWaiting && ec.st != nil && node != nil {
 		waitKind := resp.WaitKind

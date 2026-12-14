@@ -725,7 +725,7 @@ func (s *Store) corkCompactLocked(pipelineID string, policy eusocia.RetentionPol
 	}
 	defer db.Close()
 
-	rec, _, err := ensureCorkCollectionsRW(db)
+	rec, srch, err := ensureCorkCollectionsRW(db)
 	if err != nil {
 		return CompactReport{}, err
 	}
@@ -814,7 +814,17 @@ func (s *Store) corkCompactLocked(pipelineID string, policy eusocia.RetentionPol
 	}
 
 	for _, e := range toCompact {
-		_ = rec.Delete(corkRunDocID(e.diag))
+		docID := corkRunDocID(e.diag)
+		if err := rec.Delete(docID); err != nil {
+			return CompactReport{}, fmt.Errorf("history: delete compacted run %s: %w", docID, err)
+		}
+		if srch != nil {
+			if vers, _ := srch.History(docID); len(vers) > 0 {
+				if err := srch.Delete(docID); err != nil {
+					return CompactReport{}, fmt.Errorf("history: delete compacted search entry %s: %w", docID, err)
+				}
+			}
+		}
 	}
 
 	report.RunsCompacted = len(toCompact)
@@ -996,10 +1006,22 @@ func (s *Store) corkSunsetLocked(opts SunsetOptions, mode eusocia.ArchiveSourceM
 		return SunsetReport{}, err
 	}
 	for _, e := range runs {
-		_ = rec.Delete(corkRunDocID(e.diag))
+		docID := corkRunDocID(e.diag)
+		if err := rec.Delete(docID); err != nil {
+			return SunsetReport{}, fmt.Errorf("history: delete sunset run %s: %w", docID, err)
+		}
+		if srch != nil {
+			if vers, _ := srch.History(docID); len(vers) > 0 {
+				if err := srch.Delete(docID); err != nil {
+					return SunsetReport{}, fmt.Errorf("history: delete sunset search entry %s: %w", docID, err)
+				}
+			}
+		}
 	}
 	for _, e := range hotRollups {
-		_ = rec.Delete(e.path)
+		if err := rec.Delete(e.path); err != nil {
+			return SunsetReport{}, fmt.Errorf("history: delete sunset rollup %s: %w", e.path, err)
+		}
 	}
 
 	pip := idx.Pipelines[safe]

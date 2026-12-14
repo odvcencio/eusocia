@@ -42,6 +42,7 @@ func DecodeManifest(r io.Reader) (eusocia.AdapterManifest, error) {
 		return eusocia.AdapterManifest{}, fmt.Errorf("eusocia stdio: decode manifest: nil reader")
 	}
 	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
 	var m eusocia.AdapterManifest
 	if err := dec.Decode(&m); err != nil {
 		return eusocia.AdapterManifest{}, fmt.Errorf("eusocia stdio: decode manifest: %w", err)
@@ -56,7 +57,10 @@ func DecodeManifest(r io.Reader) (eusocia.AdapterManifest, error) {
 }
 
 // ValidateManifest checks the ABI version and required identity fields
-// of an adapter manifest.
+// of an adapter manifest. It also rejects empty or duplicate kind
+// names, empty or duplicate attribute names, and empty or duplicate
+// port names (within a kind's inputs and within its outputs).
+// Names are compared after trimming surrounding whitespace.
 func ValidateManifest(m eusocia.AdapterManifest) error {
 	if strings.TrimSpace(m.Version) != eusocia.AdapterVersion {
 		return fmt.Errorf("eusocia stdio: validate manifest: unsupported version %q, want %q", m.Version, eusocia.AdapterVersion)
@@ -66,6 +70,49 @@ func ValidateManifest(m eusocia.AdapterManifest) error {
 	}
 	if strings.TrimSpace(m.Dialect) == "" {
 		return fmt.Errorf("eusocia stdio: validate manifest: empty dialect")
+	}
+	seenKinds := make(map[string]struct{}, len(m.Kinds))
+	for _, k := range m.Kinds {
+		kindName := strings.TrimSpace(k.Name)
+		if kindName == "" {
+			return fmt.Errorf("eusocia stdio: validate manifest: empty kind name")
+		}
+		if _, dup := seenKinds[kindName]; dup {
+			return fmt.Errorf("eusocia stdio: validate manifest: duplicate kind name %q", kindName)
+		}
+		seenKinds[kindName] = struct{}{}
+
+		seenAttrs := make(map[string]struct{}, len(k.Attributes))
+		for attrName := range k.Attributes {
+			name := strings.TrimSpace(attrName)
+			if name == "" {
+				return fmt.Errorf("eusocia stdio: validate manifest: empty attribute name for kind %q", kindName)
+			}
+			if _, dup := seenAttrs[name]; dup {
+				return fmt.Errorf("eusocia stdio: validate manifest: duplicate attribute name %q for kind %q", name, kindName)
+			}
+			seenAttrs[name] = struct{}{}
+		}
+
+		for _, ports := range []struct {
+			direction string
+			ports     []eusocia.AdapterPortManifest
+		}{
+			{"input", k.Inputs},
+			{"output", k.Outputs},
+		} {
+			seenPorts := make(map[string]struct{}, len(ports.ports))
+			for _, p := range ports.ports {
+				name := strings.TrimSpace(p.Name)
+				if name == "" {
+					return fmt.Errorf("eusocia stdio: validate manifest: empty %s port name for kind %q", ports.direction, kindName)
+				}
+				if _, dup := seenPorts[name]; dup {
+					return fmt.Errorf("eusocia stdio: validate manifest: duplicate %s port name %q for kind %q", ports.direction, name, kindName)
+				}
+				seenPorts[name] = struct{}{}
+			}
+		}
 	}
 	return nil
 }

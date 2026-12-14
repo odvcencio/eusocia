@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -458,6 +459,110 @@ func TestSemanticHashDeterministicAcrossCompiles(t *testing.T) {
 	}
 	if h1 != h2 {
 		t.Errorf("semantic hash differs across compiles: %s vs %s", h1, h2)
+	}
+}
+
+func TestSequentialRegionSemanticHashSensitive(t *testing.T) {
+	makeIR := func(kind eusocia.RegionKind) *eusocia.IR {
+		return &eusocia.IR{
+			Version: eusocia.IRVersion,
+			Root: eusocia.Region{
+				ID:   "root",
+				Kind: kind,
+				Nodes: []eusocia.Node{
+					{ID: "a", Kind: eusocia.KindRef{Dialect: "core", Name: "run"}},
+					{ID: "b", Kind: eusocia.KindRef{Dialect: "core", Name: "run"}},
+				},
+				Children: []eusocia.Region{
+					{ID: "root.x", Kind: eusocia.RegionStage},
+					{ID: "root.y", Kind: eusocia.RegionStage},
+				},
+			},
+		}
+	}
+	hash := func(ir *eusocia.IR) string {
+		t.Helper()
+		h, err := ir.SemanticHash()
+		if err != nil {
+			t.Fatalf("SemanticHash: %v", err)
+		}
+		return h
+	}
+
+	seqSwapped := makeIR(eusocia.RegionSeq)
+	seqSwapped.Root.Nodes[0], seqSwapped.Root.Nodes[1] = seqSwapped.Root.Nodes[1], seqSwapped.Root.Nodes[0]
+	if hash(makeIR(eusocia.RegionSeq)) == hash(seqSwapped) {
+		t.Error("RegionSeq node order: swapping nodes did not change SemanticHash")
+	}
+	seqChildrenSwapped := makeIR(eusocia.RegionSeq)
+	seqChildrenSwapped.Root.Children[0], seqChildrenSwapped.Root.Children[1] = seqChildrenSwapped.Root.Children[1], seqChildrenSwapped.Root.Children[0]
+	if hash(makeIR(eusocia.RegionSeq)) == hash(seqChildrenSwapped) {
+		t.Error("RegionSeq child order: swapping children did not change SemanticHash")
+	}
+
+	graphSwapped := makeIR(eusocia.RegionGraph)
+	graphSwapped.Root.Nodes[0], graphSwapped.Root.Nodes[1] = graphSwapped.Root.Nodes[1], graphSwapped.Root.Nodes[0]
+	graphSwapped.Root.Children[0], graphSwapped.Root.Children[1] = graphSwapped.Root.Children[1], graphSwapped.Root.Children[0]
+	if hash(makeIR(eusocia.RegionGraph)) != hash(graphSwapped) {
+		t.Error("RegionGraph node/child order: swapping changed SemanticHash, want same")
+	}
+}
+
+func TestDedupeDiagsRetainsDistinctSpansAndSeverities(t *testing.T) {
+	base := eusocia.Diagnostic{
+		Code:     "EUS9999",
+		Severity: eusocia.SeverityError,
+		Message:  "same problem",
+		Primary:  eusocia.Span{File: "test.eus", StartLine: 3, StartCol: 2, EndLine: 3, EndCol: 9},
+	}
+	diffLine := base
+	diffLine.Primary.StartLine = 4
+	diffLine.Primary.EndLine = 4
+	diffCol := base
+	diffCol.Primary.StartCol = 5
+	diffEnd := base
+	diffEnd.Primary.EndLine = 5
+	diffEndCol := base
+	diffEndCol.Primary.EndCol = 10
+	diffSeverity := base
+	diffSeverity.Severity = eusocia.SeverityWarning
+	diffMessage := base
+	diffMessage.Message = "other problem"
+
+	in := []eusocia.Diagnostic{base, base, diffLine, diffCol, diffEnd, diffEndCol, diffSeverity, diffMessage, diffLine}
+	got := dedupeDiags(in)
+	if len(got) != 7 {
+		t.Fatalf("dedupeDiags retained %d diagnostics, want 7:\n%s", len(got), formatDiags(got))
+	}
+	// First occurrence wins and order is preserved; exact duplicates drop.
+	want := []eusocia.Diagnostic{base, diffLine, diffCol, diffEnd, diffEndCol, diffSeverity, diffMessage}
+	for i := range want {
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("got[%d] = %s (%+v), want %s (%+v)", i, got[i].Format(), got[i].Primary, want[i].Format(), want[i].Primary)
+		}
+	}
+}
+
+func TestMatrixAxesSortedDeterminism(t *testing.T) {
+	// Axes are visited in sorted key order (a_axis before z_axis), so the
+	// expansion stops after a_axis (3 > MaxExpand 2) on every run instead
+	// of depending on Go map iteration order.
+	src := `
+pipeline "p" {
+  matrix "m" {
+    axes = { z_axis = ["x", "y"], a_axis = ["1", "2", "3"] }
+  }
+}
+`
+	for i := 0; i < 20; i++ {
+		ir, diags := compileSource(t, src, Options{MaxExpand: 2})
+		matrices := findRegions(&ir.Root, eusocia.RegionMatrix)
+		if len(matrices) != 1 {
+			t.Fatalf("iteration %d: matrix regions = %d, want 1:\n%s", i, len(matrices), formatDiags(diags))
+		}
+		if matrices[0].MaxBound != 3 {
+			t.Fatalf("iteration %d: matrix MaxBound = %d, want 3 (a_axis first, early stop at MaxExpand)\n%s", i, matrices[0].MaxBound, formatDiags(diags))
+		}
 	}
 }
 

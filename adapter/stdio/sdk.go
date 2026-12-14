@@ -94,16 +94,30 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, h Handler) error 
 		err  error
 	}
 	lines := make(chan readResult, 1)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		defer close(lines)
 		br := bufio.NewReader(r)
+		send := func(rr readResult) bool {
+			select {
+			case lines <- rr:
+				return true
+			case <-ctx.Done():
+				return false
+			case <-done:
+				return false
+			}
+		}
 		for {
-			line, err := br.ReadBytes('\n')
+			line, err := readLine(br)
 			if len(line) > 0 {
-				lines <- readResult{line: line}
+				if !send(readResult{line: line}) {
+					return
+				}
 			}
 			if err != nil {
-				lines <- readResult{err: err}
+				_ = send(readResult{err: err})
 				return
 			}
 		}

@@ -556,3 +556,50 @@ func TestKindHandlerCompositeNodeAndDurableReplay(t *testing.T) {
 		t.Fatalf("out.txt = %q, want \"handled:hello\"", string(gotOut))
 	}
 }
+
+func TestDurable_RejectCompletedResumeAndValidateUnknownHandlerStatus(t *testing.T) {
+	ws := t.TempDir()
+	runsDir := filepath.Join(ws, ".eusocia", "runs")
+	rt := eusocia.Runtime{WorkDir: ws, RunsDir: runsDir}
+	badExec := local.NewExecutor(local.LocalOptions{
+		RunID:   "bad-handler-1",
+		RunsDir: runsDir,
+		KindHandlers: map[string]local.NodeHandler{
+			"custom.step": func(_ context.Context, req local.NodeRequest) (local.NodeResponse, error) {
+				return local.NodeResponse{Status: "bogus_status"}, nil
+			},
+		},
+	})
+	ir := &eusocia.IR{
+		Version: eusocia.IRVersion,
+		Root: eusocia.Region{
+			ID:   "root",
+			Kind: eusocia.RegionGraph,
+			Nodes: []eusocia.Node{{
+				ID:   "root.bad",
+				Kind: eusocia.KindRef{Name: "custom.step"},
+			}},
+		},
+	}
+	plan, ldiags := local.NewTarget().Lower(ir, eusocia.LowerOptions{})
+	if eusocia.HasErrors(ldiags) {
+		t.Fatalf("lower diags: %+v", ldiags)
+	}
+	rBad, err := badExec.Execute(context.Background(), plan, rt)
+	if err == nil || !strings.Contains(err.Error(), "unsupported status") {
+		t.Fatalf("Execute err = %v, want unsupported status error", err)
+	}
+	if rBad.Status != "infra_error" {
+		t.Fatalf("unknown handler status -> %q, want infra_error", rBad.Status)
+	}
+
+	okExec := local.NewExecutor(local.LocalOptions{RunID: "done-run-1", RunsDir: runsDir})
+	okPlan := compileLocalTestPlan(t, "pipeline \"okp\" { shell \"done\" { command = \"echo ok\" } }", nil)
+	rOK, err := okExec.Execute(context.Background(), okPlan, rt)
+	if err != nil || rOK.Status != "ok" {
+		t.Fatalf("Execute done run = (%+v, %v)", rOK, err)
+	}
+	if _, err := okExec.Resume(context.Background(), "done-run-1", okPlan, rt); err == nil {
+		t.Fatal("expected Resume on completed run to fail")
+	}
+}
