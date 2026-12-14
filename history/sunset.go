@@ -94,6 +94,10 @@ func (s *Store) Sunset(opts SunsetOptions) (SunsetReport, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.effectiveBackend() == BackendCorkscrew {
+		return s.corkSunsetLocked(opts, mode, sunsetAt)
+	}
+
 	// Read the source first: pruning must never happen before the
 	// archive copy is secured in the tombstone below.
 	var sourceContent []byte

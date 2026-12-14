@@ -13,7 +13,7 @@ import (
 var expectedKinds = []string{
 	"pipeline", "stage", "group", "parallel", "matrix", "scatter",
 	"race", "join", "route", "loop", "swarm", "worker", "agent",
-	"shell", "exec", "container",
+	"shell", "exec", "container", "cell",
 	"verify", "gate", "approve", "pause",
 	"telemetry", "lifecycle", "retention",
 }

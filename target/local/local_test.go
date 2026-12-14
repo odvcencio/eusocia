@@ -604,3 +604,150 @@ func TestNodeTimeout(t *testing.T) {
 		t.Errorf("slow steps = %+v, want one infra_error step", steps["slow"])
 	}
 }
+
+type fakeCellRuntime struct {
+	caps      eusocia.CellCapabilities
+	execCalls int
+	destroyed int
+}
+
+type fakeCellInstance struct {
+	id string
+	rt *fakeCellRuntime
+}
+
+func (f *fakeCellRuntime) Probe(context.Context) (eusocia.CellCapabilities, error) {
+	return f.caps, nil
+}
+
+func (f *fakeCellRuntime) Resolve(_ context.Context, spec eusocia.CellSpec) (eusocia.CellResolved, error) {
+	img := spec.Toolchain
+	if img == "" {
+		img = spec.Image
+	}
+	return eusocia.CellResolved{
+		ImageDigest: "sha256:" + img,
+		Platform:    "linux/amd64",
+		Spec:        spec,
+	}, nil
+}
+
+func (f *fakeCellRuntime) Instantiate(_ context.Context, resolved eusocia.CellResolved, _ string) (eusocia.CellInstance, error) {
+	return &fakeCellInstance{id: "cell-1", rt: f}, nil
+}
+
+func (i *fakeCellInstance) ID() string                          { return i.id }
+func (i *fakeCellInstance) Effective() eusocia.CellCapabilities { return i.rt.caps }
+func (i *fakeCellInstance) Exec(_ context.Context, cmd eusocia.CellCommand, streams eusocia.CellStreams) (eusocia.CellExit, error) {
+	i.rt.execCalls++
+	if streams.Stdout != nil {
+		_, _ = streams.Stdout.Write([]byte("cell:" + strings.Join(cmd.Argv, " ") + cmd.Command))
+	}
+	return eusocia.CellExit{Code: 0}, nil
+}
+func (i *fakeCellInstance) Snapshot(context.Context) (string, error) { return "sha256:snap", nil }
+func (i *fakeCellInstance) Diff(context.Context, string) (eusocia.CellPatch, error) {
+	return eusocia.CellPatch{}, nil
+}
+func (i *fakeCellInstance) Destroy(context.Context) error {
+	i.rt.destroyed++
+	return nil
+}
+
+func TestPreflightFailsBeforeSideEffects(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+	marker := filepath.Join(workDir, "side_effect.txt")
+
+	shellNode := mkNode("prep", "shell", []eusocia.Attribute{
+		mkAttr("command", litCmd("printf ran > "+marker)),
+	}, eusocia.Controls{})
+	containerNode := mkNode("isolated", "container", []eusocia.Attribute{
+		mkAttr("image", litStr("golang:1.26")),
+		mkAttr("command", litCmd("go version")),
+	}, eusocia.Controls{})
+
+	ir := baseIR(eusocia.Region{
+		ID:    "root",
+		Kind:  eusocia.RegionGraph,
+		Nodes: []eusocia.Node{shellNode, containerNode},
+	})
+	plan := lowerOrFail(t, ir)
+	_, err := NewExecutor(LocalOptions{PipelineID: "preflight"}).Execute(context.Background(), plan, testRuntime(workDir, historyDir, nil))
+	if err == nil || !strings.Contains(err.Error(), "preflight") {
+		t.Fatalf("expected preflight error when Runtime.Cells is nil, got %v", err)
+	}
+	if _, serr := os.Stat(marker); !os.IsNotExist(serr) {
+		t.Fatalf("shell node ran despite preflight failure")
+	}
+}
+
+func TestCellRuntimeAndStepActionCache(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+	counterFile := filepath.Join(t.TempDir(), "count.txt")
+	if err := os.WriteFile(filepath.Join(workDir, "src.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cell execution through Runtime.Cells.
+	cellRT := &fakeCellRuntime{
+		caps: eusocia.CellCapabilities{Backend: "fake-cells", MaxTier: uint8(eusocia.CellTierHardened)},
+	}
+	cellNode := mkNode("verify", "cell", []eusocia.Attribute{
+		mkAttr("toolchain", litStr("cell://m31/go:1.26")),
+		mkAttr("isolation", litStr("hardened")),
+		mkAttr("argv", eusocia.Expr{Kind: eusocia.ExprList, List: []eusocia.Expr{litStr("go"), litStr("test")}}),
+	}, eusocia.Controls{})
+	irCell := baseIR(eusocia.Region{ID: "root", Kind: eusocia.RegionGraph, Nodes: []eusocia.Node{cellNode}})
+	rt := testRuntime(workDir, historyDir, nil)
+	rt.Cells = cellRT
+	receipt, err := NewExecutor(LocalOptions{PipelineID: "cell-run"}).Execute(context.Background(), lowerOrFail(t, irCell), rt)
+	if err != nil || !receipt.Succeeded {
+		t.Fatalf("cell execute = (%+v, %v), want success", receipt, err)
+	}
+	if cellRT.execCalls != 1 || cellRT.destroyed != 1 {
+		t.Errorf("cell lifecycle calls = exec:%d destroy:%d, want 1,1", cellRT.execCalls, cellRT.destroyed)
+	}
+	if receipt.Diagnostic.Environment.CellImageDigest != "sha256:cell://m31/go:1.26" {
+		t.Errorf("CellImageDigest = %q, want sha256:cell://m31/go:1.26", receipt.Diagnostic.Environment.CellImageDigest)
+	}
+
+	// 2. Step Action Cache: first run misses and increments counter, second run hits cache.
+	cachedNode := mkNode("build", "shell", []eusocia.Attribute{
+		mkAttr("command", litCmd("printf x >> "+counterFile)),
+	}, eusocia.Controls{
+		Cache: &eusocia.CachePolicy{Key: []eusocia.Expr{litStr("v1")}},
+	})
+	irCache := baseIR(eusocia.Region{ID: "root", Kind: eusocia.RegionGraph, Nodes: []eusocia.Node{cachedNode}})
+	exec := NewExecutor(LocalOptions{PipelineID: "cached-pipe"})
+
+	r1, err := exec.Execute(context.Background(), lowerOrFail(t, irCache), testRuntime(workDir, historyDir, nil))
+	if err != nil || !r1.Succeeded {
+		t.Fatalf("run 1: %v", err)
+	}
+	r2, err := exec.Execute(context.Background(), lowerOrFail(t, irCache), testRuntime(workDir, historyDir, nil))
+	if err != nil || !r2.Succeeded {
+		t.Fatalf("run 2: %v", err)
+	}
+	if !r2.Diagnostic.Steps[0].CacheHit {
+		t.Errorf("run 2 CacheHit = false, want true")
+	}
+	raw, _ := os.ReadFile(counterFile)
+	if string(raw) != "x" {
+		t.Errorf("counterFile = %q, want single execution \"x\"", string(raw))
+	}
+
+	// Mutating workspace input invalidates StepKey and re-executes cleanly.
+	if err := os.WriteFile(filepath.Join(workDir, "src.txt"), []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r3, err := exec.Execute(context.Background(), lowerOrFail(t, irCache), testRuntime(workDir, historyDir, nil))
+	if err != nil || !r3.Succeeded || r3.Diagnostic.Steps[0].CacheHit {
+		t.Fatalf("run 3 expected cache miss and success: (%+v, %v)", r3, err)
+	}
+	raw, _ = os.ReadFile(counterFile)
+	if string(raw) != "xx" {
+		t.Errorf("counterFile after edit = %q, want \"xx\"", string(raw))
+	}
+}

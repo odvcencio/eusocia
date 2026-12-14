@@ -251,7 +251,10 @@ func TestCaptureEnvironmentFingerprint(t *testing.T) {
 
 func TestRecordRunMonotonicAcrossEnvironments(t *testing.T) {
 	root := t.TempDir()
-	store := mustStore(t, root)
+	store, err := NewJSONStore(root)
+	if err != nil {
+		t.Fatalf("NewJSONStore: %v", err)
+	}
 	envA := testEnv("env-a", "target-a")
 	envB := testEnv("env-b", "target-b")
 
@@ -276,7 +279,10 @@ func TestRecordRunMonotonicAcrossEnvironments(t *testing.T) {
 
 	// Numbering persists across Store instances on the same root, and a
 	// run without an ID gets one generated.
-	reopened := mustStore(t, root)
+	reopened, err := NewJSONStore(root)
+	if err != nil {
+		t.Fatalf("reopen JSON store: %v", err)
+	}
 	fifth := makeRun("", "release", envA, testBase.Add(4*time.Hour), 500, "canceled", 5000, 50, "ok", "canceled")
 	got5 := mustRecord(t, reopened, fifth)
 	if got5.RunNumber != 5 {
@@ -378,7 +384,10 @@ func TestRecordRunConcurrentMonotonic(t *testing.T) {
 
 func TestCompactMultiRoundExactPercentiles(t *testing.T) {
 	root := t.TempDir()
-	store := mustStore(t, root)
+	store, err := NewJSONStore(root)
+	if err != nil {
+		t.Fatalf("NewJSONStore: %v", err)
+	}
 	env := testEnv("env-a", "target-a")
 
 	recordRun := func(i int) { // i is 1-based
@@ -586,7 +595,10 @@ func TestSunsetCompressedPruneAndQuery(t *testing.T) {
 		t.Fatalf("write source: %v", err)
 	}
 
-	store := mustStore(t, root)
+	store, err := NewJSONStore(root)
+	if err != nil {
+		t.Fatalf("NewJSONStore: %v", err)
+	}
 	envA := testEnv("env-a", "target-a")
 	envB := testEnv("env-b", "target-b")
 	envs := []eusocia.EnvironmentSnapshot{envA, envA, envA, envB, envB, envB}

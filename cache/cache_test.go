@@ -1,0 +1,73 @@
+package cache
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	eusocia "github.com/odvcencio/eusocia"
+)
+
+func TestActionCachePutGetRestoreAndGC(t *testing.T) {
+	workDir := t.TempDir()
+	cacheDir := filepath.Join(workDir, ".eusocia", "cache")
+	c, err := NewActionCache(cacheDir)
+	if err != nil {
+		t.Fatalf("NewActionCache: %v", err)
+	}
+
+	outFile := filepath.Join(workDir, "dist", "app.bin")
+	if err := os.MkdirAll(filepath.Dir(outFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outFile, []byte("binary-payload"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res := CachedResult{
+		NodeID:  "root.build",
+		Outputs: map[string]eusocia.Value{"ok": {Kind: eusocia.ValueBool, Bool: true}},
+	}
+	if err := c.Put("sha256:abc123", res, workDir, []string{"dist/app.bin"}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	got, ok, err := c.Get("sha256:abc123")
+	if err != nil || !ok {
+		t.Fatalf("Get = (%+v, %v, %v), want hit", got, ok, err)
+	}
+
+	// Remove artifact and restore into workspace.
+	if err := os.Remove(outFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Restore(got, workDir); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored, err := os.ReadFile(outFile)
+	if err != nil || string(restored) != "binary-payload" {
+		t.Fatalf("restored = %q, %v; want binary-payload", string(restored), err)
+	}
+
+	// Corrupt blob causes cache miss cleanly.
+	if err := os.WriteFile(c.blobPath(got.Artifacts[0].Digest), []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := c.Get("sha256:abc123"); ok {
+		t.Fatal("expected corrupted blob to miss cache")
+	}
+
+	// Put expired entry and run GC.
+	old := CachedResult{NodeID: "root.old", CreatedAt: time.Now().UTC().Add(-48 * time.Hour)}
+	if err := c.Put("sha256:oldkey", old, workDir, []string{"dist/app.bin"}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := c.GC(24 * time.Hour)
+	if err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	if rep.ActionsRemoved < 1 {
+		t.Errorf("GC ActionsRemoved = %d, want >= 1", rep.ActionsRemoved)
+	}
+}

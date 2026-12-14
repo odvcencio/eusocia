@@ -22,6 +22,7 @@ import (
 
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/adapter/stdio"
+	"github.com/odvcencio/eusocia/cache"
 	"github.com/odvcencio/eusocia/compile"
 	"github.com/odvcencio/eusocia/history"
 	"github.com/odvcencio/eusocia/target/local"
@@ -68,6 +69,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdAdapters(args[1:], stdout, stderr)
 	case "history":
 		return cmdHistory(args[1:], stdout, stderr)
+	case "cache":
+		return cmdCache(args[1:], stdout, stderr)
 	case "sunset":
 		return cmdSunset(args[1:], stdout, stderr)
 	default:
@@ -82,15 +85,21 @@ func printUsage(w io.Writer) {
 
 Commands:
   parse [--format sexpr|json] <file.eus>
-  check [--allow-sunset] [--target NAME] [--adapter-schema FILE]... [--format text|json] <file.eus>
+  check [--allow-sunset] [--target NAME] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
   fmt [--check|-w] <file.eus>
-  explain [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
-  emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--adapter-schema FILE]... [-o FILE] <file.eus>
-  run [--dir DIR] [--history-dir DIR] [--lockfile FILE] [--pipeline NAME] [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
+  explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
+  emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
+  run [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
   adapters verify <eusocia.adapters.lock>
-  history [--dir DIR] [--pipeline NAME] [--env HASH] [--format text|json]
-  history compact [--dir DIR] --pipeline NAME [--keep-runs N] [--keep-for DUR]
-  sunset [--dir DIR] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
+  history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
+  history compact [--dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]
+  history search [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--kind run|sunset|resolution] [--limit N] [--format text|json] <query>
+  history compare [--dir DIR] [--backend corkscrew|json] --pipeline NAME (--from-plan A --to-plan B | --from-env A --to-env B) [--format text|json]
+  history at [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] --at RFC3339 [--format text|json]
+  history flush [--dir DIR] [--backend corkscrew|json]
+  history recall [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--limit N] [--format text|json] <query>
+  cache gc [--dir DIR] [--max-age DUR]
+  sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
 `)
 }
 
@@ -269,17 +278,111 @@ func validateFormat(command, format, def string, allowed ...string) (string, err
 }
 
 // compileOptions builds compile.Options from the common flags.
-func compileOptions(pf parsedFlags, targetName string) compile.Options {
+func compileOptions(pf parsedFlags, targetName string) (compile.Options, error) {
+	params, err := parseCLIParams(pf.getAll("param"))
+	if err != nil {
+		return compile.Options{}, err
+	}
 	return compile.Options{
 		AllowSunset:    pf.boolean("allow-sunset"),
 		TargetName:     targetName,
 		AdapterSchemas: pf.getAll("adapter-schema"),
+		Params:         params,
+	}, nil
+}
+
+func parseCLIParams(raws []string) (map[string]eusocia.Value, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]eusocia.Value, len(raws))
+	for _, raw := range raws {
+		idx := strings.IndexByte(raw, '=')
+		if idx <= 0 {
+			return nil, fmt.Errorf("invalid --param %q: expected KEY=VALUE", raw)
+		}
+		key := strings.TrimSpace(raw[:idx])
+		if key == "" {
+			return nil, fmt.Errorf("invalid --param %q: empty key", raw)
+		}
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("duplicate --param %q", key)
+		}
+		val, err := parseCLIParamValue(raw[idx+1:])
+		if err != nil {
+			return nil, fmt.Errorf("invalid --param %q: %w", raw, err)
+		}
+		out[key] = val
+	}
+	return out, nil
+}
+
+func parseCLIParamValue(raw string) (eusocia.Value, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch trimmed {
+	case "true":
+		return eusocia.Value{Kind: eusocia.ValueBool, Bool: true}, nil
+	case "false":
+		return eusocia.Value{Kind: eusocia.ValueBool, Bool: false}, nil
+	}
+	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil && trimmed != "" && trimmed[0] != '+' {
+		return eusocia.Value{Kind: eusocia.ValueInt, Int: n}, nil
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return eusocia.Value{}, fmt.Errorf("parse JSON value: %w", err)
+		}
+		return jsonAnyToEusValue(v)
+	}
+	return eusocia.Value{Kind: eusocia.ValueString, String: raw}, nil
+}
+
+func jsonAnyToEusValue(v any) (eusocia.Value, error) {
+	switch tv := v.(type) {
+	case bool:
+		return eusocia.Value{Kind: eusocia.ValueBool, Bool: tv}, nil
+	case json.Number:
+		s := tv.String()
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return eusocia.Value{Kind: eusocia.ValueInt, Int: n}, nil
+		}
+		return eusocia.Value{Kind: eusocia.ValueDecimal, Decimal: s}, nil
+	case string:
+		return eusocia.Value{Kind: eusocia.ValueString, String: tv}, nil
+	case []any:
+		list := make([]eusocia.Value, 0, len(tv))
+		for _, elem := range tv {
+			ev, err := jsonAnyToEusValue(elem)
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			list = append(list, ev)
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: list}, nil
+	case map[string]any:
+		m := make(map[string]eusocia.Value, len(tv))
+		for k, elem := range tv {
+			ev, err := jsonAnyToEusValue(elem)
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			m[k] = ev
+		}
+		return eusocia.Value{Kind: eusocia.ValueMap, Map: m}, nil
+	case nil:
+		return eusocia.Value{Kind: eusocia.ValueString, String: ""}, nil
+	default:
+		return eusocia.Value{}, fmt.Errorf("unsupported JSON parameter type %T", v)
 	}
 }
 
 var commonCompileFlags = []flagSpec{
 	{name: "allow-sunset", aliases: []string{"allow_sunset"}},
 	{name: "adapter-schema", aliases: []string{"adapter_schema"}, hasValue: true},
+	{name: "param", hasValue: true},
 	{name: "target", hasValue: true},
 	{name: "format", hasValue: true},
 }
@@ -371,7 +474,11 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 
-	_, diags, err := compile.File(file, compileOptions(pf, pf.get("target")))
+	copts, err := compileOptions(pf, pf.get("target"))
+	if err != nil {
+		return usageError(stderr, "check", err)
+	}
+	_, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "check", err)
 	}
@@ -466,7 +573,11 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 
-	ir, diags, err := compile.File(file, compileOptions(pf, ""))
+	copts, err := compileOptions(pf, "")
+	if err != nil {
+		return usageError(stderr, "explain", err)
+	}
+	ir, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "explain", err)
 	}
@@ -519,7 +630,11 @@ func cmdEmit(args []string, stdout, stderr io.Writer) int {
 		target = "eusocia-ir-json"
 	}
 
-	ir, diags, err := compile.File(file, compileOptions(pf, target))
+	copts, err := compileOptions(pf, target)
+	if err != nil {
+		return usageError(stderr, "emit", err)
+	}
+	ir, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "emit", err)
 	}
@@ -626,12 +741,24 @@ func cmdAdaptersVerify(args []string, stdout, stderr io.Writer) int {
 // --- history --------------------------------------------------------------
 
 func cmdHistory(args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 && args[0] == "compact" {
-		return cmdHistoryCompact(args[1:], stdout, stderr)
-	}
-	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-		printUsage(stdout)
-		return exitOK
+	if len(args) > 0 {
+		switch args[0] {
+		case "compact":
+			return cmdHistoryCompact(args[1:], stdout, stderr)
+		case "search":
+			return cmdHistorySearch(args[1:], stdout, stderr)
+		case "compare":
+			return cmdHistoryCompare(args[1:], stdout, stderr)
+		case "at":
+			return cmdHistoryAt(args[1:], stdout, stderr)
+		case "flush":
+			return cmdHistoryFlush(args[1:], stdout, stderr)
+		case "recall":
+			return cmdHistoryRecall(args[1:], stdout, stderr)
+		case "-h", "--help", "help":
+			printUsage(stdout)
+			return exitOK
+		}
 	}
 	return cmdHistoryQuery(args, stdout, stderr)
 }
@@ -651,13 +778,14 @@ type historyJSONOutput struct {
 	Sunsets            []eusocia.SunsetRecord        `json:"sunsets"`
 }
 
-func openHistoryStore(dir string) (*history.Store, error) {
-	return history.NewStore(dir)
+func openHistoryStore(dir, backend string) (*history.Store, error) {
+	return history.NewStoreWithBackend(dir, history.BackendKind(strings.TrimSpace(backend)))
 }
 
 func cmdHistoryQuery(args []string, stdout, stderr io.Writer) int {
 	pf, err := parseFlags(args, []flagSpec{
 		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "env", aliases: []string{"env-fingerprint"}, hasValue: true},
 		{name: "format", hasValue: true},
@@ -677,7 +805,7 @@ func cmdHistoryQuery(args []string, stdout, stderr io.Writer) int {
 		return usageError(stderr, "history", err)
 	}
 
-	store, err := openHistoryStore(pf.get("dir"))
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
 	if err != nil {
 		return failError(stderr, "history", err)
 	}
@@ -691,6 +819,10 @@ func cmdHistoryQuery(args []string, stdout, stderr io.Writer) int {
 		return failError(stderr, "history", err)
 	}
 
+	return writeHistoryQueryResult(stdout, stderr, "history", format, pipeline, result)
+}
+
+func writeHistoryQueryResult(stdout, stderr io.Writer, cmd, format, pipeline string, result history.QueryResult) int {
 	if format == "json" {
 		out := historyJSONOutput{
 			TotalRuns:          result.TotalRuns,
@@ -717,7 +849,7 @@ func cmdHistoryQuery(args []string, stdout, stderr io.Writer) int {
 		}
 		data, merr := json.MarshalIndent(out, "", "  ")
 		if merr != nil {
-			return failError(stderr, "history", merr)
+			return failError(stderr, cmd, merr)
 		}
 		ensureNewline(stdout, data)
 		return exitOK
@@ -812,6 +944,7 @@ func parseKeepFor(s string) (time.Duration, error) {
 func cmdHistoryCompact(args []string, stdout, stderr io.Writer) int {
 	pf, err := parseFlags(args, []flagSpec{
 		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "keep-runs", hasValue: true},
 		{name: "keep-for", hasValue: true},
@@ -847,7 +980,7 @@ func cmdHistoryCompact(args []string, stdout, stderr io.Writer) int {
 		policy.KeepDetailedFor = d
 	}
 
-	store, err := openHistoryStore(pf.get("dir"))
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
 	if err != nil {
 		return failError(stderr, "history compact", err)
 	}
@@ -862,6 +995,321 @@ func cmdHistoryCompact(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "BytesReclaimed: %d\n", report.BytesReclaimed)
 	fmt.Fprintf(stdout, "BytesBefore: %d\n", report.BytesBefore)
 	fmt.Fprintf(stdout, "BytesAfter: %d\n", report.BytesAfter)
+	return exitOK
+}
+
+func cmdHistorySearch(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
+		{name: "pipeline", hasValue: true},
+		{name: "env", aliases: []string{"env-fingerprint"}, hasValue: true},
+		{name: "kind", hasValue: true},
+		{name: "limit", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "history search", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	format, err := validateFormat("history search", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "history search", err)
+	}
+	limit := 10
+	if raw := strings.TrimSpace(pf.get("limit")); raw != "" {
+		n, perr := strconv.Atoi(raw)
+		if perr != nil || n <= 0 {
+			return usageError(stderr, "history search", fmt.Errorf("invalid --limit %q", raw))
+		}
+		limit = n
+	}
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
+	if err != nil {
+		return failError(stderr, "history search", err)
+	}
+	hits, err := store.Search(history.SearchQuery{
+		Query:          strings.Join(pf.positionals, " "),
+		PipelineID:     pf.get("pipeline"),
+		EnvFingerprint: pf.get("env"),
+		Kind:           pf.get("kind"),
+		Limit:          limit,
+	})
+	if err != nil {
+		return failError(stderr, "history search", err)
+	}
+	if format == "json" {
+		if hits == nil {
+			hits = []history.SearchHit{}
+		}
+		data, merr := json.MarshalIndent(hits, "", "  ")
+		if merr != nil {
+			return failError(stderr, "history search", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	if len(hits) == 0 {
+		fmt.Fprintln(stdout, "(no hits)")
+		return exitOK
+	}
+	for _, h := range hits {
+		fmt.Fprintf(stdout, "%s\tkind=%s\tpipeline=%s\tstatus=%s\tscore=%.3f\t%s\n",
+			h.ID, h.Kind, h.PipelineID, h.Status, h.Score, h.Summary)
+	}
+	return exitOK
+}
+
+func cmdHistoryCompare(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
+		{name: "pipeline", hasValue: true},
+		{name: "from-plan", aliases: []string{"from_plan"}, hasValue: true},
+		{name: "to-plan", aliases: []string{"to_plan"}, hasValue: true},
+		{name: "from-env", aliases: []string{"from_env"}, hasValue: true},
+		{name: "to-env", aliases: []string{"to_env"}, hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "history compare", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 0 {
+		return usageError(stderr, "history compare", fmt.Errorf("unexpected argument %q", pf.positionals[0]))
+	}
+	format, err := validateFormat("history compare", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "history compare", err)
+	}
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
+	if err != nil {
+		return failError(stderr, "history compare", err)
+	}
+	rep, err := store.Compare(history.CompareOptions{
+		PipelineID: pf.get("pipeline"),
+		FromPlan:   pf.get("from-plan"),
+		ToPlan:     pf.get("to-plan"),
+		FromEnv:    pf.get("from-env"),
+		ToEnv:      pf.get("to-env"),
+	})
+	if err != nil {
+		return failError(stderr, "history compare", err)
+	}
+	if format == "json" {
+		data, merr := json.MarshalIndent(rep, "", "  ")
+		if merr != nil {
+			return failError(stderr, "history compare", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	fmt.Fprintf(stdout, "Pipeline: %s (%s)\n", rep.PipelineID, rep.Dimension)
+	fmt.Fprintf(stdout, "From (%s): runs=%d success=%d (%.1f%%) p50=%dms p95=%dms\n",
+		rep.From.Label, rep.From.Runs, rep.From.Success, rep.From.SuccessRate*100, rep.From.P50MS, rep.From.P95MS)
+	fmt.Fprintf(stdout, "To (%s): runs=%d success=%d (%.1f%%) p50=%dms p95=%dms\n",
+		rep.To.Label, rep.To.Runs, rep.To.Success, rep.To.SuccessRate*100, rep.To.P50MS, rep.To.P95MS)
+	fmt.Fprintf(stdout, "Delta: success=%+.1fpp p50=%+.1f%% p95=%+.1f%%\n",
+		rep.SuccessDeltaPP, rep.P50DeltaPct, rep.P95DeltaPct)
+	for _, sd := range rep.StepDeltas {
+		fmt.Fprintf(stdout, "  step %s: from=%dms to=%dms (%.1f%%) pass=%.1f%%->%.1f%%\n",
+			sd.StepKey, sd.FromP50MS, sd.ToP50MS, sd.LatencyDeltaPct, sd.FromPassRate*100, sd.ToPassRate*100)
+	}
+	return exitOK
+}
+
+func cmdHistoryAt(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
+		{name: "pipeline", hasValue: true},
+		{name: "env", aliases: []string{"env-fingerprint"}, hasValue: true},
+		{name: "at", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "history at", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 0 {
+		return usageError(stderr, "history at", fmt.Errorf("unexpected argument %q", pf.positionals[0]))
+	}
+	format, err := validateFormat("history at", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "history at", err)
+	}
+	atRaw := strings.TrimSpace(pf.get("at"))
+	if atRaw == "" {
+		return usageError(stderr, "history at", fmt.Errorf("--at RFC3339 timestamp is required"))
+	}
+	ts, err := time.Parse(time.RFC3339Nano, atRaw)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339, atRaw)
+		if err != nil {
+			return usageError(stderr, "history at", fmt.Errorf("invalid --at %q: want RFC3339", atRaw))
+		}
+	}
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
+	if err != nil {
+		return failError(stderr, "history at", err)
+	}
+	pipeline := pf.get("pipeline")
+	res, err := store.QueryAt(history.QueryFilter{
+		PipelineID:     pipeline,
+		EnvFingerprint: pf.get("env"),
+	}, ts)
+	if err != nil {
+		return failError(stderr, "history at", err)
+	}
+	return writeHistoryQueryResult(stdout, stderr, "history at", format, pipeline, res)
+}
+
+func cmdHistoryFlush(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "history flush", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 0 {
+		return usageError(stderr, "history flush", fmt.Errorf("unexpected argument %q", pf.positionals[0]))
+	}
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
+	if err != nil {
+		return failError(stderr, "history flush", err)
+	}
+	n, err := store.Flush()
+	if err != nil {
+		return failError(stderr, "history flush", err)
+	}
+	fmt.Fprintf(stdout, "Flushed: %d\n", n)
+	return exitOK
+}
+
+func cmdHistoryRecall(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
+		{name: "pipeline", hasValue: true},
+		{name: "limit", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "history recall", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	format, err := validateFormat("history recall", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "history recall", err)
+	}
+	limit := 5
+	if raw := strings.TrimSpace(pf.get("limit")); raw != "" {
+		n, perr := strconv.Atoi(raw)
+		if perr != nil || n <= 0 {
+			return usageError(stderr, "history recall", fmt.Errorf("invalid --limit %q", raw))
+		}
+		limit = n
+	}
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
+	if err != nil {
+		return failError(stderr, "history recall", err)
+	}
+	recs, err := store.RecallResolutions(pf.get("pipeline"), strings.Join(pf.positionals, " "), limit)
+	if err != nil {
+		return failError(stderr, "history recall", err)
+	}
+	if format == "json" {
+		if recs == nil {
+			recs = []history.ResolutionRecord{}
+		}
+		data, merr := json.MarshalIndent(recs, "", "  ")
+		if merr != nil {
+			return failError(stderr, "history recall", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	if len(recs) == 0 {
+		fmt.Fprintln(stdout, "(no matching resolutions)")
+		return exitOK
+	}
+	for _, r := range recs {
+		fmt.Fprintf(stdout, "%s\tpipeline=%s\tfix=%s\t%s\n", r.ID, r.PipelineID, r.FixCommit, r.Explanation)
+	}
+	return exitOK
+}
+
+// --- cache ----------------------------------------------------------------
+
+func cmdCache(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, "eusocia cache: expected subcommand \"gc\"\n")
+		printUsage(stderr)
+		return exitUsage
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return exitOK
+	case "gc":
+		return cmdCacheGC(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "eusocia cache: unknown subcommand %q\n", args[0])
+		printUsage(stderr)
+		return exitUsage
+	}
+}
+
+func cmdCacheGC(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "max-age", aliases: []string{"max_age"}, hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "cache gc", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 0 {
+		return usageError(stderr, "cache gc", fmt.Errorf("unexpected argument %q", pf.positionals[0]))
+	}
+	maxAge := 7 * 24 * time.Hour
+	if raw := strings.TrimSpace(pf.get("max-age")); raw != "" {
+		d, perr := parseKeepFor(raw)
+		if perr != nil {
+			return usageError(stderr, "cache gc", fmt.Errorf("invalid --max-age %q: %v", raw, perr))
+		}
+		maxAge = d
+	}
+	c, err := cache.NewActionCache(pf.get("dir"))
+	if err != nil {
+		return failError(stderr, "cache gc", err)
+	}
+	rep, err := c.GC(maxAge)
+	if err != nil {
+		return failError(stderr, "cache gc", err)
+	}
+	fmt.Fprintf(stdout, "ActionsRemoved: %d\nBlobsRemoved: %d\nBytesReclaimed: %d\n",
+		rep.ActionsRemoved, rep.BlobsRemoved, rep.BytesReclaimed)
 	return exitOK
 }
 
@@ -900,6 +1348,7 @@ func parseArchiveMode(raw string) (eusocia.ArchiveSourceMode, error) {
 func cmdSunset(args []string, stdout, stderr io.Writer) int {
 	pf, err := parseFlags(args, []flagSpec{
 		{name: "dir", hasValue: true},
+		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "reason", hasValue: true},
 		{name: "replaced-by", hasValue: true},
@@ -934,7 +1383,7 @@ func cmdSunset(args []string, stdout, stderr io.Writer) int {
 		return usageError(stderr, "sunset", fmt.Errorf("could not derive a pipeline id from %s; pass --pipeline", file))
 	}
 
-	store, err := openHistoryStore(pf.get("dir"))
+	store, err := openHistoryStore(pf.get("dir"), pf.get("backend"))
 	if err != nil {
 		return failError(stderr, "sunset", err)
 	}
@@ -969,6 +1418,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	specs := append(append([]flagSpec{}, commonCompileFlags...),
 		flagSpec{name: "dir", hasValue: true},
 		flagSpec{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
+		flagSpec{name: "backend", hasValue: true},
+		flagSpec{name: "cache-dir", aliases: []string{"cache_dir"}, hasValue: true},
+		flagSpec{name: "no-cache", aliases: []string{"no_cache"}},
+		flagSpec{name: "refresh-cache", aliases: []string{"refresh_cache"}},
 		flagSpec{name: "lockfile", hasValue: true},
 		flagSpec{name: "pipeline", hasValue: true},
 	)
@@ -989,7 +1442,11 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 
-	ir, diags, err := compile.File(file, compileOptions(pf, local.TargetID))
+	copts, err := compileOptions(pf, local.TargetID)
+	if err != nil {
+		return usageError(stderr, "run", err)
+	}
+	ir, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "run", err)
 	}
@@ -1004,7 +1461,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 
 	tgt := local.NewTarget()
-	plan, lowerDiags := tgt.Lower(ir, eusocia.LowerOptions{})
+	plan, lowerDiags := tgt.Lower(ir, eusocia.LowerOptions{Params: copts.Params})
 	if eusocia.HasErrors(lowerDiags) {
 		printDiagnostics(stderr, lowerDiags)
 		return exitError
@@ -1015,10 +1472,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		workDir = "."
 	}
 	exec := local.NewExecutor(local.LocalOptions{
-		PipelineID:   pf.get("pipeline"),
-		SourcePath:   file,
-		LockfilePath: pf.get("lockfile"),
-		AllowSunset:  pf.boolean("allow-sunset"),
+		PipelineID:     pf.get("pipeline"),
+		SourcePath:     file,
+		LockfilePath:   pf.get("lockfile"),
+		AllowSunset:    pf.boolean("allow-sunset"),
+		NoCache:        pf.boolean("no-cache"),
+		RefreshCache:   pf.boolean("refresh-cache"),
+		CacheDir:       pf.get("cache-dir"),
+		HistoryBackend: pf.get("backend"),
 	})
 	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
 		WorkDir:    workDir,

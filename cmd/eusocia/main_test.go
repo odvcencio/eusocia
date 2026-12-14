@@ -668,3 +668,126 @@ pipeline "retired" {
 		t.Fatalf("run --allow-sunset code = %d, want 0 (stderr: %s stdout: %s)", code, stderr, stdout)
 	}
 }
+
+func TestCLIParamsAndHistoryVerbsAndCacheGC(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(workDir, ".eusocia", "history")
+	cacheDir := filepath.Join(workDir, ".eusocia", "cache")
+	eusPath := filepath.Join(workDir, "verify.eus")
+	src := `
+param pkg: string = "./..."
+param retries: int = 1
+param verbose: bool = false
+pipeline "verify" {
+  shell "echo" {
+    command = "printf ok > marker.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write verify.eus: %v", err)
+	}
+
+	// Valid --param binding on check + run.
+	_, stderr, code := runCmd(t, "check", "--param", "pkg=./pkg", "--param", "retries=3", "--param", "verbose=true", eusPath)
+	if code != 0 {
+		t.Fatalf("check --param code = %d (stderr: %s)", code, stderr)
+	}
+	// Duplicate --param is rejected.
+	if _, _, code := runCmd(t, "check", "--param", "pkg=a", "--param", "pkg=b", eusPath); code == 0 {
+		t.Fatal("duplicate --param: expected nonzero exit code")
+	}
+
+	// Run 1 with param set A.
+	stdout, stderr, code := runCmd(t, "run", "--dir", workDir, "--history-dir", historyDir, "--cache-dir", cacheDir, "--param", "pkg=./a", "--format", "json", eusPath)
+	if code != 0 {
+		t.Fatalf("run 1 code = %d (stderr: %s stdout: %s)", code, stderr, stdout)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	cutoff := time.Now().UTC().Format(time.RFC3339Nano)
+	time.Sleep(15 * time.Millisecond)
+
+	// Run 2 with --no-cache and different param set B.
+	stdout, stderr, code = runCmd(t, "run", "--dir", workDir, "--history-dir", historyDir, "--cache-dir", cacheDir, "--no-cache", "--param", "pkg=./b", "--format", "json", eusPath)
+	if code != 0 {
+		t.Fatalf("run 2 code = %d (stderr: %s stdout: %s)", code, stderr, stdout)
+	}
+
+	// history at before Run 2 sees TotalRuns == 1.
+	atOut, atErr, code := runCmd(t, "history", "at", "--dir", historyDir, "--pipeline", "verify", "--at", cutoff, "--format", "json")
+	if code != 0 {
+		t.Fatalf("history at code = %d (stderr: %s)", code, atErr)
+	}
+	var atRes historyJSONOutput
+	if err := json.Unmarshal([]byte(atOut), &atRes); err != nil {
+		t.Fatalf("unmarshal history at: %v\n%s", err, atOut)
+	}
+	if atRes.TotalRuns != 1 {
+		t.Fatalf("history at TotalRuns = %d, want 1", atRes.TotalRuns)
+	}
+
+	// history search + flush + recall.
+	store, err := history.NewStore(historyDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	_, err = store.RecordResolution(history.ResolutionRecord{
+		PipelineID:  "verify",
+		Diagnostic:  "WAL writer revision mismatch",
+		FixCommit:   "cafebabe",
+		Explanation: "Publish revision after WAL commit",
+	})
+	if err != nil {
+		t.Fatalf("RecordResolution: %v", err)
+	}
+	if _, stderr, code := runCmd(t, "history", "flush", "--dir", historyDir); code != 0 {
+		t.Fatalf("history flush code = %d (stderr: %s)", code, stderr)
+	}
+	searchOut, searchErr, code := runCmd(t, "history", "search", "--dir", historyDir, "--pipeline", "verify", "--format", "json", "verify")
+	if code != 0 {
+		t.Fatalf("history search code = %d (stderr: %s)", code, searchErr)
+	}
+	var hits []history.SearchHit
+	if err := json.Unmarshal([]byte(searchOut), &hits); err != nil || len(hits) == 0 {
+		t.Fatalf("history search = (%v, %+v), want non-empty hits", err, hits)
+	}
+	recallOut, recallErr, code := runCmd(t, "history", "recall", "--dir", historyDir, "--pipeline", "verify", "--format", "json", "WAL writer revision")
+	if code != 0 {
+		t.Fatalf("history recall code = %d (stderr: %s)", code, recallErr)
+	}
+	var recs []history.ResolutionRecord
+	if err := json.Unmarshal([]byte(recallOut), &recs); err != nil || len(recs) == 0 || recs[0].FixCommit != "cafebabe" {
+		t.Fatalf("history recall = (%v, %+v), want FixCommit cafebabe", err, recs)
+	}
+
+	// Seed JSON backend history compare check.
+	jsonHistDir := filepath.Join(workDir, ".eusocia", "json-hist")
+	jStore, err := history.NewStoreWithBackend(jsonHistDir, history.BackendJSON)
+	if err != nil {
+		t.Fatalf("NewStoreWithBackend json: %v", err)
+	}
+	if _, err := jStore.RecordRun(eusocia.RunDiagnostic{PipelineID: "verify", ConfigVersion: "v1", Status: "ok", TotalDurationMS: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jStore.RecordRun(eusocia.RunDiagnostic{PipelineID: "verify", ConfigVersion: "v2", Status: "ok", TotalDurationMS: 100}); err != nil {
+		t.Fatal(err)
+	}
+	cmpOut, cmpErr, code := runCmd(t, "history", "compare", "--dir", jsonHistDir, "--backend", "json", "--pipeline", "verify", "--from-plan", "v1", "--to-plan", "v2", "--format", "json")
+	if code != 0 {
+		t.Fatalf("history compare code = %d (stderr: %s)", code, cmpErr)
+	}
+	var cmpRep history.CompareReport
+	if err := json.Unmarshal([]byte(cmpOut), &cmpRep); err != nil {
+		t.Fatalf("unmarshal compare: %v\n%s", err, cmpOut)
+	}
+	if cmpRep.From.Runs != 1 || cmpRep.To.Runs != 1 || cmpRep.P50DeltaPct != 100 {
+		t.Fatalf("unexpected CompareReport: %+v", cmpRep)
+	}
+
+	// cache gc
+	gcOut, gcErr, code := runCmd(t, "cache", "gc", "--dir", cacheDir, "--max-age", "0s")
+	if code != 0 || !strings.Contains(gcOut, "ActionsRemoved:") {
+		t.Fatalf("cache gc code=%d out=%q err=%q", code, gcOut, gcErr)
+	}
+}

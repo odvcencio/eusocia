@@ -32,7 +32,7 @@ const (
 var coreBodyKinds = []string{
 	"pipeline", "stage", "group", "parallel", "matrix", "scatter",
 	"race", "join", "route", "loop", "swarm", "worker", "agent",
-	"shell", "exec", "container", "verify", "gate", "approve", "pause",
+	"shell", "exec", "container", "cell", "verify", "gate", "approve", "pause",
 }
 
 // DialectRef returns the identifier of the universal core dialect.
@@ -311,6 +311,26 @@ func Schema() eusocia.Schema {
 				AllControls().
 				Build(),
 
+			"cell": addChildren(
+				addProcessPorts(
+					addExecAttrs(
+						eusocia.NewKind("cell").
+							Describe("Run work inside an isolated disposable workspace and toolchain Cell.").
+							Optional("toolchain", stringType(), nil, "immutable toolchain bundle reference").
+							Optional("image", stringType(), nil, "container or cell image reference").
+							Optional("workspace", stringType(), nil, "workspace isolation mode (cow, readonly, host)").
+							Optional("isolation", stringType(), nil, "isolation tier (workspace, hardened, vm)").
+							Optional("network", stringType(), nil, "network policy (none, proxy, host)").
+							Optional("cpu", decimalType(), nil, "CPU quota limit").
+							Optional("memory", bytesType(), nil, "memory limit").
+							Optional("pids", intType(), nil, "maximum PIDs").
+							Optional("command", commandType(), nil, "raw command run in the cell").
+							Optional("argv", listOf(stringType()), nil, "structured argv run in the cell"))),
+				0, unbounded, coreBodyKinds...).
+				Effects(eusocia.Effect("execute")).
+				AllControls().
+				Build(),
+
 			"verify": eusocia.NewKind("verify").
 				Describe("Run a verification command and report an ok result with evidence.").
 				Optional("command", commandType(), nil, "raw verification command").
@@ -422,6 +442,7 @@ func Schema() eusocia.Schema {
 func boolType() eusocia.Type     { return eusocia.Type{Kind: eusocia.TypeBool} }
 func stringType() eusocia.Type   { return eusocia.Type{Kind: eusocia.TypeString} }
 func intType() eusocia.Type      { return eusocia.Type{Kind: eusocia.TypeInt} }
+func decimalType() eusocia.Type  { return eusocia.Type{Kind: eusocia.TypeDecimal} }
 func durationType() eusocia.Type { return eusocia.Type{Kind: eusocia.TypeDuration} }
 func bytesType() eusocia.Type    { return eusocia.Type{Kind: eusocia.TypeBytes} }
 func moneyType() eusocia.Type    { return eusocia.Type{Kind: eusocia.TypeMoney} }

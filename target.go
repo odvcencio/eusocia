@@ -68,6 +68,7 @@ type Runtime struct {
 	Secrets    func(context.Context, string) (string, error) `json:"-"`
 	Env        func(string) string                           `json:"-"`
 	HistoryDir string                                        `json:"history_dir,omitempty"`
+	Cells      CellRuntime                                   `json:"-"`
 }
 
 // Capabilities declares what a target honestly supports. A capability

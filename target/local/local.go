@@ -171,6 +171,14 @@ type LocalOptions struct {
 	Lockfile *eusocia.AdapterLockfile
 	// AllowSunset permits executing an IR whose lifecycle is sunset.
 	AllowSunset bool
+	// NoCache disables reading from or writing to the local action cache.
+	NoCache bool
+	// RefreshCache bypasses action cache lookups while still publishing fresh results.
+	RefreshCache bool
+	// CacheDir overrides the action cache root (defaults to <workDir>/.eusocia/cache).
+	CacheDir string
+	// HistoryBackend selects the history storage engine ("corkscrew" or "json").
+	HistoryBackend string
 	// OnEvent, when set, receives events streamed by BYO adapters.
 	OnEvent func(eusocia.AdapterEvent)
 }
@@ -197,6 +205,18 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		}
 		if o.AllowSunset {
 			out.AllowSunset = true
+		}
+		if o.NoCache {
+			out.NoCache = true
+		}
+		if o.RefreshCache {
+			out.RefreshCache = true
+		}
+		if o.CacheDir != "" {
+			out.CacheDir = o.CacheDir
+		}
+		if o.HistoryBackend != "" {
+			out.HistoryBackend = o.HistoryBackend
 		}
 		if o.OnEvent != nil {
 			out.OnEvent = o.OnEvent

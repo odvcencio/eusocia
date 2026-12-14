@@ -1,0 +1,420 @@
+package local
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"strings"
+
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/cache"
+	"github.com/odvcencio/eusocia/execution"
+)
+
+func preflightIR(ctx context.Context, root *eusocia.Region, rt eusocia.Runtime) error {
+	if root == nil {
+		return nil
+	}
+	var needsCell []eusocia.Node
+	var walk func(r *eusocia.Region) error
+	walk = func(r *eusocia.Region) error {
+		for _, n := range r.Nodes {
+			switch kindName(&n) {
+			case "approve":
+				return fmt.Errorf("local-shell: preflight: node %q: approval is not supported by the local-shell target", n.ID)
+			case "pause":
+				return fmt.Errorf("local-shell: preflight: node %q: pause is not supported by the local-shell target", n.ID)
+			case "container", "cell":
+				needsCell = append(needsCell, n)
+			}
+		}
+		for i := range r.Children {
+			if err := walk(&r.Children[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(root); err != nil {
+		return err
+	}
+	if len(needsCell) == 0 {
+		return nil
+	}
+	if rt.Cells == nil {
+		return fmt.Errorf("local-shell: preflight: node %q (%s) requires Runtime.Cells (no CellRuntime configured)", needsCell[0].ID, kindName(&needsCell[0]))
+	}
+	caps, err := rt.Cells.Probe(ctx)
+	if err != nil {
+		return fmt.Errorf("local-shell: preflight: probe cell runtime: %w", err)
+	}
+	for _, n := range needsCell {
+		spec := cellSpecFromStaticNode(&n)
+		if uint8(spec.MinimumTier) > caps.MaxTier {
+			return fmt.Errorf("local-shell: preflight: node %q requires isolation tier %d, runtime %q supports max tier %d", n.ID, spec.MinimumTier, caps.Backend, caps.MaxTier)
+		}
+	}
+	return nil
+}
+
+func cellSpecFromStaticNode(n *eusocia.Node) eusocia.CellSpec {
+	var spec eusocia.CellSpec
+	for _, a := range n.Config {
+		if a.Value.Kind != eusocia.ExprLiteral || a.Value.Literal == nil {
+			continue
+		}
+		lit := a.Value.Literal
+		switch a.Name {
+		case "image":
+			spec.Image = lit.String
+		case "toolchain":
+			spec.Toolchain = lit.String
+		case "workspace":
+			spec.Workspace = lit.String
+		case "network":
+			spec.Network.Mode = lit.String
+		case "isolation":
+			spec.MinimumTier = parseCellTier(lit.String)
+		case "memory":
+			spec.Limits.MemoryBytes = lit.Bytes
+		case "pids":
+			spec.Limits.MaxPIDs = lit.Int
+		}
+	}
+	if n.Controls.Timeout != nil {
+		spec.Limits.Timeout = *n.Controls.Timeout
+	}
+	return spec
+}
+
+func parseCellTier(raw string) eusocia.CellTier {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "hardened", "t1":
+		return eusocia.CellTierHardened
+	case "vm", "dedicated_vm", "t2":
+		return eusocia.CellTierDedicatedVM
+	default:
+		return eusocia.CellTierWorkspace
+	}
+}
+
+func (st *execState) registerCell(nodeID, imageDigest string, inst eusocia.CellInstance) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.activeCells == nil {
+		st.activeCells = make(map[string]eusocia.CellInstance)
+	}
+	st.activeCells[nodeID] = inst
+	if imageDigest != "" {
+		st.cellImages = append(st.cellImages, imageDigest)
+	}
+}
+
+func (st *execState) cellForNode(nodeID string) eusocia.CellInstance {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.activeCells) == 0 {
+		return nil
+	}
+	var bestPrefix string
+	var best eusocia.CellInstance
+	for prefix, inst := range st.activeCells {
+		if nodeID == prefix || strings.HasPrefix(nodeID, prefix+".") {
+			if len(prefix) > len(bestPrefix) {
+				bestPrefix = prefix
+				best = inst
+			}
+		}
+	}
+	return best
+}
+
+func (st *execState) firstCellImageDigest() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.cellImages) == 0 {
+		return ""
+	}
+	return st.cellImages[0]
+}
+
+func (st *execState) destroyCells() {
+	st.mu.Lock()
+	cells := make([]eusocia.CellInstance, 0, len(st.activeCells))
+	for _, inst := range st.activeCells {
+		cells = append(cells, inst)
+	}
+	st.activeCells = nil
+	st.mu.Unlock()
+	for _, inst := range cells {
+		if inst != nil {
+			_ = inst.Destroy(context.Background())
+		}
+	}
+}
+
+func execCellNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, preds []predSnapshot) nodeResult {
+	if ec.st == nil || ec.st.rt.Cells == nil {
+		return infraResult(fmt.Errorf("local-shell: node %q: no CellRuntime configured", node.ID))
+	}
+	spec := buildCellSpec(ec, node)
+	resolved, err := ec.st.rt.Cells.Resolve(attemptCtx, spec)
+	if err != nil {
+		return infraResult(fmt.Errorf("local-shell: cell resolve %q: %w", node.ID, err))
+	}
+	caps, err := ec.st.rt.Cells.Probe(attemptCtx)
+	if err != nil {
+		return infraResult(fmt.Errorf("local-shell: cell probe %q: %w", node.ID, err))
+	}
+	if uint8(resolved.Spec.MinimumTier) > caps.MaxTier {
+		return infraResult(fmt.Errorf("local-shell: cell %q requires tier %d, max available %d", node.ID, resolved.Spec.MinimumTier, caps.MaxTier))
+	}
+
+	var wsDigest string
+	if ec.st.rt.WorkDir != "" {
+		wsDigest, _ = execution.WorkspaceDigest(ec.st.rt.WorkDir)
+	}
+	inst, err := ec.st.rt.Cells.Instantiate(attemptCtx, resolved, wsDigest)
+	if err != nil {
+		return infraResult(fmt.Errorf("local-shell: cell instantiate %q: %w", node.ID, err))
+	}
+	ec.st.registerCell(node.ID, resolved.ImageDigest, inst)
+
+	shellCmd, argv, cmdErr := commandForNode(ec, node, modeShell)
+	if cmdErr != nil {
+		// Scope-only cell/container wrapping child steps has no inline command.
+		return nodeResult{
+			status: statusOK,
+			outputs: map[string]eusocia.Value{
+				"ok":           boolVal(true),
+				"cell_id":      strVal(inst.ID()),
+				"image_digest": strVal(resolved.ImageDigest),
+			},
+		}
+	}
+	dir := workingDir(ec, node)
+	stdin := stdinForNode(ec, node, preds)
+	return execProcessInCell(attemptCtx, inst, node, shellCmd, argv, dir, envPairs, stdin)
+}
+
+func buildCellSpec(ec evalCtx, node *eusocia.Node) eusocia.CellSpec {
+	spec := cellSpecFromStaticNode(node)
+	if v, ok, err := ec.attrString(node, "image"); err == nil && ok {
+		spec.Image = v
+	}
+	if v, ok, err := ec.attrString(node, "toolchain"); err == nil && ok {
+		spec.Toolchain = v
+	}
+	if v, ok, err := ec.attrString(node, "workspace"); err == nil && ok {
+		spec.Workspace = v
+	}
+	if v, ok, err := ec.attrString(node, "network"); err == nil && ok {
+		spec.Network.Mode = v
+	}
+	if v, ok, err := ec.attrString(node, "isolation"); err == nil && ok {
+		spec.MinimumTier = parseCellTier(v)
+	}
+	if v, ok, err := ec.attr(node, "cpu"); err == nil && ok {
+		switch v.Kind {
+		case eusocia.ValueInt:
+			spec.Limits.CPUMillis = v.Int * 1000
+		case eusocia.ValueDecimal:
+			var f float64
+			if _, serr := fmt.Sscanf(v.Decimal, "%f", &f); serr == nil {
+				spec.Limits.CPUMillis = int64(f * 1000)
+			}
+		}
+	}
+	if d := nodeTimeout(ec, node); d > 0 {
+		spec.Limits.Timeout = d
+	}
+	if spec.Network.Mode == "" {
+		spec.Network.Mode = "none"
+	}
+	return spec
+}
+
+func execProcessInCell(ctx context.Context, inst eusocia.CellInstance, node *eusocia.Node, shellCmd string, argv []string, dir string, envPairs []string, stdin string) nodeResult {
+	envMap := make(map[string]string, len(envPairs))
+	for _, kv := range envPairs {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	var outBuf, errBuf bytes.Buffer
+	streams := eusocia.CellStreams{
+		Stdout: &outBuf,
+		Stderr: &errBuf,
+	}
+	if stdin != "" {
+		streams.Stdin = strings.NewReader(stdin)
+	}
+	cmd := eusocia.CellCommand{
+		Argv:    argv,
+		Command: shellCmd,
+		Dir:     dir,
+		Env:     envMap,
+	}
+	if node != nil && node.Controls.Timeout != nil {
+		cmd.Timeout = *node.Controls.Timeout
+	}
+	exit, err := inst.Exec(ctx, cmd, streams)
+	pr := procResult{
+		stdout:   strings.TrimSpace(outBuf.String()),
+		stderr:   strings.TrimSpace(errBuf.String()),
+		exitCode: exit.Code,
+	}
+	switch {
+	case ctx.Err() != nil:
+		pr.status = statusCanceled
+		pr.err = ctx.Err()
+	case err != nil:
+		pr.status = statusInfra
+		pr.err = err
+	case exit.Code != 0:
+		pr.status = statusDomain
+	default:
+		pr.status = statusOK
+	}
+	outputs := processOutputs(pr)
+	if snap, serr := inst.Snapshot(ctx); serr == nil && snap != "" {
+		outputs["workspace_tree"] = strVal(snap)
+	}
+	res := nodeResult{status: pr.status, outputs: outputs}
+	if d := processEvidence(pr); d != "" {
+		res.evidence = []string{d}
+	}
+	if pr.status == statusInfra || pr.status == statusCanceled {
+		res.err = pr.err
+	}
+	return res
+}
+
+func execOnceWithCache(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
+	st := ec.st
+	if st == nil || st.actionCache == nil || node.Controls.Cache == nil || st.opts.NoCache || len(secretsMap) > 0 || nodeHasSecrets(node) {
+		return execOnce(attemptCtx, parentCtx, node, ec, envPairs, secretsMap, preds)
+	}
+
+	stepKey, treeDigest, envDigest, ok := computeStepCacheKey(ec, node, envPairs)
+	if ok && !st.opts.RefreshCache {
+		if cached, hit, err := st.actionCache.Get(stepKey); err == nil && hit {
+			if st.rt.WorkDir == "" || st.actionCache.Restore(cached, st.rt.WorkDir) == nil {
+				outputs := make(map[string]eusocia.Value, len(cached.Outputs))
+				for k, v := range cached.Outputs {
+					outputs[k] = v
+				}
+				return nodeResult{
+					status:   statusOK,
+					outputs:  outputs,
+					cacheHit: true,
+				}
+			}
+		}
+	}
+
+	res := execOnce(attemptCtx, parentCtx, node, ec, envPairs, secretsMap, preds)
+	if ok && res.status == statusOK {
+		outPaths := nodeCacheOutputPaths(ec, node)
+		_ = st.actionCache.Put(stepKey, cache.CachedResult{
+			NodeID:      node.ID,
+			InputTree:   treeDigest,
+			Environment: envDigest,
+			Outputs:     res.outputs,
+		}, st.rt.WorkDir, outPaths)
+	}
+	return res
+}
+
+func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (string, string, string, bool) {
+	if node == nil || node.Controls.Cache == nil {
+		return "", "", "", false
+	}
+	var wsDigest string
+	if ec.st != nil && ec.st.rt.WorkDir != "" {
+		d, err := execution.WorkspaceDigest(ec.st.rt.WorkDir)
+		if err != nil {
+			return "", "", "", false
+		}
+		wsDigest = d
+	}
+	var resolvedKeys []string
+	for _, kexpr := range node.Controls.Cache.Key {
+		v, err := ec.eval(kexpr)
+		if err != nil {
+			return "", "", "", false
+		}
+		resolvedKeys = append(resolvedKeys, valueToString(v))
+	}
+	shellCmd, argv, _ := commandForNode(ec, node, modeShell)
+	envMap := make(map[string]string, len(envPairs))
+	for _, kv := range envPairs {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	params := make(map[string]string, len(ec.vars))
+	for k, v := range ec.vars {
+		params[k] = valueToString(v)
+	}
+	envDigest := execution.EnvironmentDigest(execution.EnvIdentityInput{
+		TargetOS:        "local",
+		CellImageDigest: ec.st.firstCellImageDigest(),
+	})
+	key := execution.StepKey(execution.StepKeyInput{
+		NodeSemantics:     node.Kind,
+		Command:           shellCmd,
+		Argv:              argv,
+		WorkingDir:        workingDir(ec, node),
+		Params:            params,
+		Env:               envMap,
+		InputTreeDigest:   wsDigest,
+		EnvironmentDigest: envDigest,
+		CacheKeys:         resolvedKeys,
+	})
+	return key, wsDigest, envDigest, true
+}
+
+func nodeHasSecrets(n *eusocia.Node) bool {
+	if n == nil {
+		return false
+	}
+	for _, a := range n.Config {
+		if len(exprSecretNames(a.Value)) > 0 {
+			return true
+		}
+	}
+	for _, in := range n.Inputs {
+		if len(exprSecretNames(in.Value)) > 0 {
+			return true
+		}
+	}
+	if n.Controls.Cache != nil {
+		for _, k := range n.Controls.Cache.Key {
+			if len(exprSecretNames(k)) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nodeCacheOutputPaths(ec evalCtx, node *eusocia.Node) []string {
+	var paths []string
+	for _, out := range node.Outputs {
+		if v, ok, err := ec.attrString(node, out.Name); err == nil && ok && v != "" {
+			paths = append(paths, v)
+		}
+	}
+	if v, ok, err := ec.attrString(node, "output"); err == nil && ok && v != "" {
+		paths = append(paths, v)
+	}
+	if v, ok, err := ec.attr(node, "outputs"); err == nil && ok && v.Kind == eusocia.ValueMap {
+		for _, mv := range v.Map {
+			if s := valueToString(mv); s != "" {
+				paths = append(paths, s)
+			}
+		}
+	}
+	return paths
+}

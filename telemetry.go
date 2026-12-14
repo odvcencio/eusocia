@@ -71,17 +71,20 @@ type TelemetryConfig struct {
 // EnvironmentSnapshot is a sanitized snapshot of the run environment. Its
 // Fingerprint identifies the environment class without identifying a host.
 type EnvironmentSnapshot struct {
-	Target          string            `json:"target"`
-	HostClass       string            `json:"host_class"`
-	OS              string            `json:"os"`
-	Arch            string            `json:"arch"`
-	CPUCount        int               `json:"cpu_count"`
-	GitCommit       string            `json:"git_commit,omitempty"`
-	GitBranch       string            `json:"git_branch,omitempty"`
-	GitDirty        bool              `json:"git_dirty"`
-	EusociaVersion  string            `json:"eusocia_version"`
-	AdapterVersions map[string]string `json:"adapter_versions,omitempty"`
-	Fingerprint     string            `json:"fingerprint"`
+	Target            string            `json:"target"`
+	HostClass         string            `json:"host_class"`
+	OS                string            `json:"os"`
+	Arch              string            `json:"arch"`
+	CPUCount          int               `json:"cpu_count"`
+	GitCommit         string            `json:"git_commit,omitempty"`
+	GitBranch         string            `json:"git_branch,omitempty"`
+	GitDirty          bool              `json:"git_dirty"`
+	EusociaVersion    string            `json:"eusocia_version"`
+	AdapterVersions   map[string]string `json:"adapter_versions,omitempty"`
+	EnvironmentDigest string            `json:"environment_digest,omitempty"`
+	CellImageDigest   string            `json:"cell_image_digest,omitempty"`
+	WorkspaceDigest   string            `json:"workspace_digest,omitempty"`
+	Fingerprint       string            `json:"fingerprint"`
 }
 
 // StepDiagnostic is the recorded outcome of a single step attempt.
@@ -111,6 +114,9 @@ type RunDiagnostic struct {
 	SourcePath         string              `json:"source_path"`
 	SourceDigest       string              `json:"source_digest"`
 	SemanticPlanHash   string              `json:"semantic_plan_hash"`
+	BindingHash        string              `json:"binding_hash,omitempty"`
+	WorkspaceDigest    string              `json:"workspace_digest,omitempty"`
+	EnvironmentDigest  string              `json:"environment_digest,omitempty"`
 	ConfigVersion      string              `json:"config_version"`
 	LifecycleStatus    LifecycleStatus     `json:"lifecycle_status"`
 	Environment        EnvironmentSnapshot `json:"environment"`

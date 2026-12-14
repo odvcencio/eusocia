@@ -18,6 +18,8 @@ import (
 
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/adapter/stdio"
+	"github.com/odvcencio/eusocia/cache"
+	"github.com/odvcencio/eusocia/execution"
 	"github.com/odvcencio/eusocia/history"
 )
 
@@ -60,6 +62,10 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 			fmt.Errorf("local-shell: execute: lifecycle status is \"sunset\" (EUS1702): pass AllowSunset to execute a sunset configuration")
 	}
 
+	if err := preflightIR(ctx, &ir.Root, rt); err != nil {
+		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, err
+	}
+
 	lf, err := resolveLockfile(opts, rt.WorkDir)
 	if err != nil {
 		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, err
@@ -67,6 +73,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 
 	start := time.Now()
 	st := newExecState(rt, opts, lf, ir, params)
+	defer st.destroyCells()
 	vars := make(map[string]eusocia.Value, len(st.baseVars))
 	for k, v := range st.baseVars {
 		vars[k] = v
@@ -74,6 +81,21 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	status := execRegion(ctx, &ir.Root, st, vars)
 	collectExports(ctx, &ir.Root, st)
 	finish := time.Now()
+
+	envSnap := buildEnvironment(rt, opts, lf)
+	workspaceDigest, _ := execution.WorkspaceDigest(rt.WorkDir)
+	envSnap.WorkspaceDigest = workspaceDigest
+	var cellImageDigest string
+	if cellImg := st.firstCellImageDigest(); cellImg != "" {
+		cellImageDigest = cellImg
+		envSnap.CellImageDigest = cellImg
+	}
+	envDigest := execution.EnvironmentDigest(execution.EnvIdentityInput{
+		TargetOS:        envSnap.OS,
+		TargetArch:      envSnap.Arch,
+		CellImageDigest: cellImageDigest,
+	})
+	envSnap.EnvironmentDigest = envDigest
 
 	pipelineID := pipelineIDFor(ir, opts)
 	sourcePath := opts.SourcePath
@@ -93,9 +115,12 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		SourcePath:         sourcePath,
 		SourceDigest:       ir.Metadata.SourceDigest,
 		SemanticPlanHash:   hash,
+		BindingHash:        execution.BindingHash(st.baseVars),
+		WorkspaceDigest:    workspaceDigest,
+		EnvironmentDigest:  envDigest,
 		ConfigVersion:      configVersion,
 		LifecycleStatus:    lifecycleStatus,
-		Environment:        buildEnvironment(rt, opts, lf),
+		Environment:        envSnap,
 		StartedAt:          fmtTime(start),
 		FinishedAt:         fmtTime(finish),
 		TotalDurationMS:    finish.Sub(start).Milliseconds(),
@@ -111,7 +136,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	}
 	var recordErr error
 	recorded := diag
-	store, serr := history.NewStore(historyDir)
+	store, serr := history.NewStoreWithBackend(historyDir, history.BackendKind(opts.HistoryBackend))
 	if serr != nil {
 		recordErr = serr
 	} else if rec, rerr := store.RecordRun(diag); rerr != nil {
@@ -301,6 +326,9 @@ type execState struct {
 	steps       []eusocia.StepDiagnostic
 	cost        int64
 	firstErr    error
+	activeCells map[string]eusocia.CellInstance
+	cellImages  []string
+	actionCache *cache.ActionCache
 }
 
 func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockfile, ir *eusocia.IR, params map[string]eusocia.Value) *execState {
@@ -321,6 +349,18 @@ func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockf
 		outputs:     make(map[string]eusocia.Value),
 		nodeOutputs: make(map[string]map[string]eusocia.Value),
 		nodeStatus:  make(map[string]string),
+		activeCells: make(map[string]eusocia.CellInstance),
+	}
+	if !opts.NoCache {
+		cacheDir := opts.CacheDir
+		if cacheDir == "" && rt.WorkDir != "" {
+			cacheDir = filepath.Join(rt.WorkDir, ".eusocia", "cache")
+		}
+		if cacheDir != "" {
+			if ac, err := cache.NewActionCache(cacheDir); err == nil {
+				st.actionCache = ac
+			}
+		}
 	}
 	if ir.Telemetry != nil && ir.Telemetry.SlowStepWarn != nil {
 		d := *ir.Telemetry.SlowStepWarn
@@ -1154,6 +1194,7 @@ type nodeResult struct {
 	cost     int64
 	adapter  string
 	evidence []string
+	cacheHit bool
 	err      error
 }
 
@@ -1240,7 +1281,7 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 		}
 		ec := evalCtx{ctx: attemptCtx, st: st, vars: vars, nodeID: nodeID}
 		start := time.Now()
-		res := execOnce(attemptCtx, ctx, node, ec, envPairs, secretsMap, preds)
+		res := execOnceWithCache(attemptCtx, ctx, node, ec, envPairs, secretsMap, preds)
 		finish := time.Now()
 		q := queueMS
 		if attempt > 0 {
@@ -1275,6 +1316,7 @@ func recordAttemptStep(st *execState, node *eusocia.Node, regionID string, attem
 		QueueMS:         queueMS,
 		CostMicrosUSD:   res.cost,
 		Adapter:         res.adapter,
+		CacheHit:        res.cacheHit,
 		SlowWarning:     st.isSlow(dur),
 		EvidenceDigests: res.evidence,
 	})
@@ -1332,8 +1374,8 @@ func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 		return infraResult(fmt.Errorf("local-shell: node %q: approval is not supported by the local-shell target", node.ID))
 	case "pause":
 		return infraResult(fmt.Errorf("local-shell: node %q: pause is not supported by the local-shell target", node.ID))
-	case "container":
-		return infraResult(fmt.Errorf("local-shell: node %q: container execution is not supported by the local-shell target", node.ID))
+	case "container", "cell":
+		return execCellNode(attemptCtx, parentCtx, node, ec, envPairs, preds)
 	default:
 		if dialect != "" && dialect != "core" {
 			return infraResult(fmt.Errorf("local-shell: node %q: no adapter lockfile entry for dialect %q", node.ID, dialect))
@@ -1359,7 +1401,7 @@ func adapterEntryFor(st *execState, name, dialect string) (eusocia.AdapterLockEn
 func isNativeKind(name string) bool {
 	switch name {
 	case "shell", "exec", "verify", "gate", "worker", "agent", "join", "route",
-		"approve", "pause", "container", "pipeline", "stage", "group", "parallel",
+		"approve", "pause", "container", "cell", "pipeline", "stage", "group", "parallel",
 		"matrix", "scatter", "race", "loop", "swarm":
 		return true
 	}
@@ -1390,6 +1432,9 @@ func execProcessNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, 
 	}
 	dir := workingDir(ec, node)
 	stdin := stdinForNode(ec, node, preds)
+	if inst := ec.st.cellForNode(node.ID); inst != nil {
+		return execProcessInCell(attemptCtx, inst, node, shellCmd, argv, dir, envPairs, stdin)
+	}
 	pr := runProcess(parentCtx, attemptCtx, shellCmd, argv, dir, envPairs, stdin)
 	outputs := processOutputs(pr)
 	res := nodeResult{status: pr.status, outputs: outputs}

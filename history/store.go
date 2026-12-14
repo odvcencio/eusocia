@@ -30,15 +30,20 @@ const DefaultRootDir = ".eusocia/history"
 type Store struct {
 	mu      sync.Mutex
 	rootDir string
+	backend BackendKind
 }
 
-// NewStore opens (creating if needed) the history store at rootDir. An
-// empty rootDir defaults to ".eusocia/history".
+// NewStore opens (creating if needed) the history store at rootDir using the
+// default embedded CorkscrewDB backend. An empty rootDir defaults to ".eusocia/history".
 func NewStore(rootDir string) (*Store, error) {
+	return NewStoreWithBackend(rootDir, BackendCorkscrew)
+}
+
+func newBaseStore(rootDir string, backend BackendKind) (*Store, error) {
 	if strings.TrimSpace(rootDir) == "" {
 		rootDir = DefaultRootDir
 	}
-	s := &Store{rootDir: rootDir}
+	s := &Store{rootDir: rootDir, backend: backend}
 	for _, dir := range []string{s.rootDir, s.runsRoot(), s.rollupsRoot(), s.sunsetDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("history: create %s: %w", dir, err)
@@ -124,6 +129,10 @@ func (s *Store) RecordRun(diag eusocia.RunDiagnostic) (eusocia.RunDiagnostic, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.effectiveBackend() == BackendCorkscrew {
+		return s.corkRecordRunLocked(diag)
+	}
+
 	idx, err := s.loadIndexLocked()
 	if err != nil {
 		return eusocia.RunDiagnostic{}, err
@@ -195,6 +204,29 @@ func (s *Store) Query(filter QueryFilter) (QueryResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.effectiveBackend() == BackendCorkscrew {
+		return s.corkQueryLocked(filter, nil)
+	}
+
+	runs, err := s.loadRunsLocked(filter.PipelineID)
+	if err != nil {
+		return QueryResult{}, err
+	}
+	rollups, err := s.loadRollupsLocked(filter.PipelineID)
+	if err != nil {
+		return QueryResult{}, err
+	}
+	var sunsets []sunsetEntry
+	if !filter.ExcludeSunset {
+		sunsets, err = s.loadSunsetsLocked(filter.PipelineID)
+		if err != nil {
+			return QueryResult{}, err
+		}
+	}
+	return buildQueryResult(filter, runs, rollups, sunsets), nil
+}
+
+func buildQueryResult(filter QueryFilter, runs []runEntry, rollups []rollupEntry, sunsets []sunsetEntry) QueryResult {
 	result := QueryResult{
 		StepRollups:  map[string]eusocia.StepRollup{},
 		Environments: []eusocia.EnvironmentSnapshot{},
@@ -204,10 +236,6 @@ func (s *Store) Query(filter QueryFilter) (QueryResult, error) {
 	}
 	qa := newQueryAccumulator()
 
-	runs, err := s.loadRunsLocked(filter.PipelineID)
-	if err != nil {
-		return QueryResult{}, err
-	}
 	for _, e := range runs {
 		diag := e.diag
 		fp := effectiveFingerprint(diag.Environment)
@@ -219,10 +247,6 @@ func (s *Store) Query(filter QueryFilter) (QueryResult, error) {
 		result.DetailedRuns = append(result.DetailedRuns, diag)
 	}
 
-	rollups, err := s.loadRollupsLocked(filter.PipelineID)
-	if err != nil {
-		return QueryResult{}, err
-	}
 	for _, e := range rollups {
 		summary := e.summary
 		fp := rollupFingerprint(summary)
@@ -234,15 +258,7 @@ func (s *Store) Query(filter QueryFilter) (QueryResult, error) {
 		result.Rollups = append(result.Rollups, cloneRollupSummary(summary))
 	}
 
-	includeSunset := true
-	if filter.ExcludeSunset {
-		includeSunset = false
-	}
-	if includeSunset {
-		sunsets, err := s.loadSunsetsLocked(filter.PipelineID)
-		if err != nil {
-			return QueryResult{}, err
-		}
+	if !filter.ExcludeSunset {
 		for _, e := range sunsets {
 			rec := e.record
 			filtered := make([]eusocia.RollupSummary, 0, len(rec.Rollups))
@@ -314,7 +330,7 @@ func (s *Store) Query(filter QueryFilter) (QueryResult, error) {
 	result.TotalDuration = qa.totalDuration.result()
 	result.StepRollups = qa.stepRollups()
 	result.Environments = qa.envs
-	return result, nil
+	return result
 }
 
 // --- query accumulator -------------------------------------------------

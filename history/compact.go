@@ -54,6 +54,10 @@ func (s *Store) Compact(pipelineID string, policy eusocia.RetentionPolicy, now t
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.effectiveBackend() == BackendCorkscrew {
+		return s.corkCompactLocked(pipelineID, policy, now)
+	}
+
 	report := CompactReport{PipelineID: pipelineID}
 	before, err := s.dirBytesLocked(pipelineID)
 	if err != nil {
