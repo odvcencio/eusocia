@@ -93,6 +93,9 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 			if oerr != nil {
 				return eusocia.Receipt{RunID: opts.ResumeRunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: %w", opts.ResumeRunID, oerr)
 			}
+			if prevState.Status == journal.StatusCanceled || prevState.CancelRequested {
+				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: run was canceled and cannot be resumed", prevState.RunID)
+			}
 			if prevState.SemanticPlanHash != "" && hash != "" && prevState.SemanticPlanHash != hash {
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash},
 					fmt.Errorf("local-shell: resume %s: plan semantic hash mismatch (recorded=%s current=%s)", prevState.RunID, prevState.SemanticPlanHash, hash)
@@ -101,7 +104,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash},
 					fmt.Errorf("local-shell: resume %s: input binding hash mismatch (recorded=%s current=%s)", prevState.RunID, prevState.BindingHash, bindingHash)
 			}
-			if rerr := rl.RecordRunResumed(); rerr != nil {
+			if rerr := rl.RecordRunResumedWithPID(os.Getpid()); rerr != nil {
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: record resume %s: %w", prevState.RunID, rerr)
 			}
 			st.runLog = rl
@@ -115,6 +118,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 				SemanticPlanHash: hash,
 				BindingHash:      bindingHash,
 				Params:           st.baseVars,
+				ActivePID:        os.Getpid(),
 				Now:              st.nowTime(),
 			})
 			if cerr != nil {
@@ -131,7 +135,35 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	for k, v := range st.baseVars {
 		vars[k] = v
 	}
-	status := execRegion(ctx, &ir.Root, st, vars)
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	var status string
+	if st.runLog != nil {
+		stopWatch := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			t := time.NewTicker(25 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopWatch:
+					return
+				case <-t.C:
+					_, _, cancelReq, _ := st.runLog.PollControl()
+					if cancelReq {
+						cancelExec()
+						return
+					}
+				}
+			}
+		}()
+		status = execRegion(execCtx, &ir.Root, st, vars)
+		close(stopWatch)
+		<-watchDone
+	} else {
+		status = execRegion(execCtx, &ir.Root, st, vars)
+	}
 	collectExports(ctx, &ir.Root, st)
 	finish := time.Now()
 
@@ -199,7 +231,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		return receipt, nil
 	}
 
-	if st.runLog != nil {
+	if st.runLog != nil && !(status == statusCanceled && st.runLog.State().Status == journal.StatusCanceled) {
 		if jerr := st.runLog.RecordRunCompleted(status, diag.TotalCostMicrosUSD); jerr != nil {
 			return eusocia.Receipt{RunID: st.runID, TargetID: TargetID, PlanHash: hash, Status: status}, fmt.Errorf("local-shell: complete run journal: %w", jerr)
 		}
@@ -394,6 +426,7 @@ func combineStatus(a, b string) string {
 type execState struct {
 	rt       eusocia.Runtime
 	opts     LocalOptions
+	ir       *eusocia.IR
 	lockfile eusocia.AdapterLockfile
 	baseVars map[string]eusocia.Value
 	slowWarn *time.Duration
@@ -432,6 +465,7 @@ func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockf
 	st := &execState{
 		rt:          rt,
 		opts:        opts,
+		ir:          ir,
 		lockfile:    lf,
 		baseVars:    base,
 		outputs:     make(map[string]eusocia.Value),
@@ -455,6 +489,26 @@ func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockf
 		st.slowWarn = &d
 	}
 	return st
+}
+
+// lookupKindHandler returns the KindHandler registered for node, if any.
+// Lookup order: dialect-qualified ("dialect.name"), bare name, kindName(node).
+func (st *execState) lookupKindHandler(node *eusocia.Node) (NodeHandler, bool) {
+	if st == nil || node == nil || len(st.opts.KindHandlers) == 0 {
+		return nil, false
+	}
+	if node.Kind.Dialect != "" {
+		if h, ok := st.opts.KindHandlers[node.Kind.Dialect+"."+node.Kind.Name]; ok {
+			return h, true
+		}
+	}
+	if h, ok := st.opts.KindHandlers[node.Kind.Name]; ok {
+		return h, true
+	}
+	if h, ok := st.opts.KindHandlers[kindName(node)]; ok {
+		return h, true
+	}
+	return nil, false
 }
 
 func (st *execState) noteInfra(err error) {
@@ -785,8 +839,8 @@ func execExpansionRegion(ctx context.Context, r *eusocia.Region, st *execState, 
 	}
 	overall := statusOK
 	for i, item := range items {
-		if ctx.Err() != nil {
-			return combineStatus(overall, statusCanceled)
+		if ctrlStatus, stop := st.checkControl(ctx); stop {
+			return combineStatus(overall, ctrlStatus)
 		}
 		ivars := copyVars(vars)
 		ivars["item"] = item
@@ -820,8 +874,8 @@ func execLoopRegion(ctx context.Context, r *eusocia.Region, st *execState, vars 
 	}
 	overall := statusOK
 	for i := 0; i < maxIter; i++ {
-		if ctx.Err() != nil {
-			return combineStatus(overall, statusCanceled)
+		if ctrlStatus, stop := st.checkControl(ctx); stop {
+			return combineStatus(overall, ctrlStatus)
 		}
 		s := execNormalUnits(ctx, r, st, lvars)
 		overall = combineStatus(overall, s)
@@ -870,10 +924,27 @@ type predSnapshot struct {
 	kinds   map[eusocia.EdgeKind]bool
 }
 
-func buildUnits(r *eusocia.Region) []*unit {
+func buildUnits(r *eusocia.Region, st *execState) []*unit {
+	var ownedPrefixes []string
+	for i := range r.Nodes {
+		if _, ok := st.lookupKindHandler(&r.Nodes[i]); ok && r.Nodes[i].ID != "" {
+			ownedPrefixes = append(ownedPrefixes, r.Nodes[i].ID+".")
+		}
+	}
+	isOwnedChild := func(id string) bool {
+		for _, p := range ownedPrefixes {
+			if strings.HasPrefix(id, p) {
+				return true
+			}
+		}
+		return false
+	}
 	var units []*unit
 	for i := range r.Nodes {
 		n := &r.Nodes[i]
+		if isOwnedChild(n.ID) {
+			continue
+		}
 		rid := n.RegionID
 		if rid == "" {
 			rid = r.ID
@@ -888,6 +959,9 @@ func buildUnits(r *eusocia.Region) []*unit {
 	}
 	for i := range r.Children {
 		ch := &r.Children[i]
+		if isOwnedChild(ch.ID) {
+			continue
+		}
 		units = append(units, &unit{
 			idx:      len(units),
 			region:   ch,
@@ -1031,7 +1105,7 @@ func unitWaves(units []*unit) ([][]int, bool) {
 }
 
 func execNormalUnits(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
-	units := buildUnits(r)
+	units := buildUnits(r, st)
 	if len(units) == 0 {
 		return statusOK
 	}
@@ -1049,6 +1123,9 @@ func execNormalUnits(ctx context.Context, r *eusocia.Region, st *execState, vars
 	}
 	statuses := make([]string, len(units))
 	for _, wave := range waves {
+		if ctrlStatus, stop := st.checkControl(ctx); stop {
+			return ctrlStatus
+		}
 		predSnapshot := make([]string, len(statuses))
 		copy(predSnapshot, statuses)
 		var wg sync.WaitGroup
@@ -1081,7 +1158,7 @@ func execNormalUnits(ctx context.Context, r *eusocia.Region, st *execState, vars
 }
 
 func execRaceRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
-	units := buildUnits(r)
+	units := buildUnits(r, st)
 	if len(units) == 0 {
 		return statusOK
 	}
@@ -1470,8 +1547,107 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func collectHandlerSubgraph(ir *eusocia.IR, nodeID string) ([]eusocia.Node, []eusocia.Region, []eusocia.Edge) {
+	if ir == nil || nodeID == "" {
+		return nil, nil, nil
+	}
+	prefix := nodeID + "."
+	var childNodes []eusocia.Node
+	var childRegions []eusocia.Region
+	var childEdges []eusocia.Edge
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		for _, n := range r.Nodes {
+			if strings.HasPrefix(n.ID, prefix) {
+				childNodes = append(childNodes, n)
+			}
+		}
+		for _, e := range r.Edges {
+			if strings.HasPrefix(e.From.Node, prefix) || strings.HasPrefix(e.To.Node, prefix) {
+				childEdges = append(childEdges, e)
+			}
+		}
+		for i := range r.Children {
+			ch := &r.Children[i]
+			if strings.HasPrefix(ch.ID, prefix) {
+				childRegions = append(childRegions, *ch)
+			}
+			walk(ch)
+		}
+	}
+	walk(&ir.Root)
+	return childNodes, childRegions, childEdges
+}
+
+func execKindHandler(ctx context.Context, node *eusocia.Node, handler NodeHandler, ec evalCtx, envPairs []string) nodeResult {
+	var childNodes []eusocia.Node
+	var childRegions []eusocia.Region
+	var childEdges []eusocia.Edge
+	var ir *eusocia.IR
+	var runID string
+	var nodeOutputs map[string]map[string]eusocia.Value
+	var rt eusocia.Runtime
+	if ec.st != nil {
+		ir = ec.st.ir
+		runID = ec.st.runID
+		nodeOutputs = ec.st.allNodeOutputs()
+		rt = ec.st.rt
+	}
+	if ir != nil && node != nil {
+		childNodes, childRegions, childEdges = collectHandlerSubgraph(ir, node.ID)
+	}
+	req := NodeRequest{
+		Node:         node,
+		IR:           ir,
+		ChildNodes:   childNodes,
+		ChildRegions: childRegions,
+		ChildEdges:   childEdges,
+		RunID:        runID,
+		WorkDir:      workingDir(ec, node),
+		Vars:         copyVars(ec.vars),
+		NodeOutputs:  nodeOutputs,
+		Env:          append([]string(nil), envPairs...),
+		Runtime:      rt,
+	}
+	resp, err := handler(ctx, req)
+	if err != nil {
+		return infraResult(err)
+	}
+	status := strings.TrimSpace(resp.Status)
+	if status == "" {
+		status = statusOK
+	}
+	if status == statusWaiting && ec.st != nil && node != nil {
+		waitKind := resp.WaitKind
+		if waitKind == "" {
+			waitKind = kindName(node)
+		}
+		ec.st.noteWait(node.ID, waitKind, resp.WaitMessage, resp.WaitSignal, resp.WakeAt)
+	}
+	var outputs map[string]eusocia.Value
+	if len(resp.Outputs) > 0 {
+		outputs = make(map[string]eusocia.Value, len(resp.Outputs))
+		for k, v := range resp.Outputs {
+			outputs[k] = v
+		}
+	}
+	return nodeResult{
+		status:   status,
+		outputs:  outputs,
+		cost:     resp.CostMicros,
+		evidence: append([]string(nil), resp.Evidence...),
+		adapter:  kindName(node),
+	}
+}
+
 func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
 	st := ec.st
+	if h, ok := st.lookupKindHandler(node); ok {
+		return execKindHandler(attemptCtx, node, h, ec, envPairs)
+	}
 	name := kindName(node)
 	dialect := node.Kind.Dialect
 	if entry, ok := adapterEntryFor(st, name, dialect); ok {
@@ -1619,6 +1795,7 @@ func runProcess(parentCtx, attemptCtx context.Context, shellCmd string, argv []s
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	configureProcessGroup(cmd)
 	cmd.Env = append(os.Environ(), envPairs...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)

@@ -871,3 +871,86 @@ pipeline "ship" {
 		t.Fatalf("shipped.txt = %q, want shipped:alice:v0.4", string(shipped))
 	}
 }
+
+func startWaitingApproveRunForCLI(t *testing.T) (string, string, string, string, string) {
+	t.Helper()
+	workDir := t.TempDir()
+	runsDir := filepath.Join(workDir, ".eusocia", "runs")
+	historyDir := filepath.Join(workDir, ".eusocia", "history")
+	eusPath := filepath.Join(workDir, "ship.eus")
+	src := `
+pipeline "ship" {
+  shell "prep" {
+    command = "printf x >> prep.count && echo ready"
+  }
+  approve "gate" {
+    after prep
+    message = "Ship release?"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := runCmd(t, "run", "--dir", workDir, "--runs-dir", runsDir, "--history-dir", historyDir, "--format", "json", eusPath)
+	if code != 0 {
+		t.Fatalf("run code=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	var r eusocia.Receipt
+	if err := json.Unmarshal([]byte(out), &r); err != nil || r.Status != "waiting" || r.RunID == "" {
+		t.Fatalf("run receipt = (%+v, %v)", r, err)
+	}
+	return r.RunID, runsDir, historyDir, workDir, eusPath
+}
+
+func TestCLIPauseStopCancelAndStatus(t *testing.T) {
+	runID, runsDir, _, _, _ := startWaitingApproveRunForCLI(t)
+	out, errOut, code := runCmd(t, "status", "--runs-dir", runsDir, runID)
+	if code != 0 || !strings.Contains(out, runID) || !strings.Contains(out, "Pipeline: ship") || !strings.Contains(out, "Status:") {
+		t.Fatalf("status code=%d out=%s err=%s", code, out, errOut)
+	}
+	out, errOut, code = runCmd(t, "status", "--runs-dir", runsDir, "--events", "--format", "json", runID)
+	if code != 0 || !strings.Contains(out, "\"events\"") || !strings.Contains(out, runID) {
+		t.Fatalf("status --events code=%d out=%s err=%s", code, out, errOut)
+	}
+	out, errOut, code = runCmd(t, "pause", "--runs-dir", runsDir, "--reason", "hold", "--format", "json", runID)
+	if code != 0 || !strings.Contains(out, "\"pause_requested\": true") || !strings.Contains(out, "hold") {
+		t.Fatalf("pause code=%d out=%s err=%s", code, out, errOut)
+	}
+	out, errOut, code = runCmd(t, "status", "--runs-dir", runsDir, "--format", "json", runID)
+	if code != 0 || !strings.Contains(out, "\"pause_requested\": true") {
+		t.Fatalf("status after pause code=%d out=%s err=%s", code, out, errOut)
+	}
+	out, errOut, code = runCmd(t, "stop", "--runs-dir", runsDir, "--reason", "abort", "--format", "json", runID)
+	if code != 0 || !strings.Contains(out, "\"cancel_requested\": true") || !strings.Contains(out, "abort") {
+		t.Fatalf("stop code=%d out=%s err=%s", code, out, errOut)
+	}
+	out, errOut, code = runCmd(t, "status", "--runs-dir", runsDir, runID)
+	if code != 0 || !strings.Contains(out, "CancelRequested: true") {
+		t.Fatalf("status after stop code=%d out=%s err=%s", code, out, errOut)
+	}
+	runID2, runsDir2, _, _, _ := startWaitingApproveRunForCLI(t)
+	out, errOut, code = runCmd(t, "cancel", "--runs-dir", runsDir2, "--reason", "halt", "--format", "json", runID2)
+	if code != 0 || !strings.Contains(out, "\"cancel_requested\": true") || !strings.Contains(out, "halt") {
+		t.Fatalf("cancel alias code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestCLIResumeWithoutFileOrParam(t *testing.T) {
+	runID, runsDir, historyDir, workDir, _ := startWaitingApproveRunForCLI(t)
+	if _, errOut, code := runCmd(t, "approve", "--runs-dir", runsDir, "--by", "alice", "--reason", "green", runID); code != 0 {
+		t.Fatalf("approve code=%d err=%s", code, errOut)
+	}
+	out, errOut, code := runCmd(t, "resume", "--dir", workDir, "--runs-dir", runsDir, "--history-dir", historyDir, "--format", "json", runID)
+	if code != 0 {
+		t.Fatalf("resume without file code=%d stderr=%s stdout=%s", code, errOut, out)
+	}
+	var r eusocia.Receipt
+	if err := json.Unmarshal([]byte(out), &r); err != nil || !r.Succeeded || r.Status != "ok" {
+		t.Fatalf("resume without file receipt = (%+v, %v)", r, err)
+	}
+	cnt, _ := os.ReadFile(filepath.Join(workDir, "prep.count"))
+	if string(cnt) != "x" {
+		t.Fatalf("prep step re-executed! count=%q want \"x\"", string(cnt))
+	}
+}

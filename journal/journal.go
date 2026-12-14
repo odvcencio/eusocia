@@ -31,6 +31,8 @@ const (
 	EventApprovalDecide EventKind = "approval_decided"
 	EventSignalReceived EventKind = "signal_received"
 	EventRunResumed     EventKind = "run_resumed"
+	EventRunPaused      EventKind = "run_paused"
+	EventRunCanceled    EventKind = "run_canceled"
 	EventRunCompleted   EventKind = "run_completed"
 )
 
@@ -57,11 +59,11 @@ type Event struct {
 	BindingHash      string                   `json:"binding_hash,omitempty"`
 	Params           map[string]eusocia.Value `json:"params,omitempty"`
 
-	NodeID     string                    `json:"node_id,omitempty"`
-	NodeStatus string                    `json:"node_status,omitempty"`
-	Outputs    map[string]eusocia.Value  `json:"outputs,omitempty"`
-	Step       *eusocia.StepDiagnostic   `json:"step,omitempty"`
-	CostMicros int64                     `json:"cost_micros,omitempty"`
+	NodeID     string                   `json:"node_id,omitempty"`
+	NodeStatus string                   `json:"node_status,omitempty"`
+	Outputs    map[string]eusocia.Value `json:"outputs,omitempty"`
+	Step       *eusocia.StepDiagnostic  `json:"step,omitempty"`
+	CostMicros int64                    `json:"cost_micros,omitempty"`
 
 	WaitKind    string `json:"wait_kind,omitempty"`
 	WaitMessage string `json:"wait_message,omitempty"`
@@ -77,6 +79,7 @@ type Event struct {
 
 	Status          string `json:"status,omitempty"`
 	TotalCostMicros int64  `json:"total_cost_micros,omitempty"`
+	ActivePID       int    `json:"active_pid,omitempty"`
 }
 
 // CompletedNode captures the durable outputs and step diagnostic of a finished node.
@@ -124,31 +127,37 @@ type RunMeta struct {
 	BindingHash      string
 	Params           map[string]eusocia.Value
 	Now              time.Time
+	ActivePID        int
 }
 
 // RunState is the materialized execution state reconstructed from journal.jsonl.
 type RunState struct {
-	RunID            string                   `json:"run_id"`
-	PipelineID       string                   `json:"pipeline_id"`
-	SourcePath       string                   `json:"source_path,omitempty"`
-	SemanticPlanHash string                   `json:"semantic_plan_hash"`
-	BindingHash      string                   `json:"binding_hash,omitempty"`
-	Params           map[string]eusocia.Value `json:"params,omitempty"`
-	Status           string                   `json:"status"`
-	StartedAt        string                   `json:"started_at"`
-	UpdatedAt        string                   `json:"updated_at"`
-	FinishedAt       string                   `json:"finished_at,omitempty"`
-	ResumeCount      int                      `json:"resume_count,omitempty"`
-	WaitingNodeID    string                   `json:"waiting_node_id,omitempty"`
-	WaitKind         string                   `json:"wait_kind,omitempty"`
-	WaitMessage      string                   `json:"wait_message,omitempty"`
-	WaitSignal       string                   `json:"wait_signal,omitempty"`
-	WaitUntil        string                   `json:"wait_until,omitempty"`
-	Completed        map[string]CompletedNode `json:"completed,omitempty"`
-	Waits            map[string]WaitingNode   `json:"waits,omitempty"`
+	RunID            string                    `json:"run_id"`
+	PipelineID       string                    `json:"pipeline_id"`
+	SourcePath       string                    `json:"source_path,omitempty"`
+	SemanticPlanHash string                    `json:"semantic_plan_hash"`
+	BindingHash      string                    `json:"binding_hash,omitempty"`
+	Params           map[string]eusocia.Value  `json:"params,omitempty"`
+	Status           string                    `json:"status"`
+	StartedAt        string                    `json:"started_at"`
+	UpdatedAt        string                    `json:"updated_at"`
+	FinishedAt       string                    `json:"finished_at,omitempty"`
+	ResumeCount      int                       `json:"resume_count,omitempty"`
+	WaitingNodeID    string                    `json:"waiting_node_id,omitempty"`
+	WaitKind         string                    `json:"wait_kind,omitempty"`
+	WaitMessage      string                    `json:"wait_message,omitempty"`
+	WaitSignal       string                    `json:"wait_signal,omitempty"`
+	WaitUntil        string                    `json:"wait_until,omitempty"`
+	Completed        map[string]CompletedNode  `json:"completed,omitempty"`
+	Waits            map[string]WaitingNode    `json:"waits,omitempty"`
 	Approvals        map[string]ApprovalRecord `json:"approvals,omitempty"`
-	Signals          map[string]SignalRecord  `json:"signals,omitempty"`
-	TotalCostMicros  int64                    `json:"total_cost_micros,omitempty"`
+	Signals          map[string]SignalRecord   `json:"signals,omitempty"`
+	TotalCostMicros  int64                     `json:"total_cost_micros,omitempty"`
+	PauseRequested   bool                      `json:"pause_requested,omitempty"`
+	PauseReason      string                    `json:"pause_reason,omitempty"`
+	CancelRequested  bool                      `json:"cancel_requested,omitempty"`
+	CancelReason     string                    `json:"cancel_reason,omitempty"`
+	ActivePID        int                       `json:"active_pid,omitempty"`
 }
 
 // ListFilter narrows runs returned by ListRuns.
@@ -226,6 +235,7 @@ func (s *Store) CreateRun(meta RunMeta) (*RunLog, error) {
 			BindingHash:      meta.BindingHash,
 			Params:           cloneValues(meta.Params),
 			Status:           StatusRunning,
+			ActivePID:        meta.ActivePID,
 			Completed:        make(map[string]CompletedNode),
 			Waits:            make(map[string]WaitingNode),
 			Approvals:        make(map[string]ApprovalRecord),
@@ -241,9 +251,13 @@ func (s *Store) CreateRun(meta RunMeta) (*RunLog, error) {
 		SemanticPlanHash: meta.SemanticPlanHash,
 		BindingHash:      meta.BindingHash,
 		Params:           cloneValues(meta.Params),
+		ActivePID:        meta.ActivePID,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if info, err := os.Stat(rl.journalPath); err == nil {
+		rl.lastSize = info.Size()
 	}
 	return rl, nil
 }
@@ -272,6 +286,9 @@ func (s *Store) OpenRun(runID string) (*RunLog, RunState, error) {
 		statePath:   filepath.Join(dir, "state.json"),
 		nextSeq:     seq,
 		state:       state,
+	}
+	if info, err := os.Stat(jpath); err == nil {
+		rl.lastSize = info.Size()
 	}
 	return rl, cloneRunState(state), nil
 }
@@ -362,6 +379,7 @@ func (s *Store) RecordApproval(runID, nodeID string, approved bool, reason, deci
 }
 
 // RecordSignal appends an external named signal and optional payload for runID.
+// RecordSignal appends an external named signal and optional payload for runID.
 func (s *Store) RecordSignal(runID, name, payload string) (RunState, error) {
 	sig := strings.TrimSpace(name)
 	if sig == "" {
@@ -383,6 +401,83 @@ func (s *Store) RecordSignal(runID, name, payload string) (RunState, error) {
 	return rl.State(), nil
 }
 
+// RecordPause appends a run_paused control event requesting that execution
+// pause at the next control checkpoint. Terminal runs cannot be paused.
+func (s *Store) RecordPause(runID, reason string) (RunState, error) {
+	rl, st, err := s.OpenRun(runID)
+	if err != nil {
+		return RunState{}, err
+	}
+	switch st.Status {
+	case StatusOK, StatusDomainFailed, StatusInfraError, StatusCanceled:
+		return RunState{}, fmt.Errorf("journal: cannot pause run %s in terminal status %q", runID, st.Status)
+	}
+	if err := rl.appendEvent(Event{
+		Kind:   EventRunPaused,
+		At:     time.Now().UTC().Format(time.RFC3339Nano),
+		Reason: reason,
+	}); err != nil {
+		return RunState{}, err
+	}
+	return rl.State(), nil
+}
+
+// RecordCancel appends a run_canceled control event. Canceling an already
+// canceled run is idempotent; completed runs cannot be canceled.
+func (s *Store) RecordCancel(runID, reason string) (RunState, error) {
+	rl, st, err := s.OpenRun(runID)
+	if err != nil {
+		return RunState{}, err
+	}
+	switch st.Status {
+	case StatusOK, StatusDomainFailed, StatusInfraError:
+		return RunState{}, fmt.Errorf("journal: cannot cancel run %s in completed status %q", runID, st.Status)
+	case StatusCanceled:
+		return st, nil
+	}
+	if err := rl.appendEvent(Event{
+		Kind:   EventRunCanceled,
+		At:     time.Now().UTC().Format(time.RFC3339Nano),
+		Reason: reason,
+	}); err != nil {
+		return RunState{}, err
+	}
+	return rl.State(), nil
+}
+
+// ReadEvents returns the ordered events recorded in journal.jsonl for runID,
+// ignoring blank or malformed trailing lines left by a hard crash.
+func (s *Store) ReadEvents(runID string) ([]Event, error) {
+	dir, err := s.runDir(runID)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "journal.jsonl")
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("journal: read events for run %s: %w", runID, err)
+	}
+	defer f.Close()
+	var events []Event
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var ev Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		events = append(events, ev)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("journal: scan events for run %s: %w", runID, err)
+	}
+	return events, nil
+}
+
 // RunLog is a synchronized handle for appending durable events for one run.
 type RunLog struct {
 	mu          sync.Mutex
@@ -390,6 +485,7 @@ type RunLog struct {
 	journalPath string
 	statePath   string
 	nextSeq     uint64
+	lastSize    int64
 	state       RunState
 }
 
@@ -435,11 +531,28 @@ func (l *RunLog) RecordNodeWaiting(nodeID, kind, message, signal, wakeAt string)
 }
 
 // RecordRunResumed marks a resumed execution attempt in the WAL.
+// RecordRunResumed marks a resumed execution attempt in the WAL.
 func (l *RunLog) RecordRunResumed() error {
+	return l.RecordRunResumedWithPID(0)
+}
+
+// RecordRunResumedWithPID marks a resumed execution attempt in the WAL and
+// records the PID of the newly active process.
+func (l *RunLog) RecordRunResumedWithPID(pid int) error {
 	return l.appendEvent(Event{
-		Kind: EventRunResumed,
-		At:   time.Now().UTC().Format(time.RFC3339Nano),
+		Kind:      EventRunResumed,
+		At:        time.Now().UTC().Format(time.RFC3339Nano),
+		ActivePID: pid,
 	})
+}
+
+// PollControl syncs any externally appended journal events and reports the
+// current pause/cancel requests for this run.
+func (l *RunLog) PollControl() (pauseRequested bool, pauseReason string, cancelRequested bool, cancelReason string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.syncExternalLocked()
+	return l.state.PauseRequested, l.state.PauseReason, l.state.CancelRequested, l.state.CancelReason
 }
 
 // RecordRunCompleted marks terminal run completion in the WAL.
@@ -452,9 +565,23 @@ func (l *RunLog) RecordRunCompleted(status string, totalCostMicros int64) error 
 	})
 }
 
+func (l *RunLog) syncExternalLocked() {
+	info, err := os.Stat(l.journalPath)
+	if err == nil && info.Size() > l.lastSize {
+		state, seq, rerr := replayJournalFile(l.journalPath)
+		if rerr == nil {
+			l.state = state
+			l.nextSeq = seq
+			l.lastSize = info.Size()
+		}
+	}
+}
+
 func (l *RunLog) appendEvent(ev Event) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	l.syncExternalLocked()
 
 	if ev.At == "" {
 		ev.At = time.Now().UTC().Format(time.RFC3339Nano)
@@ -487,6 +614,9 @@ func (l *RunLog) appendEvent(ev Event) error {
 		return fmt.Errorf("journal: close %s: %w", l.journalPath, cerr)
 	}
 
+	if info, statErr := os.Stat(l.journalPath); statErr == nil {
+		l.lastSize = info.Size()
+	}
 	applyEvent(&l.state, ev)
 	return l.writeStateLocked()
 }
@@ -496,12 +626,26 @@ func (l *RunLog) writeStateLocked() error {
 	if err != nil {
 		return fmt.Errorf("journal: marshal state: %w", err)
 	}
-	tmp := l.statePath + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(l.dir, "state.json.tmp.*")
+	if err != nil {
+		return fmt.Errorf("journal: create state tmp: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("journal: write state tmp: %w", err)
 	}
-	if err := os.Rename(tmp, l.statePath); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("journal: close state tmp: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("journal: chmod state tmp: %w", err)
+	}
+	if err := os.Rename(tmpPath, l.statePath); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("journal: promote state: %w", err)
 	}
 	return nil
@@ -565,6 +709,11 @@ func applyEvent(st *RunState, ev Event) {
 			st.Params = cloneValues(ev.Params)
 		}
 		st.Status = StatusRunning
+		st.ActivePID = ev.ActivePID
+		st.PauseRequested = false
+		st.PauseReason = ""
+		st.CancelRequested = false
+		st.CancelReason = ""
 		if st.StartedAt == "" {
 			st.StartedAt = ev.At
 		}
@@ -597,6 +746,7 @@ func applyEvent(st *RunState, ev Event) {
 		st.WaitMessage = ev.WaitMessage
 		st.WaitSignal = ev.WaitSignal
 		st.WaitUntil = ev.WakeAt
+		st.ActivePID = 0
 		st.Waits[ev.NodeID] = WaitingNode{
 			NodeID:    ev.NodeID,
 			Kind:      ev.WaitKind,
@@ -623,9 +773,27 @@ func applyEvent(st *RunState, ev Event) {
 			Payload:    ev.SignalPayload,
 			ReceivedAt: ev.At,
 		}
+	case EventRunPaused:
+		st.PauseRequested = true
+		st.PauseReason = ev.Reason
+	case EventRunCanceled:
+		st.CancelRequested = true
+		st.CancelReason = ev.Reason
+		st.Status = StatusCanceled
+		st.FinishedAt = ev.At
+		st.ActivePID = 0
+		st.WaitingNodeID = ""
+		st.WaitKind = ""
+		st.WaitMessage = ""
+		st.WaitSignal = ""
+		st.WaitUntil = ""
 	case EventRunResumed:
 		st.Status = StatusRunning
 		st.ResumeCount++
+		st.PauseRequested = false
+		st.PauseReason = ""
+		st.ActivePID = ev.ActivePID
+		delete(st.Waits, "__run__")
 		st.FinishedAt = ""
 		st.WaitingNodeID = ""
 		st.WaitKind = ""
@@ -634,6 +802,7 @@ func applyEvent(st *RunState, ev Event) {
 		st.WaitUntil = ""
 	case EventRunCompleted:
 		st.Status = ev.Status
+		st.ActivePID = 0
 		if ev.TotalCostMicros > 0 {
 			st.TotalCostMicros = ev.TotalCostMicros
 		}

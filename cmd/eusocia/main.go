@@ -73,6 +73,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdApprove(args[1:], stdout, stderr)
 	case "signal":
 		return cmdSignal(args[1:], stdout, stderr)
+	case "pause":
+		return cmdPause(args[1:], stdout, stderr)
+	case "stop", "cancel":
+		return cmdStop(args[1:], stdout, stderr)
+	case "status":
+		return cmdStatus(args[1:], stdout, stderr)
 	case "adapters":
 		return cmdAdapters(args[1:], stdout, stderr)
 	case "history":
@@ -99,9 +105,12 @@ Commands:
   emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
   runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
-  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> <file.eus>
+  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> [file.eus]
   approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
   signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
+  pause [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-id>
+  stop [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-id>
+  cancel [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-id>
   adapters verify <eusocia.adapters.lock>
   history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
   history compact [--dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]

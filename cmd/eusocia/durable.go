@@ -189,6 +189,210 @@ func cmdSignal(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+type pauseJSONOutput struct {
+	RunID          string `json:"run_id"`
+	Status         string `json:"status"`
+	PauseRequested bool   `json:"pause_requested"`
+	Reason         string `json:"reason"`
+	PauseReason    string `json:"pause_reason"`
+}
+
+func cmdPause(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "reason", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "pause", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 1 {
+		return usageError(stderr, "pause", fmt.Errorf("expected <run-id>"))
+	}
+	format, err := validateFormat("pause", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "pause", err)
+	}
+	store, err := journal.NewStore(resolveRunsDirFlag(pf))
+	if err != nil {
+		return failError(stderr, "pause", err)
+	}
+	runID := pf.positionals[0]
+	state, err := store.RecordPause(runID, pf.get("reason"))
+	if err != nil {
+		return failError(stderr, "pause", err)
+	}
+	reason := state.PauseReason
+	if reason == "" {
+		reason = pf.get("reason")
+	}
+	if format == "json" {
+		out := pauseJSONOutput{RunID: state.RunID, Status: string(state.Status), PauseRequested: state.PauseRequested, Reason: reason, PauseReason: reason}
+		data, merr := json.MarshalIndent(out, "", "  ")
+		if merr != nil {
+			return failError(stderr, "pause", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nStatus: %s\nPauseRequested: %t\nReason: %s\n", state.RunID, state.Status, state.PauseRequested, reason)
+	return exitOK
+}
+
+type stopJSONOutput struct {
+	RunID           string `json:"run_id"`
+	Status          string `json:"status"`
+	CancelRequested bool   `json:"cancel_requested"`
+	Reason          string `json:"reason"`
+	CancelReason    string `json:"cancel_reason"`
+	Signaled        bool   `json:"signaled"`
+	SignalSent      bool   `json:"signal_sent"`
+}
+
+func cmdStop(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "reason", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "stop", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 1 {
+		return usageError(stderr, "stop", fmt.Errorf("expected <run-id>"))
+	}
+	format, err := validateFormat("stop", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "stop", err)
+	}
+	store, err := journal.NewStore(resolveRunsDirFlag(pf))
+	if err != nil {
+		return failError(stderr, "stop", err)
+	}
+	runID := pf.positionals[0]
+	prev, _ := store.LoadState(runID)
+	state, err := store.RecordCancel(runID, pf.get("reason"))
+	if err != nil {
+		return failError(stderr, "stop", err)
+	}
+	signaled := false
+	if prev.ActivePID > 0 {
+		signaled, _ = signalRunProcess(prev.ActivePID)
+	}
+	reason := state.CancelReason
+	if reason == "" {
+		reason = pf.get("reason")
+	}
+	if format == "json" {
+		out := stopJSONOutput{RunID: state.RunID, Status: string(state.Status), CancelRequested: state.CancelRequested, Reason: reason, CancelReason: reason, Signaled: signaled, SignalSent: signaled}
+		data, merr := json.MarshalIndent(out, "", "  ")
+		if merr != nil {
+			return failError(stderr, "stop", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nStatus: %s\nCancelRequested: %t\nReason: %s\nSignaled: %t\n", state.RunID, state.Status, state.CancelRequested, reason, signaled)
+	return exitOK
+}
+
+type statusJSONOutput struct {
+	RunID           string `json:"run_id"`
+	Pipeline        string `json:"pipeline"`
+	PipelineID      string `json:"pipeline_id"`
+	Status          string `json:"status"`
+	SourcePath      string `json:"source_path"`
+	ActivePID       int    `json:"active_pid"`
+	Resumes         int    `json:"resumes"`
+	ResumeCount     int    `json:"resume_count"`
+	PauseRequested  bool   `json:"pause_requested"`
+	PauseReason     string `json:"pause_reason"`
+	CancelRequested bool   `json:"cancel_requested"`
+	CancelReason    string `json:"cancel_reason"`
+	WaitingNodeID   string `json:"waiting_node_id"`
+	WaitKind        string `json:"wait_kind"`
+	WaitMessage     string `json:"wait_message"`
+	WaitSignal      string `json:"wait_signal"`
+	WaitUntil       string `json:"wait_until"`
+	StartedAt       any    `json:"started_at,omitempty"`
+	UpdatedAt       any    `json:"updated_at,omitempty"`
+	FinishedAt      any    `json:"finished_at,omitempty"`
+	Completed       any    `json:"completed"`
+	CompletedNodes  any    `json:"completed_nodes"`
+	Params          any    `json:"params,omitempty"`
+	TotalCostMicros int64  `json:"total_cost_micros"`
+	Waits           int    `json:"waits"`
+	Approvals       int    `json:"approvals"`
+	Signals         int    `json:"signals"`
+	Events          any    `json:"events,omitempty"`
+}
+
+func cmdStatus(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "events"},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "status", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 1 {
+		return usageError(stderr, "status", fmt.Errorf("expected <run-id>"))
+	}
+	format, err := validateFormat("status", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "status", err)
+	}
+	store, err := journal.NewStore(resolveRunsDirFlag(pf))
+	if err != nil {
+		return failError(stderr, "status", err)
+	}
+	runID := pf.positionals[0]
+	st, err := store.LoadState(runID)
+	if err != nil {
+		return failError(stderr, "status", err)
+	}
+	var events any
+	if pf.boolean("events") {
+		ev, err := store.ReadEvents(runID)
+		if err != nil {
+			return failError(stderr, "status", err)
+		}
+		events = ev
+	}
+	if format == "json" {
+		out := statusJSONOutput{
+			RunID: st.RunID, Pipeline: st.PipelineID, PipelineID: st.PipelineID, Status: string(st.Status), SourcePath: st.SourcePath, ActivePID: st.ActivePID, Resumes: st.ResumeCount, ResumeCount: st.ResumeCount, PauseRequested: st.PauseRequested, PauseReason: st.PauseReason, CancelRequested: st.CancelRequested, CancelReason: st.CancelReason, WaitingNodeID: st.WaitingNodeID, WaitKind: st.WaitKind, WaitMessage: st.WaitMessage, WaitSignal: st.WaitSignal, WaitUntil: string(st.WaitUntil), StartedAt: st.StartedAt, UpdatedAt: st.UpdatedAt, FinishedAt: st.FinishedAt, Completed: st.Completed, CompletedNodes: st.Completed, Params: st.Params, TotalCostMicros: int64(st.TotalCostMicros), Waits: len(st.Waits), Approvals: len(st.Approvals), Signals: len(st.Signals), Events: events,
+		}
+		data, merr := json.MarshalIndent(out, "", "  ")
+		if merr != nil {
+			return failError(stderr, "status", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nPipeline: %s\nStatus: %s\nSourcePath: %s\nActivePID: %d\nResumes: %d\nPauseRequested: %t\nPauseReason: %s\nCancelRequested: %t\nCancelReason: %s\nWaitingNodeID: %s\nWaitKind: %s\nWaitMessage: %s\nWaitSignal: %s\nWaitUntil: %s\nCompleted: %v\n", st.RunID, st.PipelineID, st.Status, st.SourcePath, st.ActivePID, st.ResumeCount, st.PauseRequested, st.PauseReason, st.CancelRequested, st.CancelReason, st.WaitingNodeID, st.WaitKind, st.WaitMessage, st.WaitSignal, st.WaitUntil, st.Completed)
+	if events != nil {
+		fmt.Fprintf(stdout, "Events: %v\n", events)
+	}
+	return exitOK
+}
+
 func cmdResume(args []string, stdout, stderr io.Writer) int {
 	specs := append(append([]flagSpec{}, commonCompileFlags...),
 		flagSpec{name: "dir", hasValue: true},
@@ -213,15 +417,50 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usageError(stderr, "resume", err)
 	}
-	if len(pf.positionals) != 2 {
-		return usageError(stderr, "resume", fmt.Errorf("expected <run-id> <file.eus>"))
+	if len(pf.positionals) != 1 && len(pf.positionals) != 2 {
+		return usageError(stderr, "resume", fmt.Errorf("expected <run-id> [file.eus]"))
 	}
 	runID := pf.positionals[0]
-	file := pf.positionals[1]
-
+	workDir := pf.get("dir")
+	if workDir == "" {
+		workDir = "."
+	}
+	store, err := journal.NewStore(resolveRunsDirFlag(pf))
+	if err != nil {
+		return failError(stderr, "resume", err)
+	}
+	st, loadErr := store.LoadState(runID)
+	file := ""
+	if len(pf.positionals) == 2 {
+		file = pf.positionals[1]
+	} else {
+		if loadErr != nil {
+			return failError(stderr, "resume", loadErr)
+		}
+		file = strings.TrimSpace(st.SourcePath)
+		if file == "" {
+			return failError(stderr, "resume", fmt.Errorf("run %s has no source path; provide <file.eus>", runID))
+		}
+		if !filepath.IsAbs(file) {
+			candidate := filepath.Join(workDir, file)
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				file = candidate
+			}
+		}
+	}
 	copts, err := compileOptions(pf, local.TargetID)
 	if err != nil {
 		return usageError(stderr, "resume", err)
+	}
+	if len(st.Params) > 0 || len(copts.Params) > 0 {
+		merged := make(map[string]eusocia.Value, len(st.Params)+len(copts.Params))
+		for k, v := range st.Params {
+			merged[k] = v
+		}
+		for k, v := range copts.Params {
+			merged[k] = v
+		}
+		copts.Params = merged
 	}
 	ir, diags, err := compile.File(file, copts)
 	if err != nil {
@@ -243,10 +482,6 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	workDir := pf.get("dir")
-	if workDir == "" {
-		workDir = "."
-	}
 	exec := local.NewExecutor(local.LocalOptions{
 		PipelineID:     pf.get("pipeline"),
 		SourcePath:     file,

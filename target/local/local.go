@@ -7,6 +7,7 @@
 package local
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -154,6 +155,46 @@ func (p *Plan) IR() *eusocia.IR {
 	return p.ir
 }
 
+// NodeHandler implements a node kind that the local executor does not
+// natively understand (for example a composite dialect node). It receives
+// the node's subgraph (child nodes, regions and edges flattened into the
+// enclosing region) via NodeRequest and returns outputs/status via
+// NodeResponse. A handler that returns status "waiting" pauses the run
+// durably, mirroring approve/pause nodes.
+type NodeHandler func(ctx context.Context, req NodeRequest) (NodeResponse, error)
+
+// NodeRequest carries everything a NodeHandler needs to execute a node:
+// the node itself, the full IR, the handler node's subgraph collected
+// from the IR, execution context (run id, working directory, vars,
+// prior node outputs, env pairs) and the runtime.
+type NodeRequest struct {
+	Node         *eusocia.Node
+	IR           *eusocia.IR
+	ChildNodes   []eusocia.Node
+	ChildRegions []eusocia.Region
+	ChildEdges   []eusocia.Edge
+	RunID        string
+	WorkDir      string
+	Vars         map[string]eusocia.Value
+	NodeOutputs  map[string]map[string]eusocia.Value
+	Env          []string
+	Runtime      eusocia.Runtime
+}
+
+// NodeResponse is the result returned by a NodeHandler. An empty Status
+// defaults to "ok". WaitKind/WaitMessage/WaitSignal/WakeAt describe a
+// durable wait when Status is "waiting".
+type NodeResponse struct {
+	Status      string
+	Outputs     map[string]eusocia.Value
+	CostMicros  int64
+	Evidence    []string
+	WaitKind    string
+	WaitMessage string
+	WaitSignal  string
+	WakeAt      string
+}
+
 // LocalOptions configures a local Executor.
 type LocalOptions struct {
 	// PipelineID identifies the pipeline in the history store. When
@@ -190,6 +231,12 @@ type LocalOptions struct {
 	Now func() time.Time
 	// OnEvent, when set, receives events streamed by BYO adapters.
 	OnEvent func(eusocia.AdapterEvent)
+	// KindHandlers registers pluggable handlers for node kinds the local
+	// executor does not natively understand (dialect-qualified keys such
+	// as "custom.composite" take precedence over bare kind names such as
+	// "composite"). Handler nodes' child subgraphs are not executed
+	// directly; they are passed to the handler via NodeRequest instead.
+	KindHandlers map[string]NodeHandler
 }
 
 // mergeLocalOptions folds opts in order into a single LocalOptions:
@@ -241,6 +288,14 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		}
 		if o.OnEvent != nil {
 			out.OnEvent = o.OnEvent
+		}
+		if len(o.KindHandlers) > 0 {
+			if out.KindHandlers == nil {
+				out.KindHandlers = make(map[string]NodeHandler, len(o.KindHandlers))
+			}
+			for k, h := range o.KindHandlers {
+				out.KindHandlers[k] = h
+			}
 		}
 	}
 	return out

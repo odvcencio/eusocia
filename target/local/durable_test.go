@@ -256,3 +256,303 @@ func TestDurablePauseSignalAndTimerAndPlanMismatch(t *testing.T) {
 		t.Fatalf("timer resume +6s = (%+v, %v)", tr3, err)
 	}
 }
+
+func TestDurableManualPauseAndResume(t *testing.T) {
+	ws := t.TempDir()
+	counterFile := filepath.Join(ws, "step1.count")
+	gateFile := filepath.Join(ws, "release_step1")
+	step2File := filepath.Join(ws, "step2.count")
+	runsDir := filepath.Join(ws, ".eusocia", "runs")
+
+	src := fmt.Sprintf(`pipeline "pause_pipe" {
+  shell "step1" {
+    command = "printf x >> %s; until [ -f %s ]; do sleep 0.01; done; echo one"
+  }
+  shell "step2" {
+    after step1
+    command = "printf y >> %s && echo two"
+  }
+}`, counterFile, gateFile, step2File)
+
+	plan := compileLocalTestPlan(t, src, nil)
+	exec := local.NewExecutor(local.LocalOptions{RunID: "manual-pause-1"})
+	rt := eusocia.Runtime{
+		WorkDir:    ws,
+		HistoryDir: filepath.Join(ws, ".eusocia", "history"),
+		RunsDir:    runsDir,
+	}
+
+	type execResult struct {
+		receipt eusocia.Receipt
+		err     error
+	}
+	resultCh := make(chan execResult, 1)
+	go func() {
+		r, err := exec.Execute(context.Background(), plan, rt)
+		resultCh <- execResult{receipt: r, err: err}
+	}()
+
+	// Wait for step1 to start; it blocks on gateFile until released below.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(counterFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("step1 did not start within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	jstore, err := journal.NewStore(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jstore.RecordPause("manual-pause-1", "lunch"); err != nil {
+		t.Fatalf("RecordPause: %v", err)
+	}
+	if err := os.WriteFile(gateFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var r1 eusocia.Receipt
+	select {
+	case res := <-resultCh:
+		if res.err != nil {
+			t.Fatalf("Execute err: %v", res.err)
+		}
+		r1 = res.receipt
+	case <-time.After(5 * time.Second):
+		t.Fatal("Execute did not return after manual pause")
+	}
+	if r1.Succeeded || r1.Status != "waiting" || r1.WaitKind != "manual_pause" || r1.WaitingNodeID != "__run__" {
+		t.Fatalf("expected manual_pause waiting receipt, got %+v", r1)
+	}
+	cntBytes, _ := os.ReadFile(counterFile)
+	if string(cntBytes) != "x" {
+		t.Fatalf("step1 count after pause = %q, want \"x\"", string(cntBytes))
+	}
+	if _, statErr := os.Stat(step2File); !os.IsNotExist(statErr) {
+		t.Fatalf("step2 ran despite manual pause!")
+	}
+
+	r2, err := exec.Resume(context.Background(), "manual-pause-1", plan, rt)
+	if err != nil {
+		t.Fatalf("Resume err: %v", err)
+	}
+	if !r2.Succeeded || r2.Status != "ok" {
+		t.Fatalf("expected resume success, got %+v", r2)
+	}
+	cntBytes2, _ := os.ReadFile(counterFile)
+	if string(cntBytes2) != "x" {
+		t.Fatalf("step1 re-executed on Resume! count = %q, want \"x\"", string(cntBytes2))
+	}
+	step2Bytes, err := os.ReadFile(step2File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(step2Bytes) != "y" {
+		t.Fatalf("step2 count after resume = %q, want \"y\"", string(step2Bytes))
+	}
+}
+
+func TestDurableCancelInterruptsLiveRunAndBlocksResume(t *testing.T) {
+	ws := t.TempDir()
+	runsDir := filepath.Join(ws, ".eusocia", "runs")
+
+	src := `pipeline "cancel_pipe" {
+  shell "slow" {
+    command = "sleep 5"
+  }
+}`
+
+	plan := compileLocalTestPlan(t, src, nil)
+	exec := local.NewExecutor(local.LocalOptions{RunID: "cancel-1"})
+	rt := eusocia.Runtime{
+		WorkDir:    ws,
+		HistoryDir: filepath.Join(ws, ".eusocia", "history"),
+		RunsDir:    runsDir,
+	}
+
+	type execResult struct {
+		receipt eusocia.Receipt
+		err     error
+	}
+	resultCh := make(chan execResult, 1)
+	go func() {
+		r, err := exec.Execute(context.Background(), plan, rt)
+		resultCh <- execResult{receipt: r, err: err}
+	}()
+
+	// Wait briefly for the run journal to appear, then request cancel.
+	statePath := filepath.Join(runsDir, "cancel-1", "state.json")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(statePath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run state %s did not appear within 2s", statePath)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	jstore, err := journal.NewStore(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelStart := time.Now()
+	if _, err := jstore.RecordCancel("cancel-1", "stop"); err != nil {
+		t.Fatalf("RecordCancel: %v", err)
+	}
+
+	select {
+	case res := <-resultCh:
+		if elapsed := time.Since(cancelStart); elapsed >= 2*time.Second {
+			t.Fatalf("Execute took %v to exit after cancel, want <2s", elapsed)
+		}
+		if res.err == nil {
+			t.Fatalf("expected canceled Execute error, got receipt %+v", res.receipt)
+		}
+		if res.receipt.Status != "canceled" {
+			t.Fatalf("expected canceled receipt, got %+v", res.receipt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Execute did not exit within 2s after cancel")
+	}
+
+	if _, err := exec.Resume(context.Background(), "cancel-1", plan, rt); err == nil {
+		t.Fatalf("expected Resume of canceled run to error")
+	}
+}
+
+type compositeTestDialect struct{}
+
+func (compositeTestDialect) ID() eusocia.DialectRef {
+	return eusocia.DialectRef{Name: "custom", Version: "1"}
+}
+
+func (compositeTestDialect) Schema() eusocia.Schema {
+	return eusocia.Schema{
+		Kinds: map[string]eusocia.KindSpec{
+			"composite": {
+				Attributes: map[string]eusocia.AttrSpec{
+					"msg": {Type: eusocia.Type{Kind: eusocia.TypeString}},
+				},
+				Outputs: []eusocia.PortSpec{
+					{Name: "summary", Type: eusocia.Type{Kind: eusocia.TypeString}},
+				},
+				Controls: eusocia.ControlSet{Timeout: true},
+			},
+		},
+	}
+}
+
+func TestKindHandlerCompositeNodeAndDurableReplay(t *testing.T) {
+	ws := t.TempDir()
+	runsDir := filepath.Join(ws, ".eusocia", "runs")
+	historyDir := filepath.Join(ws, ".eusocia", "history")
+	src := `pipeline "comp_pipe" {
+  composite "comp" {
+    msg = "hello"
+    shell "c1" {
+      command = "printf leaked > leaked.txt"
+    }
+  }
+  approve "gate" {
+    after comp
+    message = "ok?"
+  }
+  shell "finish" {
+    after gate
+    env = { S = comp.summary }
+    command = "printf '%s' \"$S\" > out.txt"
+  }
+}`
+	ir, diags, err := compile.Source("comp.eus", []byte(src), compile.Options{
+		Dialects:   []eusocia.Dialect{core.Dialect(), compositeTestDialect{}},
+		TargetName: local.TargetID,
+	})
+	if err != nil {
+		t.Fatalf("compile.Source: %v", err)
+	}
+	if eusocia.HasErrors(diags) {
+		t.Fatalf("compile diagnostics: %+v", diags)
+	}
+	plan, ldiags := local.NewTarget().Lower(ir, eusocia.LowerOptions{})
+	if eusocia.HasErrors(ldiags) {
+		t.Fatalf("lower diagnostics: %+v", ldiags)
+	}
+
+	var calls int
+	var mu sync.Mutex
+	var gotChildIDs []string
+	exec := local.NewExecutor(local.LocalOptions{
+		RunID: "comp-run-1",
+		KindHandlers: map[string]local.NodeHandler{
+			"custom.composite": func(ctx context.Context, req local.NodeRequest) (local.NodeResponse, error) {
+				mu.Lock()
+				calls++
+				for _, ch := range req.ChildNodes {
+					gotChildIDs = append(gotChildIDs, ch.ID)
+				}
+				mu.Unlock()
+				return local.NodeResponse{
+					Status: "ok",
+					Outputs: map[string]eusocia.Value{
+						"summary": {Kind: eusocia.ValueString, String: "handled:hello"},
+					},
+				}, nil
+			},
+		},
+	})
+	rt := eusocia.Runtime{
+		WorkDir:    ws,
+		HistoryDir: historyDir,
+		RunsDir:    runsDir,
+	}
+
+	r1, err := exec.Execute(context.Background(), plan, rt)
+	if err != nil {
+		t.Fatalf("Execute 1 err: %v", err)
+	}
+	if r1.Succeeded || r1.Status != "waiting" || r1.WaitKind != "approve" {
+		t.Fatalf("expected approve waiting receipt, got %+v", r1)
+	}
+	if calls != 1 {
+		t.Fatalf("handler calls after Execute 1 = %d, want 1", calls)
+	}
+	if len(gotChildIDs) != 1 || gotChildIDs[0] != "root.comp_pipe.comp.c1" {
+		t.Fatalf("req.ChildNodes IDs = %v, want [root.comp_pipe.comp.c1]", gotChildIDs)
+	}
+	if _, statErr := os.Stat(filepath.Join(ws, "leaked.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("leaked.txt created: child shell node was not skipped by KindHandler")
+	}
+
+	jstore, err := journal.NewStore(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jstore.RecordApproval("comp-run-1", "", true, "ship", "draco"); err != nil {
+		t.Fatalf("RecordApproval: %v", err)
+	}
+
+	r2, err := exec.Resume(context.Background(), "comp-run-1", plan, rt)
+	if err != nil {
+		t.Fatalf("Resume err: %v", err)
+	}
+	if !r2.Succeeded || r2.Status != "ok" {
+		t.Fatalf("expected resume success, got %+v", r2)
+	}
+	if calls != 1 {
+		t.Fatalf("handler re-invoked on Resume! calls = %d, want 1", calls)
+	}
+	gotOut, err := os.ReadFile(filepath.Join(ws, "out.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOut) != "handled:hello" {
+		t.Fatalf("out.txt = %q, want \"handled:hello\"", string(gotOut))
+	}
+}

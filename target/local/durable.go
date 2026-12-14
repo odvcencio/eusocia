@@ -74,6 +74,23 @@ func (st *execState) currentWait() (nodeID, kind, signal, until string) {
 	return st.waitNodeID, st.waitKind, st.waitSignal, st.waitUntil
 }
 
+func (st *execState) checkControl(ctx context.Context) (string, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return statusCanceled, true
+	}
+	if st != nil && st.runLog != nil {
+		pauseReq, pauseReason, cancelReq, _ := st.runLog.PollControl()
+		if cancelReq {
+			return statusCanceled, true
+		}
+		if pauseReq {
+			st.noteWait("__run__", "manual_pause", pauseReason, "", "")
+			return statusWaiting, true
+		}
+	}
+	return "", false
+}
+
 func (st *execState) tryReplayNode(node *eusocia.Node) (string, bool) {
 	if st == nil || !st.isResuming || node == nil {
 		return "", false
