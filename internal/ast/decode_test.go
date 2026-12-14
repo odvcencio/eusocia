@@ -5,9 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/grammar"
+	"github.com/odvcencio/gotreesitter"
 )
 
 func compileTestLanguage(t *testing.T) *gotreesitter.Language {

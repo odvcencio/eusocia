@@ -87,19 +87,20 @@ type IR struct {
 // bounds scatter/loop cardinality, and Seed/Yield/ExitCond carry loop and
 // reduction expressions.
 type Region struct {
-	ID         string     `json:"id"`
-	Kind       RegionKind `json:"kind"`
-	Label      string     `json:"label,omitempty"`
-	Nodes      []Node     `json:"nodes,omitempty"`
-	Edges      []Edge     `json:"edges,omitempty"`
-	Children   []Region   `json:"children,omitempty"`
-	Controls   Controls   `json:"controls"`
-	Exports    []Output   `json:"exports,omitempty"`
-	Collection *Expr      `json:"collection,omitempty"`
-	MaxBound   int        `json:"max_bound,omitempty"`
-	Seed       *Expr      `json:"seed,omitempty"`
-	Yield      *Expr      `json:"yield,omitempty"`
-	ExitCond   *Expr      `json:"exit_cond,omitempty"`
+	ID         string      `json:"id"`
+	Kind       RegionKind  `json:"kind"`
+	Label      string      `json:"label,omitempty"`
+	Nodes      []Node      `json:"nodes,omitempty"`
+	Edges      []Edge      `json:"edges,omitempty"`
+	Children   []Region    `json:"children,omitempty"`
+	Controls   Controls    `json:"controls"`
+	Config     []Attribute `json:"config,omitempty"`
+	Exports    []Output    `json:"exports,omitempty"`
+	Collection *Expr       `json:"collection,omitempty"`
+	MaxBound   int         `json:"max_bound,omitempty"`
+	Seed       *Expr       `json:"seed,omitempty"`
+	Yield      *Expr       `json:"yield,omitempty"`
+	ExitCond   *Expr       `json:"exit_cond,omitempty"`
 }
 
 // Node is one typed invocation in a Region.
@@ -341,6 +342,13 @@ func cloneSemanticRegion(r Region) Region {
 			exports = append(exports, cloneSemanticOutput(o))
 		}
 		out.Exports = sortSemanticByJSON(exports)
+	}
+	if len(r.Config) > 0 {
+		config := make([]Attribute, 0, len(r.Config))
+		for _, a := range r.Config {
+			config = append(config, cloneSemanticAttribute(a))
+		}
+		out.Config = sortSemanticByJSON(config)
 	}
 	return out
 }

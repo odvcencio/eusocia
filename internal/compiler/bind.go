@@ -487,6 +487,17 @@ func (b *binder) resolveKind(name string, span eusocia.Span, emit bool) (resolve
 		return resolvedKind{Dialect: "core", Name: name}, false
 	}
 	if len(matches) > 1 {
+		var nonCore []resolvedKind
+		for _, m := range matches {
+			if m.Dialect != "core" {
+				nonCore = append(nonCore, m)
+			}
+		}
+		if len(nonCore) > 0 {
+			matches = nonCore
+		}
+	}
+	if len(matches) > 1 {
 		if emit {
 			names := make([]string, len(matches))
 			for i, m := range matches {

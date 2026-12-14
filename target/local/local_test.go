@@ -1,0 +1,606 @@
+package local
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/history"
+)
+
+// --- small IR builders -----------------------------------------------------
+
+func litStr(s string) eusocia.Expr {
+	v := eusocia.Value{Kind: eusocia.ValueString, String: s}
+	return eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &v}
+}
+
+func litCmd(s string) eusocia.Expr {
+	v := eusocia.Value{Kind: eusocia.ValueCommand, Command: s}
+	return eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &v}
+}
+
+func litBool(b bool) eusocia.Expr {
+	v := eusocia.Value{Kind: eusocia.ValueBool, Bool: b}
+	return eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &v}
+}
+
+func litStrList(items []string) eusocia.Expr {
+	vals := make([]eusocia.Value, len(items))
+	for i, s := range items {
+		vals[i] = eusocia.Value{Kind: eusocia.ValueString, String: s}
+	}
+	v := eusocia.Value{Kind: eusocia.ValueList, List: vals}
+	return eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &v}
+}
+
+func secretRef(name string) eusocia.Expr {
+	v := eusocia.Value{Kind: eusocia.ValueSecretRef, SecretRef: name}
+	return eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &v}
+}
+
+func envRef(name string) eusocia.Expr {
+	v := eusocia.Value{Kind: eusocia.ValueEnvRef, EnvRef: name}
+	return eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &v}
+}
+
+func recordExpr(fields map[string]eusocia.Expr) eusocia.Expr {
+	return eusocia.Expr{Kind: eusocia.ExprRecord, Record: fields}
+}
+
+func mkAttr(name string, expr eusocia.Expr) eusocia.Attribute {
+	return eusocia.Attribute{Name: name, Value: expr}
+}
+
+func mkNode(id, kind string, cfg []eusocia.Attribute, controls eusocia.Controls) eusocia.Node {
+	return eusocia.Node{
+		ID:       id,
+		Kind:     eusocia.KindRef{Dialect: "core", Name: kind},
+		Config:   cfg,
+		Controls: controls,
+	}
+}
+
+func shellNode(id, command string) eusocia.Node {
+	return mkNode(id, "shell", []eusocia.Attribute{mkAttr("command", litCmd(command))}, eusocia.Controls{})
+}
+
+func requiresEdge(from, to string) eusocia.Edge {
+	return eusocia.Edge{
+		From: eusocia.Endpoint{Node: from},
+		To:   eusocia.Endpoint{Node: to},
+		Kind: eusocia.EdgeRequiresSuccess,
+	}
+}
+
+func testRuntime(workDir, historyDir string, secrets map[string]string) eusocia.Runtime {
+	return eusocia.Runtime{
+		WorkDir:    workDir,
+		HistoryDir: historyDir,
+		Env:        os.Getenv,
+		Secrets: func(_ context.Context, name string) (string, error) {
+			if v, ok := secrets[name]; ok {
+				return v, nil
+			}
+			return "", fmt.Errorf("unknown secret %q", name)
+		},
+	}
+}
+
+func lowerOrFail(t *testing.T, ir *eusocia.IR) eusocia.Plan {
+	t.Helper()
+	plan, diags := NewTarget().Lower(ir, eusocia.LowerOptions{})
+	if eusocia.HasErrors(diags) {
+		t.Fatalf("Lower diags: %v", diags)
+	}
+	if plan == nil {
+		t.Fatal("Lower returned nil plan")
+	}
+	return plan
+}
+
+func stepsByNode(diag *eusocia.RunDiagnostic) map[string][]eusocia.StepDiagnostic {
+	out := make(map[string][]eusocia.StepDiagnostic)
+	if diag == nil {
+		return out
+	}
+	for _, s := range diag.Steps {
+		out[s.NodeID] = append(out[s.NodeID], s)
+	}
+	return out
+}
+
+func baseIR(root eusocia.Region) *eusocia.IR {
+	return &eusocia.IR{
+		Version:  eusocia.IRVersion,
+		Root:     root,
+		Metadata: eusocia.Metadata{Name: "test-pipeline"},
+	}
+}
+
+// --- tests -------------------------------------------------------------------
+
+func TestLinearExecShellVerifyGate(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+
+	build := mkNode("build", "exec", []eusocia.Attribute{
+		mkAttr("argv", litStrList([]string{"printf", "hello;world"})),
+	}, eusocia.Controls{})
+	shell := shellNode("shell", "printf shell-ok > shell.txt && sleep 0.02")
+	verify := mkNode("verify", "verify", []eusocia.Attribute{
+		mkAttr("command", litCmd("test -s shell.txt")),
+	}, eusocia.Controls{})
+	gate := mkNode("gate", "gate", []eusocia.Attribute{
+		mkAttr("require", litStrList([]string{"verify"})),
+		mkAttr("command", litCmd("test -f shell.txt")),
+	}, eusocia.Controls{})
+
+	ir := baseIR(eusocia.Region{
+		ID:    "root",
+		Kind:  eusocia.RegionGraph,
+		Nodes: []eusocia.Node{build, shell, verify, gate},
+		Edges: []eusocia.Edge{
+			requiresEdge("build", "shell"),
+			requiresEdge("shell", "verify"),
+			requiresEdge("verify", "gate"),
+		},
+	})
+	plan := lowerOrFail(t, ir)
+	executor := NewExecutor(LocalOptions{
+		PipelineID:     "linear-pipeline",
+		SourcePath:     "linear.eus",
+		EusociaVersion: "test-version",
+		AllowSunset:    false,
+	})
+	rt := testRuntime(workDir, historyDir, nil)
+
+	var first, second eusocia.Receipt
+	for i := 0; i < 2; i++ {
+		receipt, err := executor.Execute(context.Background(), plan, rt)
+		if err != nil {
+			t.Fatalf("run %d: Execute err = %v", i+1, err)
+		}
+		if !receipt.Succeeded {
+			t.Fatalf("run %d: Succeeded = false, diag status %q", i+1, receipt.Diagnostic.Status)
+		}
+		if receipt.Diagnostic == nil {
+			t.Fatalf("run %d: nil diagnostic", i+1)
+		}
+		if i == 0 {
+			first = receipt
+		} else {
+			second = receipt
+		}
+	}
+	if first.Diagnostic.RunNumber != 1 {
+		t.Errorf("first RunNumber = %d, want 1", first.Diagnostic.RunNumber)
+	}
+	if second.Diagnostic.RunNumber != 2 {
+		t.Errorf("second RunNumber = %d, want 2", second.Diagnostic.RunNumber)
+	}
+	if len(first.Diagnostic.Steps) != 4 {
+		t.Fatalf("first run steps = %d, want 4: %+v", len(first.Diagnostic.Steps), first.Diagnostic.Steps)
+	}
+	for _, step := range first.Diagnostic.Steps {
+		if step.Status != "ok" {
+			t.Errorf("step %s status = %q, want ok", step.NodeID, step.Status)
+		}
+		if step.StartedAt == "" || step.FinishedAt == "" {
+			t.Errorf("step %s missing timings: %+v", step.NodeID, step)
+		}
+		if step.DurationMS < 0 {
+			t.Errorf("step %s DurationMS = %d, want >= 0", step.NodeID, step.DurationMS)
+		}
+	}
+	if got := stepsByNode(first.Diagnostic)["shell"][0].DurationMS; got <= 0 {
+		t.Errorf("shell step DurationMS = %d, want > 0 for a 20ms sleep", got)
+	}
+	fp1 := first.Diagnostic.Environment.Fingerprint
+	fp2 := second.Diagnostic.Environment.Fingerprint
+	if fp1 == "" {
+		t.Error("first environment fingerprint is empty")
+	}
+	if fp1 != fp2 {
+		t.Errorf("fingerprints differ across runs: %q vs %q", fp1, fp2)
+	}
+	if got := first.Outputs["build.stdout"]; got.String != "hello;world" {
+		t.Errorf("build.stdout = %q, want %q (exec argv must not go through a shell)", got.String, "hello;world")
+	}
+	if got := first.Outputs["gate.ok"]; got.Kind != eusocia.ValueBool || !got.Bool {
+		t.Errorf("gate.ok = %+v, want bool true", got)
+	}
+	data, err := os.ReadFile(filepath.Join(workDir, "shell.txt"))
+	if err != nil {
+		t.Fatalf("read shell.txt: %v", err)
+	}
+	if string(data) != "shell-ok" {
+		t.Errorf("shell.txt = %q, want shell-ok", data)
+	}
+
+	store, err := history.NewStore(historyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Query(history.QueryFilter{PipelineID: "linear-pipeline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TotalRuns != 2 {
+		t.Errorf("stored TotalRuns = %d, want 2", res.TotalRuns)
+	}
+	if len(res.DetailedRuns) != 2 {
+		t.Errorf("stored DetailedRuns = %d, want 2", len(res.DetailedRuns))
+	}
+}
+
+func TestParallelSiblingsRunConcurrently(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+
+	// Each node announces itself, then waits for the other node's
+	// announcement. Sequential execution would time out the wait and
+	// fail; concurrent execution passes quickly.
+	a := shellNode("a", "printf a > a.start; i=0; while [ ! -f b.start ] && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.05; done; test -f b.start && printf done > a.done")
+	b := shellNode("b", "printf b > b.start; i=0; while [ ! -f a.start ] && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.05; done; test -f a.start && printf done > b.done")
+
+	ir := baseIR(eusocia.Region{
+		ID:   "root",
+		Kind: eusocia.RegionGraph,
+		Children: []eusocia.Region{{
+			ID:    "par",
+			Kind:  eusocia.RegionParallel,
+			Nodes: []eusocia.Node{a, b},
+		}},
+	})
+	plan := lowerOrFail(t, ir)
+	executor := NewExecutor(LocalOptions{PipelineID: "parallel-pipeline"})
+
+	start := time.Now()
+	receipt, err := executor.Execute(context.Background(), plan, testRuntime(workDir, historyDir, nil))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Execute err = %v", err)
+	}
+	if !receipt.Succeeded {
+		t.Fatalf("parallel run failed, status %q steps %+v", receipt.Diagnostic.Status, receipt.Diagnostic.Steps)
+	}
+	if elapsed > 4*time.Second {
+		t.Errorf("parallel run took %s; siblings did not appear to run concurrently", elapsed)
+	}
+	for _, f := range []string{"a.done", "b.done"} {
+		if _, err := os.Stat(filepath.Join(workDir, f)); err != nil {
+			t.Errorf("expected %s: %v", f, err)
+		}
+	}
+}
+
+func TestRetryRecoversWithBackoff(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+
+	node := mkNode("flaky", "shell", []eusocia.Attribute{
+		mkAttr("command", litCmd(`c=$(cat count.txt 2>/dev/null || echo 0); c=$((c+1)); printf %s "$c" > count.txt; test "$c" -ge 2`)),
+	}, eusocia.Controls{
+		Retry: &eusocia.RetryPolicy{AdditionalAttempts: 1, InitialBackoff: 10 * time.Millisecond},
+	})
+	ir := baseIR(eusocia.Region{ID: "root", Kind: eusocia.RegionGraph, Nodes: []eusocia.Node{node}})
+	plan := lowerOrFail(t, ir)
+	executor := NewExecutor(LocalOptions{PipelineID: "retry-pipeline"})
+
+	receipt, err := executor.Execute(context.Background(), plan, testRuntime(workDir, historyDir, nil))
+	if err != nil {
+		t.Fatalf("Execute err = %v", err)
+	}
+	if !receipt.Succeeded {
+		t.Fatalf("retry run failed, steps %+v", receipt.Diagnostic.Steps)
+	}
+	data, err := os.ReadFile(filepath.Join(workDir, "count.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "2" {
+		t.Errorf("count.txt = %q, want 2 (one failed attempt + one retry)", data)
+	}
+	steps := stepsByNode(receipt.Diagnostic)["flaky"]
+	if len(steps) != 2 {
+		t.Fatalf("flaky steps = %d, want 2 attempts: %+v", len(steps), steps)
+	}
+	if steps[0].Attempt != 1 || steps[0].Status != "domain_failed" {
+		t.Errorf("first attempt = %+v, want attempt 1 domain_failed", steps[0])
+	}
+	if steps[1].Attempt != 2 || steps[1].Status != "ok" {
+		t.Errorf("second attempt = %+v, want attempt 2 ok", steps[1])
+	}
+}
+
+func TestVerifyFailureFailsGate(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+
+	verify := mkNode("verify", "verify", []eusocia.Attribute{
+		mkAttr("command", litCmd("false")),
+	}, eusocia.Controls{})
+	gate := mkNode("gate", "gate", []eusocia.Attribute{
+		mkAttr("require", litStrList([]string{"verify"})),
+	}, eusocia.Controls{})
+	ir := baseIR(eusocia.Region{
+		ID:    "root",
+		Kind:  eusocia.RegionGraph,
+		Nodes: []eusocia.Node{verify, gate},
+		Edges: []eusocia.Edge{requiresEdge("verify", "gate")},
+	})
+	plan := lowerOrFail(t, ir)
+	executor := NewExecutor(LocalOptions{PipelineID: "verify-fail-pipeline"})
+
+	receipt, err := executor.Execute(context.Background(), plan, testRuntime(workDir, historyDir, nil))
+	if err != nil {
+		t.Fatalf("domain failure should be reported in the receipt, got err = %v", err)
+	}
+	if receipt.Succeeded {
+		t.Fatal("Succeeded = true, want false when verify fails")
+	}
+	if receipt.Diagnostic == nil || receipt.Diagnostic.Status != "domain_failed" {
+		t.Fatalf("run status = %+v, want domain_failed", receipt.Diagnostic)
+	}
+	steps := stepsByNode(receipt.Diagnostic)
+	if len(steps["verify"]) != 1 || steps["verify"][0].Status != "domain_failed" {
+		t.Errorf("verify steps = %+v, want one domain_failed step", steps["verify"])
+	}
+	if len(steps["gate"]) != 1 || steps["gate"][0].Status != "domain_failed" {
+		t.Errorf("gate steps = %+v, want one domain_failed step", steps["gate"])
+	}
+	if got := receipt.Outputs["verify.ok"]; got.Kind != eusocia.ValueBool || got.Bool {
+		t.Errorf("verify.ok = %+v, want bool false", got)
+	}
+	if got := receipt.Outputs["gate.ok"]; got.Kind != eusocia.ValueBool || got.Bool {
+		t.Errorf("gate.ok = %+v, want bool false", got)
+	}
+}
+
+func TestAutoCompactionAcrossRuns(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+
+	ir := baseIR(eusocia.Region{
+		ID:    "root",
+		Kind:  eusocia.RegionGraph,
+		Nodes: []eusocia.Node{shellNode("only", "true")},
+	})
+	ir.Lifecycle = &eusocia.LifecycleConfig{
+		Version:   "v1",
+		Status:    eusocia.LifecycleActive,
+		Retention: &eusocia.RetentionPolicy{KeepDetailedRuns: 1},
+	}
+	plan := lowerOrFail(t, ir)
+	executor := NewExecutor(LocalOptions{PipelineID: "compact-pipeline"})
+	rt := testRuntime(workDir, historyDir, nil)
+
+	for i := 1; i <= 3; i++ {
+		receipt, err := executor.Execute(context.Background(), plan, rt)
+		if err != nil {
+			t.Fatalf("run %d err = %v", i, err)
+		}
+		if !receipt.Succeeded {
+			t.Fatalf("run %d failed: %+v", i, receipt.Diagnostic.Steps)
+		}
+		if receipt.Diagnostic.RunNumber != uint64(i) {
+			t.Errorf("run %d: RunNumber = %d", i, receipt.Diagnostic.RunNumber)
+		}
+	}
+
+	store, err := history.NewStore(historyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Query(history.QueryFilter{PipelineID: "compact-pipeline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TotalRuns != 3 {
+		t.Errorf("TotalRuns = %d, want 3 (detailed + rollups)", res.TotalRuns)
+	}
+	if len(res.DetailedRuns) != 1 {
+		t.Fatalf("DetailedRuns = %d, want 1 after compaction with KeepDetailedRuns=1", len(res.DetailedRuns))
+	}
+	if res.DetailedRuns[0].RunNumber != 3 {
+		t.Errorf("kept detailed RunNumber = %d, want 3", res.DetailedRuns[0].RunNumber)
+	}
+	if len(res.Rollups) != 1 {
+		t.Fatalf("Rollups = %d, want 1: %+v", len(res.Rollups), res.Rollups)
+	}
+	if res.Rollups[0].RunCount != 2 {
+		t.Errorf("rollup RunCount = %d, want 2 folded runs", res.Rollups[0].RunCount)
+	}
+}
+
+func TestSunsetGateEUS1702(t *testing.T) {
+	target := NewTarget()
+	if target.ID() != "local-shell" {
+		t.Errorf("ID() = %q, want local-shell", target.ID())
+	}
+
+	diags := target.Validate(nil, eusocia.CheckOptions{})
+	found1301 := false
+	for _, d := range diags {
+		if d.Code == "EUS1301" && d.Severity == eusocia.SeverityError {
+			found1301 = true
+		}
+	}
+	if !found1301 {
+		t.Errorf("nil IR diags = %v, want EUS1301 error", diags)
+	}
+
+	ir := baseIR(eusocia.Region{
+		ID:    "root",
+		Kind:  eusocia.RegionGraph,
+		Nodes: []eusocia.Node{shellNode("only", "true")},
+	})
+	ir.Lifecycle = &eusocia.LifecycleConfig{Version: "v1", Status: eusocia.LifecycleSunset}
+
+	diags = target.Validate(ir, eusocia.CheckOptions{AllowSunset: false})
+	found1702 := false
+	for _, d := range diags {
+		if d.Code == "EUS1702" {
+			found1702 = true
+			if d.Severity != eusocia.SeverityError {
+				t.Errorf("EUS1702 severity = %q, want error", d.Severity)
+			}
+		}
+	}
+	if !found1702 {
+		t.Errorf("sunset diags = %v, want EUS1702", diags)
+	}
+
+	diags = target.Validate(ir, eusocia.CheckOptions{AllowSunset: true})
+	for _, d := range diags {
+		if d.Code == "EUS1702" {
+			t.Errorf("EUS1702 present despite AllowSunset=true: %v", diags)
+		}
+	}
+
+	// The executor applies the same gate via LocalOptions.AllowSunset.
+	plan := lowerOrFail(t, ir)
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+	rt := testRuntime(workDir, historyDir, nil)
+
+	receipt, err := NewExecutor(LocalOptions{PipelineID: "sunset-pipeline"}).Execute(context.Background(), plan, rt)
+	if err == nil || !strings.Contains(err.Error(), "EUS1702") {
+		t.Fatalf("sunset Execute err = %v, want EUS1702", err)
+	}
+	if receipt.Succeeded {
+		t.Error("sunset Execute succeeded without AllowSunset")
+	}
+
+	receipt, err = NewExecutor(LocalOptions{PipelineID: "sunset-pipeline", AllowSunset: true}).Execute(context.Background(), plan, rt)
+	if err != nil {
+		t.Fatalf("sunset Execute with AllowSunset err = %v", err)
+	}
+	if !receipt.Succeeded {
+		t.Error("sunset Execute with AllowSunset did not succeed")
+	}
+}
+
+func TestNodeScopedSecretsAndEnv(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+	t.Setenv("TOKEN", "")
+
+	a := mkNode("a", "shell", []eusocia.Attribute{
+		mkAttr("command", litCmd(`test "$TOKEN" = "s3cr3t" && test "$HOSTVAL" = "hv-1" && printf %s "$TOKEN" > tok.txt`)),
+		mkAttr("env", recordExpr(map[string]eusocia.Expr{
+			"TOKEN":   secretRef("tok"),
+			"HOSTVAL": envRef("MY_HOST_VAL"),
+		})),
+	}, eusocia.Controls{})
+	b := shellNode("b", `test -z "$TOKEN" && printf b-ok > b.txt`)
+
+	ir := baseIR(eusocia.Region{
+		ID:    "root",
+		Kind:  eusocia.RegionGraph,
+		Nodes: []eusocia.Node{a, b},
+		Edges: []eusocia.Edge{requiresEdge("a", "b")},
+	})
+	plan := lowerOrFail(t, ir)
+	rt := testRuntime(workDir, historyDir, map[string]string{"tok": "s3cr3t"})
+	baseEnv := rt.Env
+	rt.Env = func(name string) string {
+		if name == "MY_HOST_VAL" {
+			return "hv-1"
+		}
+		return baseEnv(name)
+	}
+	executor := NewExecutor(LocalOptions{PipelineID: "secret-pipeline"})
+
+	receipt, err := executor.Execute(context.Background(), plan, rt)
+	if err != nil {
+		t.Fatalf("Execute err = %v", err)
+	}
+	if !receipt.Succeeded {
+		t.Fatalf("secret-scoped run failed, steps %+v", receipt.Diagnostic.Steps)
+	}
+	data, err := os.ReadFile(filepath.Join(workDir, "tok.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "s3cr3t" {
+		t.Errorf("tok.txt = %q, want the node-scoped secret value", data)
+	}
+	if got := os.Getenv("TOKEN"); got != "" {
+		t.Errorf("global TOKEN mutated to %q; secrets must stay node-scoped", got)
+	}
+}
+
+func TestWhenFalseSkipsNode(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+
+	skipped := mkNode("skipme", "shell", []eusocia.Attribute{
+		mkAttr("command", litCmd("printf x > skipped.txt")),
+		mkAttr("when", litBool(false)),
+	}, eusocia.Controls{})
+	after := shellNode("after", "printf y > after.txt")
+
+	ir := baseIR(eusocia.Region{
+		ID:    "root",
+		Kind:  eusocia.RegionGraph,
+		Nodes: []eusocia.Node{skipped, after},
+		Edges: []eusocia.Edge{requiresEdge("skipme", "after")},
+	})
+	plan := lowerOrFail(t, ir)
+	executor := NewExecutor(LocalOptions{PipelineID: "when-pipeline"})
+
+	receipt, err := executor.Execute(context.Background(), plan, testRuntime(workDir, historyDir, nil))
+	if err != nil {
+		t.Fatalf("Execute err = %v", err)
+	}
+	if !receipt.Succeeded {
+		t.Fatalf("when run failed, steps %+v", receipt.Diagnostic.Steps)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "skipped.txt")); !os.IsNotExist(err) {
+		t.Errorf("skipped.txt exists (err=%v); when:false node must not run", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "after.txt")); err != nil {
+		t.Errorf("after.txt missing: %v; downstream node should still run", err)
+	}
+	steps := stepsByNode(receipt.Diagnostic)
+	if len(steps["skipme"]) != 1 || steps["skipme"][0].Status != "skipped" {
+		t.Errorf("skipme steps = %+v, want one skipped step", steps["skipme"])
+	}
+}
+
+func TestNodeTimeout(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(t.TempDir(), "history")
+
+	timeout := 50 * time.Millisecond
+	node := mkNode("slow", "shell", []eusocia.Attribute{
+		mkAttr("command", litCmd("exec sleep 2")),
+	}, eusocia.Controls{Timeout: &timeout})
+	ir := baseIR(eusocia.Region{ID: "root", Kind: eusocia.RegionGraph, Nodes: []eusocia.Node{node}})
+	plan := lowerOrFail(t, ir)
+	executor := NewExecutor(LocalOptions{PipelineID: "timeout-pipeline"})
+
+	start := time.Now()
+	receipt, err := executor.Execute(context.Background(), plan, testRuntime(workDir, historyDir, nil))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("timeout Execute err = nil, want infra error")
+	}
+	if receipt.Succeeded {
+		t.Error("timeout run succeeded, want failure")
+	}
+	if elapsed > time.Second {
+		t.Errorf("timeout run took %s; the 50ms timeout did not interrupt the command", elapsed)
+	}
+	steps := stepsByNode(receipt.Diagnostic)
+	if len(steps["slow"]) != 1 || steps["slow"][0].Status != "infra_error" {
+		t.Errorf("slow steps = %+v, want one infra_error step", steps["slow"])
+	}
+}

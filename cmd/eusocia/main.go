@@ -9,6 +9,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"github.com/odvcencio/eusocia/adapter/stdio"
 	"github.com/odvcencio/eusocia/compile"
 	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/target/local"
 )
 
 const (
@@ -60,6 +62,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdExplain(args[1:], stdout, stderr)
 	case "emit":
 		return cmdEmit(args[1:], stdout, stderr)
+	case "run":
+		return cmdRun(args[1:], stdout, stderr)
 	case "adapters":
 		return cmdAdapters(args[1:], stdout, stderr)
 	case "history":
@@ -81,7 +85,8 @@ Commands:
   check [--allow-sunset] [--target NAME] [--adapter-schema FILE]... [--format text|json] <file.eus>
   fmt [--check|-w] <file.eus>
   explain [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
-  emit [--target eusocia-ir-json] [--allow-sunset] [--adapter-schema FILE]... [-o FILE] <file.eus>
+  emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--adapter-schema FILE]... [-o FILE] <file.eus>
+  run [--dir DIR] [--history-dir DIR] [--lockfile FILE] [--pipeline NAME] [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
   adapters verify <eusocia.adapters.lock>
   history [--dir DIR] [--pipeline NAME] [--env HASH] [--format text|json]
   history compact [--dir DIR] --pipeline NAME [--keep-runs N] [--keep-for DUR]
@@ -529,7 +534,7 @@ func cmdEmit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var buf bytes.Buffer
-	emitDiags, err := compile.EmitIRJSON(ir, &buf)
+	emitDiags, err := compile.EmitTarget(ir, target, &buf)
 	if err != nil {
 		printDiagnostics(stderr, emitDiags)
 		return failError(stderr, "emit", err)
@@ -955,5 +960,113 @@ func cmdSunset(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "RunsFolded: %d\n", report.RunsFolded)
 	fmt.Fprintf(stdout, "BytesReclaimed: %d\n", report.BytesReclaimed)
 	fmt.Fprintf(stdout, "SourcePruned: %t\n", report.SourcePruned)
+	return exitOK
+}
+
+// --- run ------------------------------------------------------------------
+
+func cmdRun(args []string, stdout, stderr io.Writer) int {
+	specs := append(append([]flagSpec{}, commonCompileFlags...),
+		flagSpec{name: "dir", hasValue: true},
+		flagSpec{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
+		flagSpec{name: "lockfile", hasValue: true},
+		flagSpec{name: "pipeline", hasValue: true},
+	)
+	pf, err := parseFlags(args, specs)
+	if err != nil {
+		return usageError(stderr, "run", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	format, err := validateFormat("run", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "run", err)
+	}
+	file, code, ok := singleFile("run", pf, stderr)
+	if !ok {
+		return code
+	}
+
+	ir, diags, err := compile.File(file, compileOptions(pf, local.TargetID))
+	if err != nil {
+		return failError(stderr, "run", err)
+	}
+	if eusocia.HasErrors(diags) {
+		printDiagnostics(stderr, diags)
+		return exitError
+	}
+	if ir == nil {
+		fmt.Fprintf(stderr, "eusocia run: %s: compilation produced no IR\n", file)
+		printDiagnostics(stderr, diags)
+		return exitError
+	}
+
+	tgt := local.NewTarget()
+	plan, lowerDiags := tgt.Lower(ir, eusocia.LowerOptions{})
+	if eusocia.HasErrors(lowerDiags) {
+		printDiagnostics(stderr, lowerDiags)
+		return exitError
+	}
+
+	workDir := pf.get("dir")
+	if workDir == "" {
+		workDir = "."
+	}
+	exec := local.NewExecutor(local.LocalOptions{
+		PipelineID:   pf.get("pipeline"),
+		SourcePath:   file,
+		LockfilePath: pf.get("lockfile"),
+		AllowSunset:  pf.boolean("allow-sunset"),
+	})
+	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
+		WorkDir:    workDir,
+		HistoryDir: pf.get("history-dir"),
+		Env:        os.Getenv,
+	})
+
+	if format == "json" && receipt.RunID != "" {
+		data, merr := json.MarshalIndent(receipt, "", "  ")
+		if merr != nil {
+			return failError(stderr, "run", merr)
+		}
+		ensureNewline(stdout, data)
+		if execErr != nil {
+			fmt.Fprintf(stderr, "eusocia run: %v\n", execErr)
+			return exitError
+		}
+		if !receipt.Succeeded {
+			return exitError
+		}
+		return exitOK
+	}
+	if execErr != nil {
+		return failError(stderr, "run", execErr)
+	}
+
+	if format == "json" {
+		data, merr := json.MarshalIndent(receipt, "", "  ")
+		if merr != nil {
+			return failError(stderr, "run", merr)
+		}
+		ensureNewline(stdout, data)
+	} else {
+		fmt.Fprintf(stdout, "RunID: %s\n", receipt.RunID)
+		fmt.Fprintf(stdout, "Target: %s\n", receipt.TargetID)
+		fmt.Fprintf(stdout, "Succeeded: %t\n", receipt.Succeeded)
+		if receipt.Diagnostic != nil {
+			fmt.Fprintf(stdout, "Pipeline: %s\n", receipt.Diagnostic.PipelineID)
+			fmt.Fprintf(stdout, "Status: %s\n", receipt.Diagnostic.Status)
+			fmt.Fprintf(stdout, "Duration: %dms\n", receipt.Diagnostic.TotalDurationMS)
+			for _, st := range receipt.Diagnostic.Steps {
+				fmt.Fprintf(stdout, "  step %s (%s): status=%s duration=%dms\n",
+					st.NodeID, st.Kind, st.Status, st.DurationMS)
+			}
+		}
+	}
+	if !receipt.Succeeded {
+		return exitError
+	}
 	return exitOK
 }

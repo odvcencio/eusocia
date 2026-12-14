@@ -584,3 +584,87 @@ func TestParseKeepFor(t *testing.T) {
 		}
 	}
 }
+
+func TestEmitGitHubActions(t *testing.T) {
+	stdout, stderr, code := runCmd(t, "emit", "--target", "github-actions", examplePath("ci.eus"))
+	if code != 0 {
+		t.Fatalf("emit --target github-actions code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	for _, want := range []string{"name:", "jobs:", "steps:"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("GitHub Actions output missing %q:\n%s", want, stdout)
+		}
+	}
+}
+
+func TestRunExecutesAndRecordsHistoryAndHonorsSunset(t *testing.T) {
+	workDir := t.TempDir()
+	historyDir := filepath.Join(workDir, ".eusocia", "history")
+	eusPath := filepath.Join(workDir, "hello.eus")
+	src := `
+pipeline "hello" {
+  shell "greet" {
+    command = "printf ok > out.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write hello.eus: %v", err)
+	}
+
+	stdout, stderr, code := runCmd(t, "run", "--dir", workDir, "--history-dir", historyDir, "--format", "json", eusPath)
+	if code != 0 {
+		t.Fatalf("run code = %d, want 0 (stderr: %s stdout: %s)", code, stderr, stdout)
+	}
+	var receipt eusocia.Receipt
+	if err := json.Unmarshal([]byte(stdout), &receipt); err != nil {
+		t.Fatalf("unmarshal run receipt: %v\nstdout: %s", err, stdout)
+	}
+	if !receipt.Succeeded || receipt.RunID == "" {
+		t.Fatalf("unexpected receipt: %+v", receipt)
+	}
+	gotFile, err := os.ReadFile(filepath.Join(workDir, "out.txt"))
+	if err != nil || string(gotFile) != "ok" {
+		t.Fatalf("step output file = %q, %v; want %q", string(gotFile), err, "ok")
+	}
+
+	histOut, histErr, hcode := runCmd(t, "history", "--dir", historyDir, "--pipeline", "hello", "--format", "json")
+	if hcode != 0 {
+		t.Fatalf("history code = %d, want 0 (stderr: %s)", hcode, histErr)
+	}
+	var h historyJSONOutput
+	if err := json.Unmarshal([]byte(histOut), &h); err != nil {
+		t.Fatalf("unmarshal history: %v", err)
+	}
+	if h.TotalRuns != 1 || h.SuccessCount != 1 {
+		t.Fatalf("history = %+v, want TotalRuns=1 SuccessCount=1", h)
+	}
+
+	// Sunset source blocks execution without --allow-sunset, succeeds with it.
+	sunsetPath := filepath.Join(workDir, "retired.eus")
+	sunsetSrc := `
+lifecycle {
+  status = "sunset"
+  reason = "replaced"
+}
+pipeline "retired" {
+  shell "noop" {
+    command = "true"
+  }
+}
+`
+	if err := os.WriteFile(sunsetPath, []byte(sunsetSrc), 0o644); err != nil {
+		t.Fatalf("write retired.eus: %v", err)
+	}
+	_, stderr, code = runCmd(t, "run", "--dir", workDir, "--history-dir", historyDir, sunsetPath)
+	if code == 0 {
+		t.Fatalf("expected run on sunset file without --allow-sunset to fail")
+	}
+	if !strings.Contains(stderr, "EUS1702") {
+		t.Errorf("sunset failure stderr = %q, want EUS1702", stderr)
+	}
+	stdout, stderr, code = runCmd(t, "run", "--allow-sunset", "--dir", workDir, "--history-dir", historyDir, sunsetPath)
+	if code != 0 {
+		t.Fatalf("run --allow-sunset code = %d, want 0 (stderr: %s stdout: %s)", code, stderr, stdout)
+	}
+}

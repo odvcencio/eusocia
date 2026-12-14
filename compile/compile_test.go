@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/target/githubactions"
 	"github.com/odvcencio/eusocia/target/irjson"
+	"github.com/odvcencio/eusocia/target/local"
 )
 
 func examplePath(name string) string {
@@ -380,5 +382,36 @@ func TestEmitIRJSONRoundTrip(t *testing.T) {
 	}
 	if gotHash2 != wantHash {
 		t.Errorf("Emit round-trip SemanticHash = %q, want %q", gotHash2, wantHash)
+	}
+}
+
+func TestResolveTargetAndEmitTarget(t *testing.T) {
+	tGHA, err := resolveTarget(Options{TargetName: githubactions.TargetID})
+	if err != nil || tGHA == nil || tGHA.ID() != githubactions.TargetID {
+		t.Fatalf("resolveTarget(github-actions) = %v, %v", tGHA, err)
+	}
+	tLocal, err := resolveTarget(Options{TargetName: local.TargetID})
+	if err != nil || tLocal == nil || tLocal.ID() != local.TargetID {
+		t.Fatalf("resolveTarget(local-shell) = %v, %v", tLocal, err)
+	}
+
+	ir, diags, err := File(examplePath("ci.eus"), Options{TargetName: githubactions.TargetID})
+	if err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	assertNoErrors(t, diags)
+
+	var yamlOut bytes.Buffer
+	emitDiags, err := EmitTarget(ir, githubactions.TargetID, &yamlOut)
+	if err != nil {
+		t.Fatalf("EmitTarget(github-actions): %v", err)
+	}
+	assertNoErrors(t, emitDiags)
+	if !strings.Contains(yamlOut.String(), "jobs:") {
+		t.Errorf("expected GitHub Actions YAML with jobs:, got:\n%s", yamlOut.String())
+	}
+
+	if _, err := EmitTarget(ir, local.TargetID, &bytes.Buffer{}); err == nil {
+		t.Error("expected EmitTarget(local-shell) to fail for execution target")
 	}
 }

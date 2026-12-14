@@ -20,8 +20,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/eusocia"
+	"github.com/odvcencio/gotreesitter"
 )
 
 // DecodeTree decodes tree (parsed from src) into a File AST rooted at

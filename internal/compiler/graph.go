@@ -654,6 +654,9 @@ func (c *compiler) processRegion(label string, span eusocia.Span, res resolvedKi
 	controls := eusocia.Controls{}
 	c.applyControls(&controls, lowered, retry, bctx.env)
 	region.Controls = controls
+	for _, lp := range lowered {
+		region.Config = append(region.Config, eusocia.Attribute{Name: lp.pair.name, Value: lp.expr})
+	}
 	c.fillRegionStructural(&region, bare, parts, effective, lowered, bctx, span)
 	c.registerID(bctx, id, segment, label, span)
 	for _, dep := range afterDeps {
@@ -849,7 +852,10 @@ func (c *compiler) processLeaf(label string, span eusocia.Span, res resolvedKind
 	collectDataRefsFromPairs(c, bctx, lowered, id, span)
 	bctx.reg.Nodes = append(bctx.reg.Nodes, node)
 	if len(remainingChildren) > 0 {
-		derived := c.derive(bctx, nil, "")
+		derived := c.derive(bctx, nil, id)
+		derived.labels = make(map[string]string)
+		derived.pend = &pendings{}
+		derived.owner = true
 		c.processItems(remainingChildren, derived)
 	}
 	return id
@@ -880,6 +886,9 @@ func (c *compiler) processLoop(le *ast.LoopExpr, bctx *bodyCtx) string {
 	controls := eusocia.Controls{}
 	c.applyControls(&controls, lowered, retry, bctx.env)
 	region.Controls = controls
+	for _, lp := range lowered {
+		region.Config = append(region.Config, eusocia.Attribute{Name: lp.pair.name, Value: lp.expr})
+	}
 	c.fillRegionStructural(&region, "loop", parts, effective, lowered, bctx, le.Span)
 	if le.Condition != nil {
 		expr := c.lowerExpr(le.Condition, bctx.env)

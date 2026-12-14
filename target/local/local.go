@@ -1,0 +1,220 @@
+// Package local implements the native local executor target for
+// eusocia: it lowers an IR to a local Plan and executes it directly on
+// the host with shell commands, structured argv processes, verification
+// and gate nodes, and bring-your-own stdio adapters pinned by an adapter
+// lockfile. Every execution records a persistent RunDiagnostic (with
+// per-step timings) into the history store.
+package local
+
+import (
+	"fmt"
+
+	eusocia "github.com/odvcencio/eusocia"
+)
+
+// TargetID is the ID of the native local-shell target.
+const TargetID = "local-shell"
+
+var _ eusocia.Target = LocalTarget{}
+
+// LocalTarget is the native local executor target. It is stateless; all
+// execution-time configuration lives in LocalOptions on the Executor.
+type LocalTarget struct{}
+
+// NewTarget returns a new local-shell target.
+func NewTarget() *LocalTarget {
+	return &LocalTarget{}
+}
+
+// ID returns the target ID.
+func (LocalTarget) ID() string {
+	return TargetID
+}
+
+// Capabilities reports what the local executor honestly supports. The
+// executor runs regions as topological waves (stage barriers, parallel
+// and race concurrency, bounded scatter/matrix expansion and bounded
+// loops), honours structured argv, retry with backoff, node-scoped
+// secret/env resolution, typed process outputs and run telemetry via
+// the history store. It does not provide human approval, entity-claim
+// enforcement, or an isolated workspace.
+func (LocalTarget) Capabilities() eusocia.Capabilities {
+	return eusocia.Capabilities{
+		StaticMatrix:      true,
+		BoundedScatter:    true,
+		TypedArtifacts:    true,
+		SecretHandles:     true,
+		Retry:             true,
+		Backoff:           true,
+		Race:              true,
+		BoundedLoop:       true,
+		Approval:          false,
+		EntityClaims:      false,
+		IsolatedWorkspace: false,
+		CostAccounting:    true,
+		StructuredArgv:    true,
+		RunTelemetry:      true,
+	}
+}
+
+// Validate statically checks an IR for this target. A nil IR is rejected
+// with EUS1301, and a sunset lifecycle that is not explicitly allowed is
+// rejected with EUS1702.
+func (LocalTarget) Validate(ir *eusocia.IR, opts eusocia.CheckOptions) []eusocia.Diagnostic {
+	if ir == nil {
+		return []eusocia.Diagnostic{{
+			Code:     "EUS1301",
+			Severity: eusocia.SeverityError,
+			Message:  "nil IR",
+			Hint:     "provide a non-nil eusocia IR",
+		}}
+	}
+	if ir.Lifecycle != nil && ir.Lifecycle.Status == eusocia.LifecycleSunset && !opts.AllowSunset {
+		return []eusocia.Diagnostic{{
+			Code:     "EUS1702",
+			Severity: eusocia.SeverityError,
+			Message:  "lifecycle status is \"sunset\"",
+			Hint:     "Pass --allow-sunset to inspect or archive a sunset configuration",
+		}}
+	}
+	return nil
+}
+
+// Lower lowers a validated IR to a local Plan holding the IR. The plan's
+// semantic hash is computed from the IR at lowering time, and any
+// parameter values supplied in opts are carried into execution.
+func (LocalTarget) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []eusocia.Diagnostic) {
+	if ir == nil {
+		return nil, []eusocia.Diagnostic{{
+			Code:     "EUS1301",
+			Severity: eusocia.SeverityError,
+			Message:  "nil IR",
+			Hint:     "provide a non-nil eusocia IR",
+		}}
+	}
+	hash, err := ir.SemanticHash()
+	if err != nil {
+		return nil, []eusocia.Diagnostic{{
+			Code:     "EUS1301",
+			Severity: eusocia.SeverityError,
+			Message:  fmt.Sprintf("compute semantic hash: %v", err),
+			Hint:     "provide a valid eusocia IR",
+		}}
+	}
+	var params map[string]eusocia.Value
+	if len(opts.Params) > 0 {
+		params = make(map[string]eusocia.Value, len(opts.Params))
+		for k, v := range opts.Params {
+			params[k] = v
+		}
+	}
+	return &Plan{ir: ir, hash: hash, params: params}, nil
+}
+
+// Plan is a lowered local-shell plan wrapping a single IR.
+type Plan struct {
+	ir     *eusocia.IR
+	hash   string
+	params map[string]eusocia.Value
+}
+
+var _ eusocia.Plan = (*Plan)(nil)
+
+// TargetID returns the ID of the target that produced the plan.
+func (p *Plan) TargetID() string {
+	return TargetID
+}
+
+// SemanticHash returns the semantic hash recorded at lowering time. If
+// no hash was recorded (for example for a zero Plan), it is computed
+// from the wrapped IR; a nil plan or nil IR yields "".
+func (p *Plan) SemanticHash() string {
+	if p == nil {
+		return ""
+	}
+	if p.hash != "" {
+		return p.hash
+	}
+	if p.ir == nil {
+		return ""
+	}
+	hash, err := p.ir.SemanticHash()
+	if err != nil {
+		return ""
+	}
+	return hash
+}
+
+// IR returns the IR wrapped by the plan, or nil for a nil plan.
+func (p *Plan) IR() *eusocia.IR {
+	if p == nil {
+		return nil
+	}
+	return p.ir
+}
+
+// LocalOptions configures a local Executor.
+type LocalOptions struct {
+	// PipelineID identifies the pipeline in the history store. When
+	// empty, the IR metadata name (then root label/ID) is used.
+	PipelineID string
+	// SourcePath is the source file recorded in run diagnostics.
+	SourcePath string
+	// LockfilePath points to a eusocia.adapters.lock file for BYO
+	// stdio adapters. Ignored when Lockfile is set.
+	LockfilePath string
+	// EusociaVersion overrides the version recorded in environment
+	// snapshots when non-empty.
+	EusociaVersion string
+	// Lockfile pins BYO adapters by dialect. Takes precedence over
+	// LockfilePath.
+	Lockfile *eusocia.AdapterLockfile
+	// AllowSunset permits executing an IR whose lifecycle is sunset.
+	AllowSunset bool
+	// OnEvent, when set, receives events streamed by BYO adapters.
+	OnEvent func(eusocia.AdapterEvent)
+}
+
+// mergeLocalOptions folds opts in order into a single LocalOptions:
+// non-zero fields of later options win, and AllowSunset is sticky-true.
+func mergeLocalOptions(opts []LocalOptions) LocalOptions {
+	var out LocalOptions
+	for _, o := range opts {
+		if o.PipelineID != "" {
+			out.PipelineID = o.PipelineID
+		}
+		if o.SourcePath != "" {
+			out.SourcePath = o.SourcePath
+		}
+		if o.LockfilePath != "" {
+			out.LockfilePath = o.LockfilePath
+		}
+		if o.EusociaVersion != "" {
+			out.EusociaVersion = o.EusociaVersion
+		}
+		if o.Lockfile != nil {
+			out.Lockfile = o.Lockfile
+		}
+		if o.AllowSunset {
+			out.AllowSunset = true
+		}
+		if o.OnEvent != nil {
+			out.OnEvent = o.OnEvent
+		}
+	}
+	return out
+}
+
+// Executor executes local-shell plans. It is safe for concurrent use:
+// each Execute call carries its own execution state, and node-scoped
+// secrets/environment are resolved per node, never through global state.
+type Executor struct {
+	opts LocalOptions
+}
+
+var _ eusocia.Executor = (*Executor)(nil)
+
+// NewExecutor returns an Executor configured by merging opts in order.
+func NewExecutor(opts ...LocalOptions) *Executor {
+	return &Executor{opts: mergeLocalOptions(opts)}
+}

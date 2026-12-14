@@ -1022,3 +1022,150 @@ func TestCompileNilFileDoesNotPanic(t *testing.T) {
 		t.Error("expected errors validating nil IR")
 	}
 }
+
+func buckleyLikeDialect(name string) eusocia.Dialect {
+	return stdio.ManifestDialect(eusocia.AdapterManifest{
+		Version:        eusocia.AdapterVersion,
+		Name:           name + "-adapter",
+		Dialect:        name,
+		DialectVersion: "1",
+		Kinds: []eusocia.AdapterKindManifest{
+			{
+				Name: "swarm",
+				Attributes: map[string]eusocia.AdapterAttrManifest{
+					"model":           {Type: "string"},
+					"max_concurrency": {Type: "int"},
+				},
+			},
+			{
+				Name: "worker",
+				Attributes: map[string]eusocia.AdapterAttrManifest{
+					"model":        {Type: "string"},
+					"initial_task": {Type: "string"},
+				},
+			},
+		},
+	})
+}
+
+func TestCallerDialectPrecedenceOverCoreAndNestedScoping(t *testing.T) {
+	src := `
+swarm "wave1" {
+  model = "ember"
+  max_concurrency = 2
+
+  worker "a" {
+    initial_task = "first"
+  }
+  worker "b" {
+    after a
+    initial_task = "second"
+  }
+}
+
+swarm "wave2" {
+  worker "a" {
+    initial_task = "third"
+  }
+}
+`
+	ir, diags := compileSource(t, src, Options{Dialects: []eusocia.Dialect{buckleyLikeDialect("buckley")}})
+	assertNoErrors(t, diags)
+
+	nodes := findNodes(&ir.Root)
+	var swCount, wCount int
+	ids := map[string]bool{}
+	for _, n := range nodes {
+		ids[n.ID] = true
+		if n.Kind.Dialect != "buckley" {
+			t.Errorf("node %q dialect = %q, want buckley overriding core", n.ID, n.Kind.Dialect)
+		}
+		if n.Kind.Name == "swarm" {
+			swCount++
+		}
+		if n.Kind.Name == "worker" {
+			wCount++
+		}
+	}
+	if swCount != 2 || wCount != 3 {
+		t.Fatalf("got %d swarms, %d workers; want 2, 3 (ids=%v)", swCount, wCount, ids)
+	}
+	for _, wantID := range []string{"root.wave1", "root.wave1.a", "root.wave1.b", "root.wave2", "root.wave2.a"} {
+		if !ids[wantID] {
+			t.Errorf("missing expected scoped node ID %q in %v", wantID, ids)
+		}
+	}
+	var foundAfter bool
+	for _, e := range ir.Root.Edges {
+		if e.Kind == eusocia.EdgeRequiresSuccess && e.From.Node == "root.wave1.a" && e.To.Node == "root.wave1.b" {
+			foundAfter = true
+		}
+	}
+	if !foundAfter {
+		t.Errorf("expected requires_success edge root.wave1.a -> root.wave1.b, got %+v", ir.Root.Edges)
+	}
+}
+
+func TestTwoNonCoreDialectsSameKindStillAmbiguousEUS1102(t *testing.T) {
+	_, diags := compileSource(t, `
+swarm "s" {
+  model = "m"
+}
+`, Options{Dialects: []eusocia.Dialect{buckleyLikeDialect("buckley"), buckleyLikeDialect("other")}})
+	if !hasCode(diags, "EUS1102") {
+		t.Fatalf("expected EUS1102 when two non-core dialects define swarm, got:\n%s", formatDiags(diags))
+	}
+}
+
+func TestRegionPreservesConfigAndSemanticHash(t *testing.T) {
+	ir1, diags := compileSource(t, `
+swarm "s" {
+  concurrency = 2
+  worker "a" {
+    model = "m"
+  }
+}
+`, Options{})
+	assertNoErrors(t, diags)
+	regs := findRegions(&ir1.Root, eusocia.RegionGraph)
+	var swarmReg *eusocia.Region
+	for i := range regs {
+		if regs[i].Label == "s" {
+			swarmReg = &regs[i]
+			break
+		}
+	}
+	if swarmReg == nil {
+		t.Fatal("expected swarm Region")
+	}
+	var gotConcurrency bool
+	for _, attr := range swarmReg.Config {
+		if attr.Name == "concurrency" {
+			gotConcurrency = true
+		}
+	}
+	if !gotConcurrency {
+		t.Errorf("Region.Config = %+v, want concurrency preserved", swarmReg.Config)
+	}
+
+	ir2, diags := compileSource(t, `
+swarm "s" {
+  concurrency = 4
+  worker "a" {
+    model = "m"
+  }
+}
+`, Options{})
+	assertNoErrors(t, diags)
+	h1, err := ir1.SemanticHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := ir2.SemanticHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1 == h2 {
+		t.Errorf("SemanticHash matched despite different Region.Config concurrency (%s)", h1)
+	}
+}

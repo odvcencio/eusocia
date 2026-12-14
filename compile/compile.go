@@ -24,7 +24,9 @@ import (
 	"github.com/odvcencio/eusocia/internal/explain"
 	"github.com/odvcencio/eusocia/internal/format"
 	"github.com/odvcencio/eusocia/internal/parser"
+	"github.com/odvcencio/eusocia/target/githubactions"
 	"github.com/odvcencio/eusocia/target/irjson"
+	"github.com/odvcencio/eusocia/target/local"
 )
 
 // Options controls compilation.
@@ -99,9 +101,8 @@ func Source(filename string, src []byte, opts Options) (*eusocia.IR, []eusocia.D
 }
 
 // resolveTarget returns opts.Target when set, otherwise resolves
-// opts.TargetName: "eusocia-ir-json" selects the canonical IR JSON
-// target, and the empty name leaves the target nil (no target
-// capability negotiation during compilation).
+// opts.TargetName ("eusocia-ir-json", "github-actions", or "local-shell").
+// An empty TargetName leaves the target nil (no target capability negotiation).
 func resolveTarget(opts Options) (eusocia.Target, error) {
 	if opts.Target != nil {
 		return opts.Target, nil
@@ -111,6 +112,10 @@ func resolveTarget(opts Options) (eusocia.Target, error) {
 		return nil, nil
 	case irjson.TargetID: // "eusocia-ir-json"
 		return irjson.NewTarget(), nil
+	case githubactions.TargetID: // "github-actions"
+		return githubactions.NewTarget(), nil
+	case local.TargetID: // "local-shell"
+		return local.NewTarget(), nil
 	default:
 		return nil, fmt.Errorf("compile: unknown target %q", opts.TargetName)
 	}
@@ -201,4 +206,19 @@ func Emit(ir *eusocia.IR, target eusocia.Target, emitter eusocia.Emitter, out io
 // eusocia-ir-json target and emitter.
 func EmitIRJSON(ir *eusocia.IR, out io.Writer) ([]eusocia.Diagnostic, error) {
 	return Emit(ir, irjson.NewTarget(), irjson.NewEmitter(), out)
+}
+
+// EmitTarget emits ir for the named text target ("eusocia-ir-json" or
+// "github-actions"). Empty targetName defaults to "eusocia-ir-json".
+func EmitTarget(ir *eusocia.IR, targetName string, out io.Writer) ([]eusocia.Diagnostic, error) {
+	switch targetName {
+	case "", irjson.TargetID:
+		return EmitIRJSON(ir, out)
+	case githubactions.TargetID:
+		return Emit(ir, githubactions.NewTarget(), githubactions.NewEmitter(), out)
+	case local.TargetID:
+		return nil, fmt.Errorf("compile: emit: target %q is an execution target and cannot be emitted (use run instead)", targetName)
+	default:
+		return nil, fmt.Errorf("compile: emit: unknown target %q", targetName)
+	}
 }

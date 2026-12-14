@@ -1,0 +1,46 @@
+{
+  "version": "eusocia.adapter/v1",
+  "name": "python-eval",
+  "dialect": "py",
+  "dialect_version": "1",
+  "description": "Example BYO Python 3 stdio adapter: safely evaluates basic math expressions.",
+  "kinds": [
+    {
+      "name": "eval",
+      "description": "Safely evaluate a basic numeric math expression.",
+      "requires_label": true,
+      "attributes": {
+        "expr": {
+          "type": "string",
+          "required": true,
+          "description": "Numeric math expression, e.g. \"(2 + 3) * 7\"."
+        },
+        "fail_check": {
+          "type": "bool",
+          "required": false,
+          "description": "When true, report a clean domain failure instead of a result."
+        },
+        "precision": {
+          "type": "int",
+          "required": false,
+          "description": "Optional number of fractional digits to format the result with."
+        }
+      },
+      "outputs": [
+        {
+          "name": "result",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "evidence",
+          "type": "evidence<string>",
+          "required": false
+        }
+      ]
+    }
+  ],
+  "capabilities": {
+    "structured_argv": true
+  }
+}

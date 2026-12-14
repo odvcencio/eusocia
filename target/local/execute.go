@@ -1,0 +1,2634 @@
+package local
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/adapter/stdio"
+	"github.com/odvcencio/eusocia/history"
+)
+
+// Step and run statuses recorded in diagnostics. "ok", "domain_failed"
+// and "infra_error" deliberately match the adapter status strings so
+// history rollups classify local steps exactly like adapter steps.
+const (
+	statusOK       = "ok"
+	statusDomain   = "domain_failed"
+	statusInfra    = "infra_error"
+	statusCanceled = "canceled"
+	statusSkipped  = "skipped"
+)
+
+// Execute executes a local-shell plan: it walks the IR region tree in
+// topological waves (stage barriers between sequential sibling groups,
+// concurrent execution within a wave and inside parallel regions),
+// runs each node as a shell command, a structured argv process, a
+// verify/gate check, or a pinned BYO stdio adapter, and records the run
+// (with per-step diagnostics) into the history store rooted at
+// rt.HistoryDir. A domain failure is reported in the Receipt with a nil
+// error; infra failures and cancellation return a non-nil error.
+func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Runtime) (eusocia.Receipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var opts LocalOptions
+	if e != nil {
+		opts = e.opts
+	}
+	ir, hash, params := resolvePlan(plan)
+	if ir == nil {
+		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: execute: nil IR in plan")
+	}
+	if hash == "" {
+		hash, _ = ir.SemanticHash()
+	}
+	if ir.Lifecycle != nil && ir.Lifecycle.Status == eusocia.LifecycleSunset && !opts.AllowSunset {
+		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash},
+			fmt.Errorf("local-shell: execute: lifecycle status is \"sunset\" (EUS1702): pass AllowSunset to execute a sunset configuration")
+	}
+
+	lf, err := resolveLockfile(opts, rt.WorkDir)
+	if err != nil {
+		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, err
+	}
+
+	start := time.Now()
+	st := newExecState(rt, opts, lf, ir, params)
+	vars := make(map[string]eusocia.Value, len(st.baseVars))
+	for k, v := range st.baseVars {
+		vars[k] = v
+	}
+	status := execRegion(ctx, &ir.Root, st, vars)
+	collectExports(ctx, &ir.Root, st)
+	finish := time.Now()
+
+	pipelineID := pipelineIDFor(ir, opts)
+	sourcePath := opts.SourcePath
+	if sourcePath == "" {
+		sourcePath = firstOriginFile(&ir.Root)
+	}
+	configVersion := ir.Version
+	if ir.Lifecycle != nil && ir.Lifecycle.Version != "" {
+		configVersion = ir.Lifecycle.Version
+	}
+	lifecycleStatus := eusocia.LifecycleActive
+	if ir.Lifecycle != nil && ir.Lifecycle.Status != "" {
+		lifecycleStatus = ir.Lifecycle.Status
+	}
+	diag := eusocia.RunDiagnostic{
+		PipelineID:         pipelineID,
+		SourcePath:         sourcePath,
+		SourceDigest:       ir.Metadata.SourceDigest,
+		SemanticPlanHash:   hash,
+		ConfigVersion:      configVersion,
+		LifecycleStatus:    lifecycleStatus,
+		Environment:        buildEnvironment(rt, opts, lf),
+		StartedAt:          fmtTime(start),
+		FinishedAt:         fmtTime(finish),
+		TotalDurationMS:    finish.Sub(start).Milliseconds(),
+		Status:             status,
+		TotalCostMicrosUSD: st.totalCost(),
+		Steps:              st.stepsSnapshot(),
+		Tags:               telemetryTags(ir.Telemetry),
+	}
+
+	historyDir := rt.HistoryDir
+	if historyDir == "" && rt.WorkDir != "" {
+		historyDir = filepath.Join(rt.WorkDir, ".eusocia", "history")
+	}
+	var recordErr error
+	recorded := diag
+	store, serr := history.NewStore(historyDir)
+	if serr != nil {
+		recordErr = serr
+	} else if rec, rerr := store.RecordRun(diag); rerr != nil {
+		recordErr = rerr
+	} else {
+		recorded = rec
+		diag = rec
+		if ir.Lifecycle != nil && ir.Lifecycle.Retention != nil {
+			_, _ = store.Compact(pipelineID, *ir.Lifecycle.Retention, time.Now())
+		}
+	}
+
+	receipt := eusocia.Receipt{
+		RunID:         recorded.RunID,
+		TargetID:      TargetID,
+		PlanHash:      hash,
+		Succeeded:     status == statusOK && recordErr == nil,
+		Outputs:       st.snapshotOutputs(),
+		Diagnostic:    &recorded,
+		CostMicrosUSD: diag.TotalCostMicrosUSD,
+		CostMicros:    diag.TotalCostMicrosUSD,
+	}
+	if recordErr != nil {
+		return receipt, fmt.Errorf("local-shell: record run diagnostic: %w", recordErr)
+	}
+	switch status {
+	case statusInfra:
+		if ferr := st.firstInfraErr(); ferr != nil {
+			return receipt, ferr
+		}
+		return receipt, fmt.Errorf("local-shell: execution failed with infra_error")
+	case statusCanceled:
+		if cerr := ctx.Err(); cerr != nil {
+			return receipt, fmt.Errorf("local-shell: execution canceled: %w", cerr)
+		}
+		return receipt, fmt.Errorf("local-shell: execution canceled")
+	}
+	return receipt, nil
+}
+
+// resolvePlan extracts the IR, semantic hash and lowering parameters
+// from a plan. Plans produced by this package's Lower carry all three;
+// any other plan implementing IR() *eusocia.IR is also accepted.
+func resolvePlan(plan eusocia.Plan) (*eusocia.IR, string, map[string]eusocia.Value) {
+	if plan == nil {
+		return nil, "", nil
+	}
+	if lp, ok := plan.(*Plan); ok {
+		if lp == nil {
+			return nil, "", nil
+		}
+		hash := lp.hash
+		if hash == "" {
+			hash = lp.SemanticHash()
+		}
+		return lp.ir, hash, lp.params
+	}
+	if carrier, ok := plan.(interface{ IR() *eusocia.IR }); ok {
+		return carrier.IR(), plan.SemanticHash(), nil
+	}
+	return nil, plan.SemanticHash(), nil
+}
+
+func resolveLockfile(opts LocalOptions, workDir string) (eusocia.AdapterLockfile, error) {
+	if opts.Lockfile != nil {
+		return *opts.Lockfile, nil
+	}
+	if strings.TrimSpace(opts.LockfilePath) == "" {
+		return eusocia.AdapterLockfile{}, nil
+	}
+	path := opts.LockfilePath
+	if !filepath.IsAbs(path) && workDir != "" {
+		candidate := filepath.Join(workDir, path)
+		if _, err := os.Stat(candidate); err == nil {
+			path = candidate
+		}
+	}
+	lf, err := stdio.LoadLockfile(path)
+	if err != nil {
+		return eusocia.AdapterLockfile{}, fmt.Errorf("local-shell: load adapter lockfile %q: %w", opts.LockfilePath, err)
+	}
+	return lf, nil
+}
+
+func pipelineIDFor(ir *eusocia.IR, opts LocalOptions) string {
+	if opts.PipelineID != "" {
+		return opts.PipelineID
+	}
+	if ir.Metadata.Name != "" {
+		return ir.Metadata.Name
+	}
+	if ir.Root.Label != "" {
+		return ir.Root.Label
+	}
+	if ir.Root.ID != "" {
+		return ir.Root.ID
+	}
+	return "pipeline"
+}
+
+func buildEnvironment(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockfile) eusocia.EnvironmentSnapshot {
+	versions := make(map[string]string, len(lf.Adapters))
+	for _, e := range lf.Adapters {
+		key := e.Name
+		if key == "" {
+			key = e.Dialect
+		}
+		if key == "" {
+			key = e.Command
+		}
+		val := e.SHA256
+		if val == "" {
+			val = e.Command
+		}
+		if key != "" {
+			versions[key] = val
+		}
+	}
+	env := history.CaptureEnvironment(rt.WorkDir, TargetID, versions)
+	if opts.EusociaVersion != "" {
+		env.EusociaVersion = opts.EusociaVersion
+	}
+	return env
+}
+
+func telemetryTags(tc *eusocia.TelemetryConfig) map[string]string {
+	if tc == nil || len(tc.Tags) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(tc.Tags))
+	for k, v := range tc.Tags {
+		out[k] = v
+	}
+	return out
+}
+
+func firstOriginFile(r *eusocia.Region) string {
+	if r == nil {
+		return ""
+	}
+	for _, n := range r.Nodes {
+		if n.Origin.File != "" {
+			return n.Origin.File
+		}
+	}
+	for i := range r.Children {
+		if f := firstOriginFile(&r.Children[i]); f != "" {
+			return f
+		}
+	}
+	return ""
+}
+
+func fmtTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func combineStatus(a, b string) string {
+	if a == b {
+		return a
+	}
+	if a == statusInfra || b == statusInfra {
+		return statusInfra
+	}
+	if a == statusDomain || b == statusDomain {
+		return statusDomain
+	}
+	if a == statusCanceled || b == statusCanceled {
+		return statusCanceled
+	}
+	return statusOK
+}
+
+// --- execution state -------------------------------------------------------
+
+type execState struct {
+	rt       eusocia.Runtime
+	opts     LocalOptions
+	lockfile eusocia.AdapterLockfile
+	baseVars map[string]eusocia.Value
+	slowWarn *time.Duration
+
+	mu          sync.Mutex
+	outputs     map[string]eusocia.Value
+	nodeOutputs map[string]map[string]eusocia.Value
+	nodeStatus  map[string]string
+	steps       []eusocia.StepDiagnostic
+	cost        int64
+	firstErr    error
+}
+
+func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockfile, ir *eusocia.IR, params map[string]eusocia.Value) *execState {
+	base := make(map[string]eusocia.Value)
+	for _, p := range ir.Inputs {
+		if p.Default != nil {
+			base[p.Name] = *p.Default
+		}
+	}
+	for k, v := range params {
+		base[k] = v
+	}
+	st := &execState{
+		rt:          rt,
+		opts:        opts,
+		lockfile:    lf,
+		baseVars:    base,
+		outputs:     make(map[string]eusocia.Value),
+		nodeOutputs: make(map[string]map[string]eusocia.Value),
+		nodeStatus:  make(map[string]string),
+	}
+	if ir.Telemetry != nil && ir.Telemetry.SlowStepWarn != nil {
+		d := *ir.Telemetry.SlowStepWarn
+		st.slowWarn = &d
+	}
+	return st
+}
+
+func (st *execState) noteInfra(err error) {
+	if err == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.firstErr == nil {
+		st.firstErr = err
+	}
+}
+
+func (st *execState) firstInfraErr() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.firstErr
+}
+
+func (st *execState) totalCost() int64 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.cost
+}
+
+func (st *execState) addCost(c int64) {
+	if c == 0 {
+		return
+	}
+	st.mu.Lock()
+	st.cost += c
+	st.mu.Unlock()
+}
+
+func (st *execState) isSlow(d time.Duration) bool {
+	return st.slowWarn != nil && *st.slowWarn >= 0 && d > *st.slowWarn
+}
+
+func (st *execState) recordStep(step eusocia.StepDiagnostic) {
+	st.mu.Lock()
+	st.steps = append(st.steps, step)
+	st.mu.Unlock()
+}
+
+func (st *execState) stepsSnapshot() []eusocia.StepDiagnostic {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.steps) == 0 {
+		return nil
+	}
+	out := make([]eusocia.StepDiagnostic, len(st.steps))
+	copy(out, st.steps)
+	return out
+}
+
+func (st *execState) setNodeStatus(nodeID, status string) {
+	st.mu.Lock()
+	st.nodeStatus[nodeID] = status
+	st.mu.Unlock()
+}
+
+func (st *execState) nodeStatusOf(nodeID string) (string, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	s, ok := st.nodeStatus[nodeID]
+	return s, ok
+}
+
+func (st *execState) storeNodeOutputs(nodeID string, ports map[string]eusocia.Value, status string) {
+	cp := make(map[string]eusocia.Value, len(ports))
+	for k, v := range ports {
+		cp[k] = v
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.nodeOutputs[nodeID] = cp
+	st.nodeStatus[nodeID] = status
+	m := make(map[string]eusocia.Value, len(cp))
+	for k, v := range cp {
+		m[k] = v
+	}
+	st.outputs[nodeID] = eusocia.Value{Kind: eusocia.ValueMap, Map: m}
+	for k, v := range cp {
+		st.outputs[nodeID+"."+k] = v
+	}
+}
+
+func (st *execState) nodeOutputsCopy(nodeID string) (map[string]eusocia.Value, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ports, ok := st.nodeOutputs[nodeID]
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]eusocia.Value, len(ports))
+	for k, v := range ports {
+		out[k] = v
+	}
+	return out, true
+}
+
+func (st *execState) getNodeOutput(nodeID, port string) (eusocia.Value, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ports, ok := st.nodeOutputs[nodeID]
+	if !ok {
+		return eusocia.Value{}, false
+	}
+	v, ok := ports[port]
+	return v, ok
+}
+
+func (st *execState) getGlobalOutput(key string) (eusocia.Value, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	v, ok := st.outputs[key]
+	return v, ok
+}
+
+func (st *execState) setGlobalOutput(key string, v eusocia.Value) {
+	st.mu.Lock()
+	st.outputs[key] = v
+	st.mu.Unlock()
+}
+
+func (st *execState) findPort(port string) (eusocia.Value, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ids := make([]string, 0, len(st.nodeOutputs))
+	for id := range st.nodeOutputs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if v, ok := st.nodeOutputs[id][port]; ok {
+			return v, true
+		}
+	}
+	return eusocia.Value{}, false
+}
+
+func (st *execState) allNodeOutputs() map[string]map[string]eusocia.Value {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make(map[string]map[string]eusocia.Value, len(st.nodeOutputs))
+	for id, ports := range st.nodeOutputs {
+		cp := make(map[string]eusocia.Value, len(ports))
+		for k, v := range ports {
+			cp[k] = v
+		}
+		out[id] = cp
+	}
+	return out
+}
+
+func (st *execState) snapshotOutputs() map[string]eusocia.Value {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make(map[string]eusocia.Value, len(st.outputs))
+	for k, v := range st.outputs {
+		out[k] = v
+	}
+	return out
+}
+
+// requireSatisfied reports whether a gate requirement name is met by an
+// already-executed node: a bare node ID needs an ok node (whose "ok"
+// output, when present, is true), a "node.port" name needs a truthy port
+// value, and any other name must match an output port carried by some
+// executed node (with no executed node reporting it false).
+func (st *execState) requireSatisfied(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if strings.Contains(name, ".") {
+		nodeID, port, _ := strings.Cut(name, ".")
+		if v, ok := st.getNodeOutput(nodeID, port); ok {
+			return truthy(v)
+		}
+		if v, ok := st.getGlobalOutput(name); ok {
+			return truthy(v)
+		}
+		if _, known := st.nodeStatusOf(nodeID); known {
+			return false
+		}
+		name = port
+	}
+	if status, known := st.nodeStatusOf(name); known {
+		if status != statusOK {
+			return false
+		}
+		if v, hasOK := st.getNodeOutput(name, "ok"); hasOK {
+			return truthy(v)
+		}
+		return true
+	}
+	if v, ok := st.getGlobalOutput(name); ok {
+		return truthy(v)
+	}
+	found := false
+	satisfied := false
+	for _, ports := range st.allNodeOutputs() {
+		v, ok := ports[name]
+		if !ok {
+			continue
+		}
+		found = true
+		if v.Kind == eusocia.ValueBool && !v.Bool {
+			return false
+		}
+		if truthy(v) {
+			satisfied = true
+		}
+	}
+	return found && satisfied
+}
+
+// --- region execution ------------------------------------------------------
+
+func copyVars(vars map[string]eusocia.Value) map[string]eusocia.Value {
+	out := make(map[string]eusocia.Value, len(vars))
+	for k, v := range vars {
+		out[k] = v
+	}
+	return out
+}
+
+func execRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
+	if r == nil {
+		return statusOK
+	}
+	if r.Kind != eusocia.RegionLoop && r.Controls.Condition != nil {
+		ec := evalCtx{ctx: ctx, st: st, vars: vars}
+		if v, err := ec.eval(*r.Controls.Condition); err != nil || !truthy(v) {
+			markSubtreeStatus(st, r, statusSkipped)
+			return statusOK
+		}
+	}
+	rctx := ctx
+	cancel := context.CancelFunc(func() {})
+	if r.Controls.Timeout != nil && *r.Controls.Timeout > 0 {
+		rctx, cancel = context.WithTimeout(ctx, *r.Controls.Timeout)
+	}
+	defer cancel()
+
+	attempts := 1
+	var backoff time.Duration
+	if r.Controls.Retry != nil {
+		attempts += int(r.Controls.Retry.AdditionalAttempts)
+		backoff = r.Controls.Retry.InitialBackoff
+	}
+	status := statusOK
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepCtx(rctx, backoffDelay(backoff, attempt)); err != nil {
+				return statusCanceled
+			}
+		}
+		status = execRegionOnce(rctx, r, st, vars)
+		if status == statusOK || status == statusSkipped || status == statusCanceled {
+			break
+		}
+	}
+	return status
+}
+
+func execRegionOnce(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
+	switch r.Kind {
+	case eusocia.RegionRace:
+		return execRaceRegion(ctx, r, st, vars)
+	case eusocia.RegionScatter, eusocia.RegionMatrix:
+		if items, ok := expansionItems(ctx, r, st, vars); ok {
+			return execExpansionRegion(ctx, r, st, vars, items)
+		}
+		return execNormalUnits(ctx, r, st, vars)
+	case eusocia.RegionLoop:
+		return execLoopRegion(ctx, r, st, vars)
+	default:
+		return execNormalUnits(ctx, r, st, vars)
+	}
+}
+
+func expansionItems(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) ([]eusocia.Value, bool) {
+	if r.Collection == nil {
+		return nil, false
+	}
+	ec := evalCtx{ctx: ctx, st: st, vars: vars}
+	v, err := ec.eval(*r.Collection)
+	if err != nil {
+		return nil, false
+	}
+	switch v.Kind {
+	case eusocia.ValueList:
+		return v.List, true
+	case eusocia.ValueNull, "":
+		return nil, false
+	default:
+		return []eusocia.Value{v}, true
+	}
+}
+
+func execExpansionRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value, items []eusocia.Value) string {
+	if r.MaxBound > 0 && len(items) > r.MaxBound {
+		err := fmt.Errorf("local-shell: region %q collection has %d items, exceeding max_bound %d", r.ID, len(items), r.MaxBound)
+		st.noteInfra(err)
+		markSubtreeStatus(st, r, statusInfra)
+		return statusInfra
+	}
+	overall := statusOK
+	for i, item := range items {
+		if ctx.Err() != nil {
+			return combineStatus(overall, statusCanceled)
+		}
+		ivars := copyVars(vars)
+		ivars["item"] = item
+		ivars["value"] = item
+		ivars["axis"] = item
+		ivars["index"] = intVal(int64(i))
+		s := execNormalUnits(ctx, r, st, ivars)
+		overall = combineStatus(overall, s)
+		collectRegionExports(ctx, r, st, ivars)
+	}
+	return overall
+}
+
+func execLoopRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
+	maxIter := r.MaxBound
+	if maxIter <= 0 {
+		maxIter = 1
+	}
+	lvars := copyVars(vars)
+	ec := func() evalCtx { return evalCtx{ctx: ctx, st: st, vars: lvars} }
+	if r.Seed != nil {
+		if v, err := ec().eval(*r.Seed); err == nil {
+			lvars["seed"] = v
+			lvars["value"] = v
+			lvars["state"] = v
+		}
+	}
+	exitExpr := r.ExitCond
+	if exitExpr == nil {
+		exitExpr = r.Controls.Condition
+	}
+	overall := statusOK
+	for i := 0; i < maxIter; i++ {
+		if ctx.Err() != nil {
+			return combineStatus(overall, statusCanceled)
+		}
+		s := execNormalUnits(ctx, r, st, lvars)
+		overall = combineStatus(overall, s)
+		if s == statusDomain || s == statusInfra || s == statusCanceled {
+			return s
+		}
+		if r.Yield != nil {
+			if v, err := ec().eval(*r.Yield); err == nil {
+				lvars["yield"] = v
+				lvars["seed"] = v
+				lvars["value"] = v
+				lvars["state"] = v
+			}
+		}
+		if exitExpr != nil {
+			if v, err := ec().eval(*exitExpr); err == nil && truthy(v) {
+				break
+			}
+		}
+	}
+	return overall
+}
+
+// unit is one schedulable item inside a region: either a direct node or
+// a whole child region.
+type unit struct {
+	idx      int
+	node     *eusocia.Node
+	region   *eusocia.Region
+	regionID string
+	nodeIDs  []string
+	preds    map[int]*predInfo
+}
+
+type predInfo struct {
+	from        int
+	barrier     bool
+	kinds       map[eusocia.EdgeKind]bool
+	guards      []*eusocia.Expr
+	fromNodeIDs []string
+}
+
+type predSnapshot struct {
+	nodeIDs []string
+	status  string
+	kinds   map[eusocia.EdgeKind]bool
+}
+
+func buildUnits(r *eusocia.Region) []*unit {
+	var units []*unit
+	for i := range r.Nodes {
+		n := &r.Nodes[i]
+		rid := n.RegionID
+		if rid == "" {
+			rid = r.ID
+		}
+		units = append(units, &unit{
+			idx:      len(units),
+			node:     n,
+			regionID: rid,
+			nodeIDs:  []string{n.ID},
+			preds:    make(map[int]*predInfo),
+		})
+	}
+	for i := range r.Children {
+		ch := &r.Children[i]
+		units = append(units, &unit{
+			idx:      len(units),
+			region:   ch,
+			regionID: ch.ID,
+			nodeIDs:  collectNodeIDs(ch),
+			preds:    make(map[int]*predInfo),
+		})
+	}
+	return units
+}
+
+func addPred(units []*unit, to, from int, kind eusocia.EdgeKind, guard *eusocia.Expr, barrier bool) {
+	if to == from || to < 0 || from < 0 || to >= len(units) || from >= len(units) {
+		return
+	}
+	p := units[to].preds[from]
+	if p == nil {
+		p = &predInfo{from: from, kinds: make(map[eusocia.EdgeKind]bool), fromNodeIDs: units[from].nodeIDs}
+		units[to].preds[from] = p
+	}
+	if barrier {
+		p.barrier = true
+	} else {
+		p.kinds[kind] = true
+		if guard != nil {
+			p.guards = append(p.guards, guard)
+		}
+	}
+}
+
+// wireUnits adds stage barriers (between sequential sibling groups) and
+// explicit edge dependencies to the units of r.
+func wireUnits(r *eusocia.Region, units []*unit) {
+	directByID := make(map[string]int)
+	anyByName := make(map[string]int)
+	for _, u := range units {
+		if u.node != nil && u.node.ID != "" {
+			directByID[u.node.ID] = u.idx
+			anyByName[u.node.ID] = u.idx
+		}
+		if u.region != nil {
+			for _, id := range u.nodeIDs {
+				if id != "" {
+					anyByName[id] = u.idx
+				}
+			}
+			walkRegionNames(u.region, func(id string) {
+				if id != "" {
+					if _, exists := anyByName[id]; !exists {
+						anyByName[id] = u.idx
+					}
+				}
+			})
+		}
+	}
+	var endpointUnits func(name string) []int
+	endpointUnits = func(name string) []int {
+		if name == "" {
+			return nil
+		}
+		if idx, ok := directByID[name]; ok {
+			return []int{idx}
+		}
+		if idx, ok := anyByName[name]; ok {
+			return []int{idx}
+		}
+		if before, _, found := strings.Cut(name, "."); found {
+			return endpointUnits(before)
+		}
+		return nil
+	}
+
+	if r.Kind != eusocia.RegionParallel && r.Kind != eusocia.RegionRace {
+		var direct []int
+		for _, u := range units {
+			if u.node != nil {
+				direct = append(direct, u.idx)
+			}
+		}
+		var groups [][]int
+		if len(direct) > 0 {
+			groups = append(groups, direct)
+		}
+		for _, u := range units {
+			if u.region != nil {
+				groups = append(groups, []int{u.idx})
+			}
+		}
+		for i := 0; i+1 < len(groups); i++ {
+			for _, a := range groups[i] {
+				for _, b := range groups[i+1] {
+					addPred(units, b, a, "", nil, true)
+				}
+			}
+		}
+	}
+
+	for _, e := range r.Edges {
+		guard := e.Guard
+		for _, from := range endpointUnits(e.From.Node) {
+			for _, to := range endpointUnits(e.To.Node) {
+				addPred(units, to, from, e.Kind, guard, false)
+			}
+		}
+	}
+}
+
+func unitWaves(units []*unit) ([][]int, bool) {
+	indeg := make([]int, len(units))
+	succ := make([][]int, len(units))
+	for _, u := range units {
+		indeg[u.idx] = len(u.preds)
+		for from := range u.preds {
+			succ[from] = append(succ[from], u.idx)
+		}
+	}
+	var current []int
+	for i, d := range indeg {
+		if d == 0 {
+			current = append(current, i)
+		}
+	}
+	var waves [][]int
+	processed := 0
+	for len(current) > 0 {
+		processed += len(current)
+		waves = append(waves, current)
+		var next []int
+		for _, idx := range current {
+			for _, to := range succ[idx] {
+				indeg[to]--
+				if indeg[to] == 0 {
+					next = append(next, to)
+				}
+			}
+		}
+		sort.Ints(next)
+		current = next
+	}
+	return waves, processed == len(units)
+}
+
+func execNormalUnits(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
+	units := buildUnits(r)
+	if len(units) == 0 {
+		return statusOK
+	}
+	wireUnits(r, units)
+	waves, acyclic := unitWaves(units)
+	if !acyclic {
+		err := fmt.Errorf("local-shell: region %q has a dependency cycle", r.ID)
+		st.noteInfra(err)
+		markSubtreeStatus(st, r, statusInfra)
+		return statusInfra
+	}
+	var sem chan struct{}
+	if r.Controls.Concurrency != nil && *r.Controls.Concurrency > 0 {
+		sem = make(chan struct{}, *r.Controls.Concurrency)
+	}
+	statuses := make([]string, len(units))
+	for _, wave := range waves {
+		predSnapshot := make([]string, len(statuses))
+		copy(predSnapshot, statuses)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, idx := range wave {
+			u := units[idx]
+			wg.Add(1)
+			go func(u *unit) {
+				defer wg.Done()
+				var queueMS int64
+				if sem != nil {
+					t0 := time.Now()
+					sem <- struct{}{}
+					queueMS = time.Since(t0).Milliseconds()
+					defer func() { <-sem }()
+				}
+				s := runUnit(ctx, u, predSnapshot, st, vars, queueMS)
+				mu.Lock()
+				statuses[u.idx] = s
+				mu.Unlock()
+			}(u)
+		}
+		wg.Wait()
+	}
+	overall := statusOK
+	for _, s := range statuses {
+		overall = combineStatus(overall, s)
+	}
+	return overall
+}
+
+func execRaceRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
+	units := buildUnits(r)
+	if len(units) == 0 {
+		return statusOK
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		idx    int
+		status string
+	}
+	results := make(chan result, len(units))
+	for _, u := range units {
+		go func(u *unit) {
+			results <- result{idx: u.idx, status: runUnitRaw(rctx, u, st, vars)}
+		}(u)
+	}
+	winner := false
+	overall := statusOK
+	for range units {
+		res := <-results
+		overall = combineStatus(overall, res.status)
+		if res.status == statusOK {
+			winner = true
+			cancel()
+		}
+	}
+	if winner {
+		return statusOK
+	}
+	return overall
+}
+
+func runUnitRaw(ctx context.Context, u *unit, st *execState, vars map[string]eusocia.Value) string {
+	if u.node != nil {
+		return runNode(ctx, u.node, u.regionID, st, vars, nil, 0)
+	}
+	return execRegion(ctx, u.region, st, vars)
+}
+
+func runUnit(ctx context.Context, u *unit, predStatuses []string, st *execState, vars map[string]eusocia.Value, queueMS int64) string {
+	if u.node != nil {
+		return runNodeUnit(ctx, u, predStatuses, st, vars, queueMS)
+	}
+	if shouldSkipUnit(u, predStatuses) || guardFalse(ctx, u, st, vars, "") {
+		markSubtreeStatus(st, u.region, statusSkipped)
+		return statusSkipped
+	}
+	return execRegion(ctx, u.region, st, vars)
+}
+
+func runNodeUnit(ctx context.Context, u *unit, predStatuses []string, st *execState, vars map[string]eusocia.Value, queueMS int64) string {
+	node := u.node
+	isGate := kindName(node) == "gate"
+	if !isGate && shouldSkipUnit(u, predStatuses) {
+		recordSimpleStep(st, node, u.regionID, 1, statusSkipped, queueMS)
+		st.setNodeStatus(node.ID, statusSkipped)
+		return statusSkipped
+	}
+	if guardFalse(ctx, u, st, vars, node.ID) {
+		recordSimpleStep(st, node, u.regionID, 1, statusSkipped, queueMS)
+		st.setNodeStatus(node.ID, statusSkipped)
+		return statusSkipped
+	}
+	preds := make([]predSnapshot, 0, len(u.preds))
+	for _, p := range u.preds {
+		preds = append(preds, predSnapshot{
+			nodeIDs: p.fromNodeIDs,
+			status:  predStatuses[p.from],
+			kinds:   p.kinds,
+		})
+	}
+	return runNode(ctx, node, u.regionID, st, vars, preds, queueMS)
+}
+
+func shouldSkipUnit(u *unit, predStatuses []string) bool {
+	for from, p := range u.preds {
+		if from < 0 || from >= len(predStatuses) {
+			continue
+		}
+		ps := predStatuses[from]
+		conditionalOnly := len(p.kinds) == 1 && p.kinds[eusocia.EdgeConditional]
+		switch ps {
+		case statusDomain, statusInfra, statusCanceled:
+			if conditionalOnly {
+				continue
+			}
+			return true
+		}
+		// A skipped predecessor (e.g. a when:false node) does not skip
+		// its dependents: skipping is treated as not-applicable rather
+		// than failure, so downstream nodes still run (gate nodes can
+		// still fail explicitly via require checks).
+	}
+	return false
+}
+
+func guardFalse(ctx context.Context, u *unit, st *execState, vars map[string]eusocia.Value, nodeID string) bool {
+	ec := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: nodeID}
+	for _, p := range u.preds {
+		for _, g := range p.guards {
+			if g == nil {
+				continue
+			}
+			v, err := ec.eval(*g)
+			if err != nil || !truthy(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func recordSimpleStep(st *execState, node *eusocia.Node, regionID string, attempt int, status string, queueMS int64) {
+	now := time.Now()
+	st.recordStep(eusocia.StepDiagnostic{
+		NodeID:     node.ID,
+		Kind:       kindName(node),
+		RegionID:   regionID,
+		Attempt:    attempt,
+		Status:     status,
+		StartedAt:  fmtTime(now),
+		FinishedAt: fmtTime(now),
+		QueueMS:    queueMS,
+	})
+}
+
+func markSubtreeStatus(st *execState, r *eusocia.Region, status string) {
+	now := time.Now()
+	var walk func(reg *eusocia.Region)
+	walk = func(reg *eusocia.Region) {
+		if reg == nil {
+			return
+		}
+		for i := range reg.Nodes {
+			n := &reg.Nodes[i]
+			rid := n.RegionID
+			if rid == "" {
+				rid = reg.ID
+			}
+			st.recordStep(eusocia.StepDiagnostic{
+				NodeID:     n.ID,
+				Kind:       kindName(n),
+				RegionID:   rid,
+				Attempt:    1,
+				Status:     status,
+				StartedAt:  fmtTime(now),
+				FinishedAt: fmtTime(now),
+			})
+			st.setNodeStatus(n.ID, status)
+		}
+		for i := range reg.Children {
+			walk(&reg.Children[i])
+		}
+	}
+	walk(r)
+}
+
+func collectNodeIDs(r *eusocia.Region) []string {
+	if r == nil {
+		return nil
+	}
+	var out []string
+	for _, n := range r.Nodes {
+		out = append(out, n.ID)
+	}
+	for i := range r.Children {
+		out = append(out, collectNodeIDs(&r.Children[i])...)
+	}
+	return out
+}
+
+func walkRegionNames(r *eusocia.Region, fn func(string)) {
+	if r == nil {
+		return
+	}
+	fn(r.ID)
+	for i := range r.Children {
+		walkRegionNames(&r.Children[i], fn)
+	}
+}
+
+func collectExports(ctx context.Context, root *eusocia.Region, st *execState) {
+	collectRegionExports(ctx, root, st, st.baseVars)
+}
+
+func collectRegionExports(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) {
+	if r == nil {
+		return
+	}
+	ec := evalCtx{ctx: ctx, st: st, vars: vars}
+	for _, out := range r.Exports {
+		if out.Value == nil {
+			continue
+		}
+		v, err := ec.eval(*out.Value)
+		if err != nil {
+			continue
+		}
+		name := out.Name
+		if name == "" {
+			continue
+		}
+		st.setGlobalOutput(name, v)
+		if r.ID != "" {
+			st.setGlobalOutput(r.ID+"."+name, v)
+		}
+	}
+	for i := range r.Children {
+		collectRegionExports(ctx, &r.Children[i], st, vars)
+	}
+}
+
+// --- node execution --------------------------------------------------------
+
+type nodeResult struct {
+	status   string
+	outputs  map[string]eusocia.Value
+	cost     int64
+	adapter  string
+	evidence []string
+	err      error
+}
+
+func infraResult(err error) nodeResult {
+	return nodeResult{
+		status: statusInfra,
+		outputs: map[string]eusocia.Value{
+			"ok":        boolVal(false),
+			"exit_code": intVal(-1),
+		},
+		err: err,
+	}
+}
+
+func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execState, vars map[string]eusocia.Value, preds []predSnapshot, queueMS int64) string {
+	nodeID := node.ID
+	ec0 := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: nodeID}
+	if ctx.Err() != nil {
+		recordSimpleStep(st, node, regionID, 1, statusCanceled, queueMS)
+		st.setNodeStatus(nodeID, statusCanceled)
+		return statusCanceled
+	}
+	// when / condition gates.
+	for _, attr := range []string{"when", "condition"} {
+		if expr, ok := configExprOf(node, attr); ok {
+			v, err := ec0.eval(expr)
+			if err != nil {
+				res := infraResult(fmt.Errorf("local-shell: node %q %s: %w", nodeID, attr, err))
+				recordAttemptStep(st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
+				st.storeNodeOutputs(nodeID, res.outputs, res.status)
+				st.noteInfra(res.err)
+				return statusInfra
+			}
+			if !truthy(v) {
+				recordSimpleStep(st, node, regionID, 1, statusSkipped, queueMS)
+				st.setNodeStatus(nodeID, statusSkipped)
+				return statusSkipped
+			}
+		}
+	}
+	if node.Controls.Condition != nil {
+		v, err := ec0.eval(*node.Controls.Condition)
+		if err != nil {
+			res := infraResult(fmt.Errorf("local-shell: node %q condition: %w", nodeID, err))
+			recordAttemptStep(st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
+			st.storeNodeOutputs(nodeID, res.outputs, res.status)
+			st.noteInfra(res.err)
+			return statusInfra
+		}
+		if !truthy(v) {
+			recordSimpleStep(st, node, regionID, 1, statusSkipped, queueMS)
+			st.setNodeStatus(nodeID, statusSkipped)
+			return statusSkipped
+		}
+	}
+
+	// Node-scoped environment/secrets: resolved once, only in this
+	// node's process environment (never via global state).
+	_, secretsMap, envPairs, err := ec0.resolveNodeEnv(node)
+	if err != nil {
+		res := infraResult(fmt.Errorf("local-shell: node %q env: %w", nodeID, err))
+		recordAttemptStep(st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
+		st.storeNodeOutputs(nodeID, res.outputs, res.status)
+		st.noteInfra(res.err)
+		return statusInfra
+	}
+
+	timeout := nodeTimeout(ec0, node)
+	addAttempts, backoff := retryPolicy(ec0, node)
+
+	status := statusOK
+	for attempt := 0; attempt <= addAttempts; attempt++ {
+		if attempt > 0 {
+			if serr := sleepCtx(ctx, backoffDelay(backoff, attempt)); serr != nil {
+				recordSimpleStep(st, node, regionID, attempt+1, statusCanceled, 0)
+				st.setNodeStatus(nodeID, statusCanceled)
+				return statusCanceled
+			}
+		}
+		attemptCtx := ctx
+		cancel := context.CancelFunc(func() {})
+		if timeout > 0 {
+			attemptCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		ec := evalCtx{ctx: attemptCtx, st: st, vars: vars, nodeID: nodeID}
+		start := time.Now()
+		res := execOnce(attemptCtx, ctx, node, ec, envPairs, secretsMap, preds)
+		finish := time.Now()
+		q := queueMS
+		if attempt > 0 {
+			q = 0
+		}
+		recordAttemptStep(st, node, regionID, attempt+1, res, start, finish, q)
+		st.addCost(res.cost)
+		st.storeNodeOutputs(nodeID, res.outputs, res.status)
+		if res.status == statusInfra && res.err != nil {
+			st.noteInfra(res.err)
+		}
+		cancel()
+		status = res.status
+		if status == statusOK || status == statusSkipped || status == statusCanceled {
+			break
+		}
+	}
+	return status
+}
+
+func recordAttemptStep(st *execState, node *eusocia.Node, regionID string, attempt int, res nodeResult, start, finish time.Time, queueMS int64) {
+	dur := finish.Sub(start)
+	st.recordStep(eusocia.StepDiagnostic{
+		NodeID:          node.ID,
+		Kind:            kindName(node),
+		RegionID:        regionID,
+		Attempt:         attempt,
+		Status:          res.status,
+		StartedAt:       fmtTime(start),
+		FinishedAt:      fmtTime(finish),
+		DurationMS:      dur.Milliseconds(),
+		QueueMS:         queueMS,
+		CostMicrosUSD:   res.cost,
+		Adapter:         res.adapter,
+		SlowWarning:     st.isSlow(dur),
+		EvidenceDigests: res.evidence,
+	})
+}
+
+func backoffDelay(backoff time.Duration, attempt int) time.Duration {
+	if backoff <= 0 || attempt <= 0 {
+		return backoff
+	}
+	d := backoff
+	for i := 1; i < attempt; i++ {
+		d *= 2
+		if d >= 30*time.Second {
+			return 30 * time.Second
+		}
+	}
+	return d
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
+	st := ec.st
+	name := kindName(node)
+	dialect := node.Kind.Dialect
+	if entry, ok := adapterEntryFor(st, name, dialect); ok {
+		return execAdapter(attemptCtx, parentCtx, node, ec, entry, envPairs, secretsMap)
+	}
+	switch name {
+	case "shell", "worker", "agent":
+		return execProcessNode(attemptCtx, parentCtx, node, ec, envPairs, preds, modeShell)
+	case "exec":
+		return execProcessNode(attemptCtx, parentCtx, node, ec, envPairs, preds, modeExec)
+	case "verify":
+		return execProcessNode(attemptCtx, parentCtx, node, ec, envPairs, preds, modeVerify)
+	case "gate":
+		return execGate(attemptCtx, parentCtx, node, ec, envPairs, preds)
+	case "join":
+		return execJoin(node, preds, st)
+	case "route":
+		return execRoute(node, ec)
+	case "approve":
+		return infraResult(fmt.Errorf("local-shell: node %q: approval is not supported by the local-shell target", node.ID))
+	case "pause":
+		return infraResult(fmt.Errorf("local-shell: node %q: pause is not supported by the local-shell target", node.ID))
+	case "container":
+		return infraResult(fmt.Errorf("local-shell: node %q: container execution is not supported by the local-shell target", node.ID))
+	default:
+		if dialect != "" && dialect != "core" {
+			return infraResult(fmt.Errorf("local-shell: node %q: no adapter lockfile entry for dialect %q", node.ID, dialect))
+		}
+		return infraResult(fmt.Errorf("local-shell: node %q: unsupported kind %q", node.ID, name))
+	}
+}
+
+func adapterEntryFor(st *execState, name, dialect string) (eusocia.AdapterLockEntry, bool) {
+	if strings.TrimSpace(dialect) == "" {
+		return eusocia.AdapterLockEntry{}, false
+	}
+	entry, ok := stdio.LookupByDialect(st.lockfile, dialect)
+	if !ok {
+		return eusocia.AdapterLockEntry{}, false
+	}
+	if dialect == "core" && isNativeKind(name) {
+		return eusocia.AdapterLockEntry{}, false
+	}
+	return entry, true
+}
+
+func isNativeKind(name string) bool {
+	switch name {
+	case "shell", "exec", "verify", "gate", "worker", "agent", "join", "route",
+		"approve", "pause", "container", "pipeline", "stage", "group", "parallel",
+		"matrix", "scatter", "race", "loop", "swarm":
+		return true
+	}
+	return false
+}
+
+func adapterDisplayName(entry eusocia.AdapterLockEntry) string {
+	for _, s := range []string{entry.Name, entry.Dialect, entry.Command} {
+		if v := strings.TrimSpace(s); v != "" {
+			return v
+		}
+	}
+	return "unknown"
+}
+
+// --- process nodes ---------------------------------------------------------
+
+const (
+	modeShell = iota
+	modeExec
+	modeVerify
+)
+
+func execProcessNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, preds []predSnapshot, mode int) nodeResult {
+	shellCmd, argv, err := commandForNode(ec, node, mode)
+	if err != nil {
+		return infraResult(err)
+	}
+	dir := workingDir(ec, node)
+	stdin := stdinForNode(ec, node, preds)
+	pr := runProcess(parentCtx, attemptCtx, shellCmd, argv, dir, envPairs, stdin)
+	outputs := processOutputs(pr)
+	res := nodeResult{status: pr.status, outputs: outputs}
+	if d := processEvidence(pr); d != "" {
+		res.evidence = []string{d}
+	}
+	if pr.status == statusInfra || pr.status == statusCanceled {
+		res.err = pr.err
+	}
+	return res
+}
+
+func commandForNode(ec evalCtx, node *eusocia.Node, mode int) (string, []string, error) {
+	cmdStr, _, _ := ec.attrString(node, "command")
+	var argv []string
+	if v, ok, err := ec.attr(node, "argv"); err == nil && ok {
+		argv = argvFromValue(v)
+	}
+	switch mode {
+	case modeExec:
+		if len(argv) > 0 {
+			return "", argv, nil
+		}
+		if cmdStr != "" {
+			return cmdStr, nil, nil
+		}
+		return "", nil, fmt.Errorf("local-shell: node %q: exec requires an argv attribute", node.ID)
+	case modeVerify:
+		if cmdStr != "" {
+			return cmdStr, nil, nil
+		}
+		if len(argv) > 0 {
+			return "", argv, nil
+		}
+		return "", nil, fmt.Errorf("local-shell: node %q: verify requires a command or argv attribute", node.ID)
+	default: // shell-like
+		if cmdStr != "" {
+			return cmdStr, nil, nil
+		}
+		if len(argv) > 0 {
+			return "", argv, nil
+		}
+		return "", nil, fmt.Errorf("local-shell: node %q: requires a command or argv attribute", node.ID)
+	}
+}
+
+type procResult struct {
+	stdout   string
+	stderr   string
+	exitCode int
+	status   string
+	err      error
+}
+
+func runProcess(parentCtx, attemptCtx context.Context, shellCmd string, argv []string, dir string, envPairs []string, stdin string) procResult {
+	var cmd *exec.Cmd
+	if shellCmd != "" {
+		cmd = exec.CommandContext(attemptCtx, "sh", "-c", shellCmd)
+	} else {
+		cmd = exec.CommandContext(attemptCtx, argv[0], argv[1:]...)
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(), envPairs...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	pr := procResult{
+		stdout:   strings.TrimSpace(outBuf.String()),
+		stderr:   strings.TrimSpace(errBuf.String()),
+		exitCode: -1,
+	}
+	if cmd.ProcessState != nil {
+		pr.exitCode = cmd.ProcessState.ExitCode()
+	}
+	if attemptCtx.Err() != nil {
+		if parentCtx.Err() != nil {
+			pr.status = statusCanceled
+			pr.err = fmt.Errorf("local-shell: canceled: %w", parentCtx.Err())
+		} else {
+			pr.status = statusInfra
+			pr.err = fmt.Errorf("local-shell: command timed out: %w", attemptCtx.Err())
+		}
+		return pr
+	}
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			pr.exitCode = ee.ExitCode()
+			pr.status = statusDomain
+			return pr
+		}
+		pr.status = statusInfra
+		pr.err = fmt.Errorf("local-shell: run command: %w", err)
+		return pr
+	}
+	pr.status = statusOK
+	if pr.exitCode == -1 {
+		pr.exitCode = 0
+	}
+	return pr
+}
+
+func processOutputs(pr procResult) map[string]eusocia.Value {
+	out := map[string]eusocia.Value{
+		"stdout":    strVal(pr.stdout),
+		"stderr":    strVal(pr.stderr),
+		"exit_code": intVal(int64(pr.exitCode)),
+		"ok":        boolVal(pr.status == statusOK),
+		"report":    strVal(pr.stdout),
+		"result":    strVal(pr.stdout),
+		"evidence":  strVal(processEvidence(pr)),
+	}
+	return out
+}
+
+func evidenceDigest(stdout, stderr string) string {
+	sum := sha256.Sum256([]byte(stdout + "\x00" + stderr))
+	return hex.EncodeToString(sum[:])
+}
+
+// processEvidence digests a completed process run (including silent
+// ones) so verify/gate evidence is present whenever a command ran.
+func processEvidence(pr procResult) string {
+	if pr.exitCode == -1 {
+		return ""
+	}
+	return evidenceDigest(pr.stdout+"\x00"+strconv.Itoa(pr.exitCode), pr.stderr)
+}
+
+func stdinForNode(ec evalCtx, node *eusocia.Node, preds []predSnapshot) string {
+	for _, b := range node.Inputs {
+		if b.Port == "stdin" {
+			if v, err := ec.eval(b.Value); err == nil {
+				return valueToString(v)
+			}
+		}
+	}
+	for _, p := range preds {
+		if p.kinds[eusocia.EdgePipe] || p.kinds[eusocia.EdgeData] {
+			for _, nid := range p.nodeIDs {
+				if v, ok := ec.st.getNodeOutput(nid, "stdout"); ok {
+					if s := valueToString(v); s != "" {
+						return s
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (ec evalCtx) workingDir(node *eusocia.Node) string {
+	wd := ""
+	for _, name := range []string{"working_dir", "working-dir", "workdir", "work-dir", "dir", "cwd"} {
+		if s, ok, _ := ec.attrString(node, name); ok && s != "" {
+			wd = s
+			break
+		}
+	}
+	if wd == "" {
+		return ec.st.rt.WorkDir
+	}
+	if !filepath.IsAbs(wd) && ec.st.rt.WorkDir != "" {
+		return filepath.Join(ec.st.rt.WorkDir, wd)
+	}
+	return wd
+}
+
+func workingDir(ec evalCtx, node *eusocia.Node) string {
+	return ec.workingDir(node)
+}
+
+// --- gate ------------------------------------------------------------------
+
+func execGate(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, preds []predSnapshot) nodeResult {
+	st := ec.st
+	fail := false
+	predFailed := false
+	for _, p := range preds {
+		if p.status == statusDomain || p.status == statusInfra {
+			predFailed = true
+		}
+	}
+	reqNames := gateRequireNames(ec, node)
+	for _, rn := range reqNames {
+		if !st.requireSatisfied(rn) {
+			fail = true
+		}
+	}
+	if expr, ok := configExprOf(node, "evidence"); ok {
+		v, err := ec.eval(expr)
+		if err != nil || !truthy(v) {
+			fail = true
+		}
+	}
+	if predFailed {
+		fail = true
+	}
+
+	stdout := ""
+	var evidence []string
+	if !fail {
+		cmdStr, _, _ := ec.attrString(node, "command")
+		var argv []string
+		if v, ok, err := ec.attr(node, "argv"); err == nil && ok {
+			argv = argvFromValue(v)
+		}
+		if cmdStr != "" || len(argv) > 0 {
+			dir := workingDir(ec, node)
+			pr := runProcess(parentCtx, attemptCtx, cmdStr, argv, dir, envPairs, "")
+			stdout = pr.stdout
+			if d := processEvidence(pr); d != "" {
+				evidence = []string{d}
+			}
+			if pr.status == statusInfra {
+				return nodeResult{
+					status: statusInfra,
+					outputs: map[string]eusocia.Value{
+						"ok": boolVal(false), "stdout": strVal(pr.stdout),
+						"stderr": strVal(pr.stderr), "exit_code": intVal(int64(pr.exitCode)),
+						"report": strVal(pr.stdout), "evidence": strVal(""),
+					},
+					evidence: evidence,
+					err:      pr.err,
+				}
+			}
+			if pr.status == statusCanceled {
+				return nodeResult{
+					status: statusCanceled,
+					outputs: map[string]eusocia.Value{
+						"ok": boolVal(false), "stdout": strVal(pr.stdout),
+						"stderr": strVal(pr.stderr), "exit_code": intVal(int64(pr.exitCode)),
+						"report": strVal(pr.stdout), "evidence": strVal(""),
+					},
+					evidence: evidence,
+					err:      pr.err,
+				}
+			}
+			if pr.status != statusOK {
+				fail = true
+			}
+		}
+	}
+
+	status := statusOK
+	if fail {
+		status = statusDomain
+	}
+	ev := stdout
+	if ev == "" {
+		ev = strings.Join(reqNames, ",")
+	}
+	outputs := map[string]eusocia.Value{
+		"ok":        boolVal(!fail),
+		"stdout":    strVal(stdout),
+		"report":    strVal(stdout),
+		"evidence":  strVal(ev),
+		"exit_code": intVal(0),
+	}
+	if fail && (predFailed || len(reqNames) > 0) {
+		outputs["exit_code"] = intVal(1)
+	}
+	return nodeResult{status: status, outputs: outputs, evidence: evidence}
+}
+
+func gateRequireNames(ec evalCtx, node *eusocia.Node) []string {
+	for _, attr := range []string{"require", "requires", "required"} {
+		expr, ok := configExprOf(node, attr)
+		if !ok {
+			continue
+		}
+		if expr.Kind == eusocia.ExprPort || expr.Kind == eusocia.ExprIdent {
+			return []string{exprRefName(ec, expr)}
+		}
+		if elems := exprListElems(expr); elems != nil {
+			names := make([]string, 0, len(elems))
+			for _, el := range elems {
+				names = append(names, exprRefName(ec, el))
+			}
+			return names
+		}
+		v, err := ec.eval(expr)
+		if err != nil {
+			continue
+		}
+		if v.Kind == eusocia.ValueList {
+			names := make([]string, 0, len(v.List))
+			for _, item := range v.List {
+				names = append(names, valueToString(item))
+			}
+			return names
+		}
+		if s := valueToString(v); s != "" {
+			return []string{s}
+		}
+		return nil
+	}
+	return nil
+}
+
+func exprListElems(expr eusocia.Expr) []eusocia.Expr {
+	if len(expr.List) > 0 {
+		return expr.List
+	}
+	if expr.Kind == eusocia.ExprList && len(expr.Args) > 0 {
+		return expr.Args
+	}
+	return nil
+}
+
+func exprRefName(ec evalCtx, el eusocia.Expr) string {
+	switch el.Kind {
+	case eusocia.ExprPort:
+		if el.Ident != "" && el.Port != "" {
+			return el.Ident + "." + el.Port
+		}
+		if el.Port != "" {
+			return el.Port
+		}
+		return el.Ident
+	case eusocia.ExprIdent:
+		return el.Ident
+	}
+	v, err := ec.eval(el)
+	if err != nil {
+		return ""
+	}
+	return valueToString(v)
+}
+
+// --- join / route ------------------------------------------------------------
+
+func execJoin(node *eusocia.Node, preds []predSnapshot, st *execState) nodeResult {
+	merged := make(map[string]eusocia.Value)
+	result := ""
+	for _, p := range preds {
+		for _, nid := range p.nodeIDs {
+			ports, ok := st.nodeOutputsCopy(nid)
+			if !ok {
+				continue
+			}
+			for k, v := range ports {
+				merged[k] = v
+			}
+			if v, has := ports["stdout"]; has && result == "" {
+				result = valueToString(v)
+			}
+		}
+	}
+	return nodeResult{
+		status: statusOK,
+		outputs: map[string]eusocia.Value{
+			"ok":      boolVal(true),
+			"result":  strVal(result),
+			"stdout":  strVal(result),
+			"outputs": {Kind: eusocia.ValueMap, Map: merged},
+		},
+	}
+}
+
+func execRoute(node *eusocia.Node, ec evalCtx) nodeResult {
+	v, ok, err := ec.attr(node, "on")
+	if !ok || err != nil {
+		for _, b := range node.Inputs {
+			if b.Port == "on" {
+				v, err = ec.eval(b.Value)
+				ok = err == nil
+				break
+			}
+		}
+	}
+	if !ok || err != nil {
+		missing := fmt.Errorf("local-shell: node %q: route requires an \"on\" predicate", node.ID)
+		return nodeResult{status: statusInfra, outputs: map[string]eusocia.Value{"ok": boolVal(false)}, err: missing}
+	}
+	return nodeResult{
+		status: statusOK,
+		outputs: map[string]eusocia.Value{
+			"ok":     boolVal(true),
+			"result": strVal(valueToString(v)),
+			"on":     v,
+		},
+	}
+}
+
+// --- adapter nodes -----------------------------------------------------------
+
+var genericConfigAttrs = map[string]bool{
+	"env": true, "secrets": true, "timeout": true, "timeout_ms": true,
+	"retry": true, "retries": true, "retry_backoff": true, "backoff": true,
+	"when": true, "condition": true, "working_dir": true, "workdir": true,
+	"dir": true, "cwd": true, "cache": true, "budget": true,
+}
+
+func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, entry eusocia.AdapterLockEntry, envPairs []string, secretsMap map[string]string) nodeResult {
+	st := ec.st
+	dir := workingDir(ec, node)
+	kind := node.Kind.Name
+	if kind == "" {
+		kind = node.Kind.Dialect
+	}
+	config := make(map[string]eusocia.Value)
+	names := make([]string, 0, len(node.Config))
+	seen := make(map[string]bool)
+	for _, a := range node.Config {
+		if !seen[a.Name] {
+			seen[a.Name] = true
+			names = append(names, a.Name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if genericConfigAttrs[name] {
+			continue
+		}
+		expr, _ := configExprOf(node, name)
+		v, err := ec.eval(expr)
+		if err == nil {
+			config[name] = v
+		}
+	}
+	artifacts := make(map[string]string)
+	for _, b := range node.Inputs {
+		if b.Port == "env" || b.Port == "stdin" {
+			continue
+		}
+		v, err := ec.eval(b.Value)
+		if err == nil {
+			if s := valueToString(v); s != "" {
+				artifacts[b.Port] = s
+			}
+		}
+	}
+	var timeoutMS int64
+	if d := nodeTimeout(ec, node); d > 0 {
+		timeoutMS = d.Milliseconds()
+	}
+
+	var ropts []stdio.RunnerOption
+	if st.opts.OnEvent != nil {
+		fn := st.opts.OnEvent
+		ropts = append(ropts, stdio.WithOnEvent(fn))
+	}
+	if len(envPairs) > 0 {
+		ropts = append(ropts, stdio.WithEnv(envPairs...))
+	}
+	runner := stdio.NewRunner(entry, ropts...)
+	runner.Dir = dir
+	req := eusocia.AdapterInvokeRequest{
+		NodeID:       node.ID,
+		Kind:         kind,
+		Config:       config,
+		Artifacts:    artifacts,
+		Secrets:      secretsMap,
+		WorkspaceDir: dir,
+		TimeoutMS:    timeoutMS,
+	}
+	result, diag, err := runner.Run(attemptCtx, req)
+	status := result.Status
+	if status == "" {
+		status = statusInfra
+	}
+	var resErr error
+	if err != nil {
+		resErr = err
+		if parentCtx.Err() != nil {
+			status = statusCanceled
+			resErr = fmt.Errorf("local-shell: adapter canceled: %w", parentCtx.Err())
+		} else {
+			status = statusInfra
+		}
+	}
+	outputs := make(map[string]eusocia.Value, len(result.Outputs)+2)
+	for k, v := range result.Outputs {
+		outputs[k] = v
+	}
+	if _, ok := outputs["ok"]; !ok {
+		outputs["ok"] = boolVal(status == statusOK)
+	}
+	if _, ok := outputs["stdout"]; !ok {
+		if v, has := result.Outputs["result"]; has {
+			outputs["stdout"] = v
+		}
+	}
+	adapter := diag.Adapter
+	if adapter == "" {
+		adapter = adapterDisplayName(entry)
+	}
+	return nodeResult{
+		status:   status,
+		outputs:  outputs,
+		cost:     result.CostMicrosUSD,
+		adapter:  adapter,
+		evidence: diag.EvidenceDigests,
+		err:      resErr,
+	}
+}
+
+// --- timeout / retry configuration ------------------------------------------
+
+func nodeTimeout(ec evalCtx, node *eusocia.Node) time.Duration {
+	if node.Controls.Timeout != nil && *node.Controls.Timeout > 0 {
+		return *node.Controls.Timeout
+	}
+	if v, ok, err := ec.attr(node, "timeout"); err == nil && ok {
+		if d := durationFromValue(v); d > 0 {
+			return d
+		}
+	}
+	if v, ok, err := ec.attr(node, "timeout_ms"); err == nil && ok {
+		if n := intFromValue(v); n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	return 0
+}
+
+func retryPolicy(ec evalCtx, node *eusocia.Node) (int, time.Duration) {
+	additional := 0
+	var backoff time.Duration
+	if node.Controls.Retry != nil {
+		additional = int(node.Controls.Retry.AdditionalAttempts)
+		backoff = node.Controls.Retry.InitialBackoff
+	}
+	if additional == 0 {
+		for _, name := range []string{"retry", "retries"} {
+			if v, ok, err := ec.attr(node, name); err == nil && ok {
+				if n := intFromValue(v); n > 0 {
+					additional = int(n)
+				}
+				break
+			}
+		}
+	}
+	if backoff == 0 {
+		for _, name := range []string{"retry_backoff", "backoff"} {
+			if v, ok, err := ec.attr(node, name); err == nil && ok {
+				if d := durationFromValue(v); d > 0 {
+					backoff = d
+				}
+				break
+			}
+		}
+	}
+	if additional < 0 {
+		additional = 0
+	}
+	if backoff < 0 {
+		backoff = 0
+	}
+	return additional, backoff
+}
+
+func durationFromValue(v eusocia.Value) time.Duration {
+	switch v.Kind {
+	case eusocia.ValueDuration:
+		return v.Duration
+	case eusocia.ValueInt:
+		return time.Duration(v.Int)
+	case eusocia.ValueString, eusocia.ValueDecimal:
+		if d, err := time.ParseDuration(valueToString(v)); err == nil {
+			return d
+		}
+	}
+	return 0
+}
+
+func intFromValue(v eusocia.Value) int64 {
+	switch v.Kind {
+	case eusocia.ValueInt:
+		return v.Int
+	case eusocia.ValueBytes:
+		return v.Bytes
+	case eusocia.ValueString, eusocia.ValueDecimal:
+		if n, err := strconv.ParseInt(strings.TrimSpace(valueToString(v)), 10, 64); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+// --- node environment / secrets ----------------------------------------------
+
+func (ec evalCtx) resolveNodeEnv(node *eusocia.Node) (map[string]string, map[string]string, []string, error) {
+	envMap := make(map[string]string)
+	secrets := make(map[string]string)
+	apply := func(expr eusocia.Expr) error {
+		v, err := ec.eval(expr)
+		if err != nil {
+			return err
+		}
+		if v.Kind == eusocia.ValueList {
+			for _, item := range v.List {
+				if item.Kind == eusocia.ValueMap {
+					for k, mv := range item.Map {
+						envMap[k] = valueToString(mv)
+					}
+					continue
+				}
+				if k, val, found := strings.Cut(valueToString(item), "="); found {
+					envMap[k] = val
+				}
+			}
+			return nil
+		}
+		if v.Kind != eusocia.ValueMap {
+			return nil
+		}
+		keys := make([]string, 0, len(v.Map))
+		for k := range v.Map {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			s := valueToString(v.Map[k])
+			envMap[k] = s
+			for _, sn := range secretNamesForKey(expr, k) {
+				secrets[k] = s
+				if sn != "" {
+					secrets[sn] = s
+				}
+			}
+		}
+		return nil
+	}
+	for _, name := range []string{"env", "secrets"} {
+		if expr, ok := configExprOf(node, name); ok {
+			if err := apply(expr); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
+	for _, b := range node.Inputs {
+		if b.Port == "env" {
+			if err := apply(b.Value); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		pairs = append(pairs, k+"="+envMap[k])
+	}
+	return envMap, secrets, pairs, nil
+}
+
+func secretNamesForKey(expr eusocia.Expr, key string) []string {
+	if sub, ok := expr.Record[key]; ok {
+		return exprSecretNames(sub)
+	}
+	return exprSecretNames(expr)
+}
+
+func exprSecretNames(e eusocia.Expr) []string {
+	var out []string
+	if e.Kind == eusocia.ExprLiteral && e.Literal != nil && e.Literal.Kind == eusocia.ValueSecretRef {
+		out = append(out, e.Literal.SecretRef)
+	}
+	if e.Kind == eusocia.ExprCall && e.Callee == "secret" && len(e.Args) > 0 {
+		if n := argName(e.Args[0]); n != "" {
+			out = append(out, n)
+		}
+	}
+	if e.Left != nil {
+		out = append(out, exprSecretNames(*e.Left)...)
+	}
+	if e.Right != nil {
+		out = append(out, exprSecretNames(*e.Right)...)
+	}
+	for _, a := range e.Args {
+		out = append(out, exprSecretNames(a)...)
+	}
+	for _, el := range e.List {
+		out = append(out, exprSecretNames(el)...)
+	}
+	for _, v := range e.Record {
+		out = append(out, exprSecretNames(v)...)
+	}
+	return out
+}
+
+func argName(e eusocia.Expr) string {
+	if e.Ident != "" {
+		return e.Ident
+	}
+	if e.Kind == eusocia.ExprLiteral && e.Literal != nil {
+		return valueToString(*e.Literal)
+	}
+	return ""
+}
+
+// --- expression evaluation ----------------------------------------------------
+
+type evalCtx struct {
+	ctx    context.Context
+	st     *execState
+	vars   map[string]eusocia.Value
+	nodeID string
+}
+
+func (ec evalCtx) resolveSecret(name string) (string, error) {
+	if ec.st == nil || ec.st.rt.Secrets == nil {
+		return "", fmt.Errorf("local-shell: secret %q requested but no secret provider is configured", name)
+	}
+	ctx := ec.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return ec.st.rt.Secrets(ctx, name)
+}
+
+func (ec evalCtx) resolveEnv(name string) string {
+	if ec.st != nil && ec.st.rt.Env != nil {
+		return ec.st.rt.Env(name)
+	}
+	return os.Getenv(name)
+}
+
+func (ec evalCtx) resolveLiteral(v eusocia.Value) (eusocia.Value, error) {
+	switch v.Kind {
+	case eusocia.ValueSecretRef:
+		s, err := ec.resolveSecret(v.SecretRef)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		return strVal(s), nil
+	case eusocia.ValueEnvRef:
+		return strVal(ec.resolveEnv(v.EnvRef)), nil
+	case eusocia.ValueList:
+		out := make([]eusocia.Value, len(v.List))
+		for i, item := range v.List {
+			r, err := ec.resolveLiteral(item)
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			out[i] = r
+		}
+		v.List = out
+		return v, nil
+	case eusocia.ValueMap:
+		out := make(map[string]eusocia.Value, len(v.Map))
+		for k, item := range v.Map {
+			r, err := ec.resolveLiteral(item)
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			out[k] = r
+		}
+		v.Map = out
+		return v, nil
+	default:
+		return v, nil
+	}
+}
+
+func (ec evalCtx) eval(expr eusocia.Expr) (eusocia.Value, error) {
+	switch {
+	case expr.Kind == eusocia.ExprLiteral || (expr.Kind == "" && expr.Literal != nil):
+		if expr.Literal == nil {
+			return nullVal(), nil
+		}
+		return ec.resolveLiteral(*expr.Literal)
+	case expr.Kind == eusocia.ExprIdent:
+		return ec.lookupIdent(expr.Ident), nil
+	case expr.Kind == eusocia.ExprPort:
+		return ec.resolvePort(expr.Ident, expr.Port), nil
+	case expr.Kind == eusocia.ExprCall:
+		return ec.evalCall(expr)
+	case expr.Kind == "unary" || expr.Kind == "binary" || expr.Op != "":
+		return ec.evalBinary(expr)
+	case expr.Kind == eusocia.ExprList:
+		return ec.evalList(expr)
+	case expr.Kind == eusocia.ExprRecord:
+		return ec.evalRecord(expr)
+	default:
+		// Infer from populated fields.
+		if expr.Callee != "" {
+			return ec.evalCall(expr)
+		}
+		if expr.Ident != "" && expr.Port != "" {
+			return ec.resolvePort(expr.Ident, expr.Port), nil
+		}
+		if expr.Ident != "" {
+			return ec.lookupIdent(expr.Ident), nil
+		}
+		if expr.Port != "" {
+			return ec.resolvePort("", expr.Port), nil
+		}
+		if len(expr.List) > 0 {
+			return ec.evalList(expr)
+		}
+		if len(expr.Record) > 0 {
+			return ec.evalRecord(expr)
+		}
+		if len(expr.Args) > 0 {
+			return ec.evalList(expr)
+		}
+		return nullVal(), nil
+	}
+}
+
+func (ec evalCtx) evalList(expr eusocia.Expr) (eusocia.Value, error) {
+	elems := expr.List
+	if len(elems) == 0 {
+		elems = expr.Args
+	}
+	out := make([]eusocia.Value, 0, len(elems))
+	for _, el := range elems {
+		v, err := ec.eval(el)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		out = append(out, v)
+	}
+	return eusocia.Value{Kind: eusocia.ValueList, List: out}, nil
+}
+
+func (ec evalCtx) evalRecord(expr eusocia.Expr) (eusocia.Value, error) {
+	out := make(map[string]eusocia.Value, len(expr.Record))
+	for k, sub := range expr.Record {
+		v, err := ec.eval(sub)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		out[k] = v
+	}
+	return eusocia.Value{Kind: eusocia.ValueMap, Map: out}, nil
+}
+
+func (ec evalCtx) evalCall(expr eusocia.Expr) (eusocia.Value, error) {
+	callee := strings.ToLower(strings.TrimSpace(expr.Callee))
+	switch callee {
+	case "secret":
+		name := ""
+		if len(expr.Args) > 0 {
+			name = argName(expr.Args[0])
+			if name == "" {
+				v, err := ec.eval(expr.Args[0])
+				if err != nil {
+					return eusocia.Value{}, err
+				}
+				name = valueToString(v)
+			}
+		}
+		s, err := ec.resolveSecret(name)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		return strVal(s), nil
+	case "env":
+		name := ""
+		if len(expr.Args) > 0 {
+			name = argName(expr.Args[0])
+			if name == "" {
+				v, err := ec.eval(expr.Args[0])
+				if err != nil {
+					return eusocia.Value{}, err
+				}
+				name = valueToString(v)
+			}
+		}
+		return strVal(ec.resolveEnv(name)), nil
+	case "not":
+		if len(expr.Args) > 0 {
+			v, err := ec.eval(expr.Args[0])
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			return boolVal(!truthy(v)), nil
+		}
+		return boolVal(true), nil
+	case "string", "str":
+		if len(expr.Args) > 0 {
+			v, err := ec.eval(expr.Args[0])
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			return strVal(valueToString(v)), nil
+		}
+		return strVal(""), nil
+	default:
+		if len(expr.Args) == 1 {
+			return ec.eval(expr.Args[0])
+		}
+		if len(expr.Args) > 1 {
+			return ec.evalList(expr)
+		}
+		return nullVal(), nil
+	}
+}
+
+func (ec evalCtx) evalBinary(expr eusocia.Expr) (eusocia.Value, error) {
+	op := strings.ToLower(strings.TrimSpace(expr.Op))
+	leftExpr := expr.Left
+	rightExpr := expr.Right
+	if leftExpr == nil && len(expr.Args) > 0 {
+		leftExpr = &expr.Args[0]
+	}
+	if rightExpr == nil && len(expr.Args) > 1 {
+		rightExpr = &expr.Args[1]
+	}
+	var left, right eusocia.Value
+	var err error
+	if leftExpr != nil {
+		left, err = ec.eval(*leftExpr)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+	}
+	if rightExpr != nil {
+		right, err = ec.eval(*rightExpr)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+	}
+	switch op {
+	case "!", "not":
+		return boolVal(!truthy(left)), nil
+	case "and", "&&":
+		return boolVal(truthy(left) && truthy(right)), nil
+	case "or", "||":
+		return boolVal(truthy(left) || truthy(right)), nil
+	case "==", "eq", "=":
+		return boolVal(valuesEqual(left, right)), nil
+	case "!=", "ne", "neq":
+		return boolVal(!valuesEqual(left, right)), nil
+	case "<", "lt":
+		return boolVal(compareValues(left, right) < 0), nil
+	case "<=", "le":
+		return boolVal(compareValues(left, right) <= 0), nil
+	case ">", "gt":
+		return boolVal(compareValues(left, right) > 0), nil
+	case ">=", "ge":
+		return boolVal(compareValues(left, right) >= 0), nil
+	case "+":
+		if li, lok := intValOK(left); lok {
+			if ri, rok := intValOK(right); rok {
+				return intVal(li + ri), nil
+			}
+		}
+		return strVal(valueToString(left) + valueToString(right)), nil
+	case "-":
+		if rightExpr == nil {
+			if li, lok := intValOK(left); lok {
+				return intVal(-li), nil
+			}
+			return nullVal(), nil
+		}
+		if li, lok := intValOK(left); lok {
+			if ri, rok := intValOK(right); rok {
+				return intVal(li - ri), nil
+			}
+		}
+		return nullVal(), nil
+	case "*":
+		if li, lok := intValOK(left); lok {
+			if ri, rok := intValOK(right); rok {
+				return intVal(li * ri), nil
+			}
+		}
+		return nullVal(), nil
+	case "/", "%":
+		if li, lok := intValOK(left); lok {
+			if ri, rok := intValOK(right); rok && ri != 0 {
+				if op == "/" {
+					return intVal(li / ri), nil
+				}
+				return intVal(li % ri), nil
+			}
+		}
+		return nullVal(), nil
+	default:
+		if expr.Kind == "unary" && leftExpr != nil {
+			return left, nil
+		}
+		if rightExpr != nil {
+			return right, nil
+		}
+		return left, nil
+	}
+}
+
+func intValOK(v eusocia.Value) (int64, bool) {
+	switch v.Kind {
+	case eusocia.ValueInt:
+		return v.Int, true
+	case eusocia.ValueBytes:
+		return v.Bytes, true
+	case eusocia.ValueDecimal, eusocia.ValueString:
+		n, err := strconv.ParseInt(strings.TrimSpace(valueToString(v)), 10, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func compareValues(a, b eusocia.Value) int {
+	if ai, aok := intValOK(a); aok {
+		if bi, bok := intValOK(b); bok {
+			switch {
+			case ai < bi:
+				return -1
+			case ai > bi:
+				return 1
+			default:
+				return 0
+			}
+		}
+	}
+	return strings.Compare(valueToString(a), valueToString(b))
+}
+
+func valuesEqual(a, b eusocia.Value) bool {
+	if a.Kind == eusocia.ValueBool && b.Kind == eusocia.ValueBool {
+		return a.Bool == b.Bool
+	}
+	return valueToString(a) == valueToString(b)
+}
+
+func (ec evalCtx) lookupIdent(name string) eusocia.Value {
+	if ec.vars != nil {
+		if v, ok := ec.vars[name]; ok {
+			return v
+		}
+	}
+	if ec.st != nil {
+		if v, ok := ec.st.baseVars[name]; ok {
+			return v
+		}
+		if ports, ok := ec.st.nodeOutputsCopy(name); ok {
+			if v, has := ports["result"]; has {
+				return v
+			}
+			if v, has := ports["stdout"]; has {
+				return v
+			}
+			return eusocia.Value{Kind: eusocia.ValueMap, Map: ports}
+		}
+		if v, ok := ec.st.getGlobalOutput(name); ok {
+			return v
+		}
+	}
+	return nullVal()
+}
+
+func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
+	if ident != "" && port != "" && ec.st != nil {
+		if v, ok := ec.st.getNodeOutput(ident, port); ok {
+			return v
+		}
+		if v, ok := ec.st.getGlobalOutput(ident + "." + port); ok {
+			return v
+		}
+		base := ec.lookupIdent(ident)
+		if base.Kind == eusocia.ValueMap {
+			if v, ok := base.Map[port]; ok {
+				return v
+			}
+		}
+	}
+	if ident == "" && strings.Contains(port, ".") {
+		nodeID, p, _ := strings.Cut(port, ".")
+		return ec.resolvePort(nodeID, p)
+	}
+	if port == "" {
+		return ec.lookupIdent(ident)
+	}
+	if ident == "" && ec.st != nil {
+		if ec.nodeID != "" {
+			if v, ok := ec.st.getNodeOutput(ec.nodeID, port); ok {
+				return v
+			}
+		}
+		if v, ok := ec.st.getGlobalOutput(port); ok {
+			return v
+		}
+		if v, ok := ec.st.findPort(port); ok {
+			return v
+		}
+	}
+	return nullVal()
+}
+
+func (ec evalCtx) attr(node *eusocia.Node, name string) (eusocia.Value, bool, error) {
+	expr, ok := configExprOf(node, name)
+	if !ok {
+		return eusocia.Value{}, false, nil
+	}
+	v, err := ec.eval(expr)
+	return v, true, err
+}
+
+func (ec evalCtx) attrString(node *eusocia.Node, name string) (string, bool, error) {
+	v, ok, err := ec.attr(node, name)
+	if !ok || err != nil {
+		return "", ok, err
+	}
+	return valueToString(v), true, nil
+}
+
+func configExprOf(node *eusocia.Node, name string) (eusocia.Expr, bool) {
+	var found eusocia.Expr
+	ok := false
+	for _, a := range node.Config {
+		if a.Name == name {
+			found = a.Value
+			ok = true
+		}
+	}
+	return found, ok
+}
+
+// --- value helpers -------------------------------------------------------------
+
+func nullVal() eusocia.Value { return eusocia.Value{Kind: eusocia.ValueNull} }
+
+func strVal(s string) eusocia.Value { return eusocia.Value{Kind: eusocia.ValueString, String: s} }
+
+func boolVal(b bool) eusocia.Value { return eusocia.Value{Kind: eusocia.ValueBool, Bool: b} }
+
+func intVal(n int64) eusocia.Value { return eusocia.Value{Kind: eusocia.ValueInt, Int: n} }
+
+func kindName(n *eusocia.Node) string {
+	if n == nil {
+		return "unknown"
+	}
+	if n.Kind.Name != "" {
+		return n.Kind.Name
+	}
+	if n.Kind.Dialect != "" {
+		return n.Kind.Dialect
+	}
+	return "unknown"
+}
+
+func truthy(v eusocia.Value) bool {
+	switch v.Kind {
+	case eusocia.ValueBool:
+		return v.Bool
+	case eusocia.ValueInt:
+		return v.Int != 0
+	case eusocia.ValueBytes:
+		return v.Bytes != 0
+	case eusocia.ValueDecimal:
+		return v.Decimal != "" && v.Decimal != "0"
+	case eusocia.ValueString:
+		return v.String != "" && !strings.EqualFold(v.String, "false")
+	case eusocia.ValuePath:
+		return v.Path != ""
+	case eusocia.ValueCommand:
+		return v.Command != ""
+	case eusocia.ValueDuration:
+		return v.Duration != 0
+	case eusocia.ValueMoney:
+		return v.Money.Micros != 0
+	case eusocia.ValueList:
+		return len(v.List) > 0
+	case eusocia.ValueMap:
+		return len(v.Map) > 0
+	case eusocia.ValueSecretRef:
+		return v.SecretRef != ""
+	case eusocia.ValueEnvRef:
+		return v.EnvRef != ""
+	case eusocia.ValueArtifactRef:
+		return v.ArtifactRef != ""
+	default:
+		return false
+	}
+}
+
+func valueToString(v eusocia.Value) string {
+	switch v.Kind {
+	case eusocia.ValueString:
+		return v.String
+	case eusocia.ValuePath:
+		return v.Path
+	case eusocia.ValueCommand:
+		return v.Command
+	case eusocia.ValueBool:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	case eusocia.ValueInt:
+		return strconv.FormatInt(v.Int, 10)
+	case eusocia.ValueBytes:
+		return strconv.FormatInt(v.Bytes, 10)
+	case eusocia.ValueDecimal:
+		return v.Decimal
+	case eusocia.ValueDuration:
+		return v.Duration.String()
+	case eusocia.ValueMoney:
+		return v.Money.String()
+	case eusocia.ValueSecretRef:
+		return v.SecretRef
+	case eusocia.ValueEnvRef:
+		return v.EnvRef
+	case eusocia.ValueArtifactRef:
+		return v.ArtifactRef
+	case eusocia.ValueList:
+		parts := make([]string, 0, len(v.List))
+		for _, item := range v.List {
+			parts = append(parts, valueToString(item))
+		}
+		return strings.Join(parts, ",")
+	default:
+		if v.String != "" {
+			return v.String
+		}
+		if v.Path != "" {
+			return v.Path
+		}
+		if v.Command != "" {
+			return v.Command
+		}
+		return ""
+	}
+}
+
+func argvFromValue(v eusocia.Value) []string {
+	if v.Kind == eusocia.ValueList {
+		out := make([]string, 0, len(v.List))
+		for _, item := range v.List {
+			out = append(out, valueToString(item))
+		}
+		return out
+	}
+	if s := valueToString(v); s != "" {
+		return []string{s}
+	}
+	return nil
+}
