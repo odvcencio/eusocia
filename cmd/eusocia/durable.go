@@ -1,0 +1,334 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/compile"
+	"github.com/odvcencio/eusocia/journal"
+	"github.com/odvcencio/eusocia/target/local"
+)
+
+func resolveRunsDirFlag(pf parsedFlags) string {
+	if r := strings.TrimSpace(pf.get("runs-dir")); r != "" {
+		return r
+	}
+	workDir := strings.TrimSpace(pf.get("dir"))
+	if workDir == "" {
+		workDir = "."
+	}
+	return filepath.Join(workDir, ".eusocia", "runs")
+}
+
+func cmdRuns(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "status", hasValue: true},
+		{name: "pipeline", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "runs", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 0 {
+		return usageError(stderr, "runs", fmt.Errorf("unexpected argument %q", pf.positionals[0]))
+	}
+	format, err := validateFormat("runs", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "runs", err)
+	}
+
+	store, err := journal.NewStore(resolveRunsDirFlag(pf))
+	if err != nil {
+		return failError(stderr, "runs", err)
+	}
+	runs, err := store.ListRuns(journal.ListFilter{
+		Status:     pf.get("status"),
+		PipelineID: pf.get("pipeline"),
+	})
+	if err != nil {
+		return failError(stderr, "runs", err)
+	}
+	if format == "json" {
+		if runs == nil {
+			runs = []journal.RunState{}
+		}
+		data, merr := json.MarshalIndent(runs, "", "  ")
+		if merr != nil {
+			return failError(stderr, "runs", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	if len(runs) == 0 {
+		fmt.Fprintln(stdout, "(no runs)")
+		return exitOK
+	}
+	for _, r := range runs {
+		extra := ""
+		if r.Status == journal.StatusWaiting {
+			extra = fmt.Sprintf("\twaiting=%s(%s)", r.WaitingNodeID, r.WaitKind)
+			if r.WaitSignal != "" {
+				extra += "\tsignal=" + r.WaitSignal
+			}
+			if r.WaitUntil != "" {
+				extra += "\tuntil=" + r.WaitUntil
+			}
+		}
+		fmt.Fprintf(stdout, "%s\tpipeline=%s\tstatus=%s\tresumes=%d%s\n",
+			r.RunID, r.PipelineID, r.Status, r.ResumeCount, extra)
+	}
+	return exitOK
+}
+
+func cmdApprove(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "node", hasValue: true},
+		{name: "decision", hasValue: true},
+		{name: "reason", hasValue: true},
+		{name: "by", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "approve", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 1 {
+		return usageError(stderr, "approve", fmt.Errorf("expected <run-id>"))
+	}
+	format, err := validateFormat("approve", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "approve", err)
+	}
+
+	decision := strings.ToLower(strings.TrimSpace(pf.get("decision")))
+	approved := true
+	switch decision {
+	case "", "approve", "yes", "true":
+		approved = true
+	case "reject", "deny", "no", "false":
+		approved = false
+	default:
+		return usageError(stderr, "approve", fmt.Errorf("invalid --decision %q: want approve or reject", decision))
+	}
+
+	store, err := journal.NewStore(resolveRunsDirFlag(pf))
+	if err != nil {
+		return failError(stderr, "approve", err)
+	}
+	state, err := store.RecordApproval(pf.positionals[0], pf.get("node"), approved, pf.get("reason"), pf.get("by"))
+	if err != nil {
+		return failError(stderr, "approve", err)
+	}
+	if format == "json" {
+		data, merr := json.MarshalIndent(state, "", "  ")
+		if merr != nil {
+			return failError(stderr, "approve", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nApproved: %t\nNode: %s\n", state.RunID, approved, state.WaitingNodeID)
+	return exitOK
+}
+
+func cmdSignal(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "payload", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return usageError(stderr, "signal", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 2 {
+		return usageError(stderr, "signal", fmt.Errorf("expected <run-id> <signal-name>"))
+	}
+	format, err := validateFormat("signal", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "signal", err)
+	}
+	store, err := journal.NewStore(resolveRunsDirFlag(pf))
+	if err != nil {
+		return failError(stderr, "signal", err)
+	}
+	state, err := store.RecordSignal(pf.positionals[0], pf.positionals[1], pf.get("payload"))
+	if err != nil {
+		return failError(stderr, "signal", err)
+	}
+	if format == "json" {
+		data, merr := json.MarshalIndent(state, "", "  ")
+		if merr != nil {
+			return failError(stderr, "signal", merr)
+		}
+		ensureNewline(stdout, data)
+		return exitOK
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nSignal: %s\n", state.RunID, pf.positionals[1])
+	return exitOK
+}
+
+func cmdResume(args []string, stdout, stderr io.Writer) int {
+	specs := append(append([]flagSpec{}, commonCompileFlags...),
+		flagSpec{name: "dir", hasValue: true},
+		flagSpec{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		flagSpec{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
+		flagSpec{name: "backend", hasValue: true},
+		flagSpec{name: "cache-dir", aliases: []string{"cache_dir"}, hasValue: true},
+		flagSpec{name: "no-cache", aliases: []string{"no_cache"}},
+		flagSpec{name: "refresh-cache", aliases: []string{"refresh_cache"}},
+		flagSpec{name: "lockfile", hasValue: true},
+		flagSpec{name: "pipeline", hasValue: true},
+	)
+	pf, err := parseFlags(args, specs)
+	if err != nil {
+		return usageError(stderr, "resume", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	format, err := validateFormat("resume", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "resume", err)
+	}
+	if len(pf.positionals) != 2 {
+		return usageError(stderr, "resume", fmt.Errorf("expected <run-id> <file.eus>"))
+	}
+	runID := pf.positionals[0]
+	file := pf.positionals[1]
+
+	copts, err := compileOptions(pf, local.TargetID)
+	if err != nil {
+		return usageError(stderr, "resume", err)
+	}
+	ir, diags, err := compile.File(file, copts)
+	if err != nil {
+		return failError(stderr, "resume", err)
+	}
+	if eusocia.HasErrors(diags) {
+		printDiagnostics(stderr, diags)
+		return exitError
+	}
+	if ir == nil {
+		fmt.Fprintf(stderr, "eusocia resume: %s: compilation produced no IR\n", file)
+		printDiagnostics(stderr, diags)
+		return exitError
+	}
+
+	plan, lowerDiags := local.NewTarget().Lower(ir, eusocia.LowerOptions{Params: copts.Params})
+	if eusocia.HasErrors(lowerDiags) {
+		printDiagnostics(stderr, lowerDiags)
+		return exitError
+	}
+
+	workDir := pf.get("dir")
+	if workDir == "" {
+		workDir = "."
+	}
+	exec := local.NewExecutor(local.LocalOptions{
+		PipelineID:     pf.get("pipeline"),
+		SourcePath:     file,
+		LockfilePath:   pf.get("lockfile"),
+		AllowSunset:    pf.boolean("allow-sunset"),
+		NoCache:        pf.boolean("no-cache"),
+		RefreshCache:   pf.boolean("refresh-cache"),
+		CacheDir:       pf.get("cache-dir"),
+		HistoryBackend: pf.get("backend"),
+		RunsDir:        pf.get("runs-dir"),
+	})
+	receipt, execErr := exec.Resume(context.Background(), runID, plan, eusocia.Runtime{
+		WorkDir:    workDir,
+		HistoryDir: pf.get("history-dir"),
+		RunsDir:    pf.get("runs-dir"),
+		Env:        os.Getenv,
+	})
+	return renderRunReceipt("resume", receipt, execErr, format, stdout, stderr)
+}
+
+func renderRunReceipt(command string, receipt eusocia.Receipt, execErr error, format string, stdout, stderr io.Writer) int {
+	if format == "json" && receipt.RunID != "" {
+		data, merr := json.MarshalIndent(receipt, "", "  ")
+		if merr != nil {
+			return failError(stderr, command, merr)
+		}
+		ensureNewline(stdout, data)
+		if execErr != nil {
+			fmt.Fprintf(stderr, "eusocia %s: %v\n", command, execErr)
+			return exitError
+		}
+		if receipt.Status == journal.StatusWaiting {
+			return exitOK
+		}
+		if !receipt.Succeeded {
+			return exitError
+		}
+		return exitOK
+	}
+	if execErr != nil {
+		return failError(stderr, command, execErr)
+	}
+
+	if format == "json" {
+		data, merr := json.MarshalIndent(receipt, "", "  ")
+		if merr != nil {
+			return failError(stderr, command, merr)
+		}
+		ensureNewline(stdout, data)
+	} else {
+		fmt.Fprintf(stdout, "RunID: %s\n", receipt.RunID)
+		fmt.Fprintf(stdout, "Target: %s\n", receipt.TargetID)
+		fmt.Fprintf(stdout, "Succeeded: %t\n", receipt.Succeeded)
+		if receipt.Status == journal.StatusWaiting {
+			fmt.Fprintf(stdout, "Status: %s\n", receipt.Status)
+			if receipt.WaitingNodeID != "" {
+				fmt.Fprintf(stdout, "WaitingNode: %s\n", receipt.WaitingNodeID)
+			}
+			if receipt.WaitKind != "" {
+				fmt.Fprintf(stdout, "WaitKind: %s\n", receipt.WaitKind)
+			}
+			if receipt.WaitSignal != "" {
+				fmt.Fprintf(stdout, "WaitSignal: %s\n", receipt.WaitSignal)
+			}
+			if receipt.WaitUntil != "" {
+				fmt.Fprintf(stdout, "WaitUntil: %s\n", receipt.WaitUntil)
+			}
+		} else if receipt.Diagnostic != nil {
+			fmt.Fprintf(stdout, "Pipeline: %s\n", receipt.Diagnostic.PipelineID)
+			fmt.Fprintf(stdout, "Status: %s\n", receipt.Diagnostic.Status)
+			fmt.Fprintf(stdout, "Duration: %dms\n", receipt.Diagnostic.TotalDurationMS)
+			for _, st := range receipt.Diagnostic.Steps {
+				fmt.Fprintf(stdout, "  step %s (%s): status=%s duration=%dms\n",
+					st.NodeID, st.Kind, st.Status, st.DurationMS)
+			}
+		}
+	}
+	if receipt.Status == journal.StatusWaiting {
+		return exitOK
+	}
+	if !receipt.Succeeded {
+		return exitError
+	}
+	return exitOK
+}

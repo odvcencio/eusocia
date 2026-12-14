@@ -65,6 +65,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdEmit(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "runs":
+		return cmdRuns(args[1:], stdout, stderr)
+	case "resume":
+		return cmdResume(args[1:], stdout, stderr)
+	case "approve":
+		return cmdApprove(args[1:], stdout, stderr)
+	case "signal":
+		return cmdSignal(args[1:], stdout, stderr)
 	case "adapters":
 		return cmdAdapters(args[1:], stdout, stderr)
 	case "history":
@@ -89,7 +97,11 @@ Commands:
   fmt [--check|-w] <file.eus>
   explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
   emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
-  run [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
+  run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
+  runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
+  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> <file.eus>
+  approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
+  signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
   adapters verify <eusocia.adapters.lock>
   history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
   history compact [--dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]
@@ -1417,6 +1429,7 @@ func cmdSunset(args []string, stdout, stderr io.Writer) int {
 func cmdRun(args []string, stdout, stderr io.Writer) int {
 	specs := append(append([]flagSpec{}, commonCompileFlags...),
 		flagSpec{name: "dir", hasValue: true},
+		flagSpec{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
 		flagSpec{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		flagSpec{name: "backend", hasValue: true},
 		flagSpec{name: "cache-dir", aliases: []string{"cache_dir"}, hasValue: true},
@@ -1480,54 +1493,13 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		RefreshCache:   pf.boolean("refresh-cache"),
 		CacheDir:       pf.get("cache-dir"),
 		HistoryBackend: pf.get("backend"),
+		RunsDir:        pf.get("runs-dir"),
 	})
 	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
 		WorkDir:    workDir,
 		HistoryDir: pf.get("history-dir"),
+		RunsDir:    pf.get("runs-dir"),
 		Env:        os.Getenv,
 	})
-
-	if format == "json" && receipt.RunID != "" {
-		data, merr := json.MarshalIndent(receipt, "", "  ")
-		if merr != nil {
-			return failError(stderr, "run", merr)
-		}
-		ensureNewline(stdout, data)
-		if execErr != nil {
-			fmt.Fprintf(stderr, "eusocia run: %v\n", execErr)
-			return exitError
-		}
-		if !receipt.Succeeded {
-			return exitError
-		}
-		return exitOK
-	}
-	if execErr != nil {
-		return failError(stderr, "run", execErr)
-	}
-
-	if format == "json" {
-		data, merr := json.MarshalIndent(receipt, "", "  ")
-		if merr != nil {
-			return failError(stderr, "run", merr)
-		}
-		ensureNewline(stdout, data)
-	} else {
-		fmt.Fprintf(stdout, "RunID: %s\n", receipt.RunID)
-		fmt.Fprintf(stdout, "Target: %s\n", receipt.TargetID)
-		fmt.Fprintf(stdout, "Succeeded: %t\n", receipt.Succeeded)
-		if receipt.Diagnostic != nil {
-			fmt.Fprintf(stdout, "Pipeline: %s\n", receipt.Diagnostic.PipelineID)
-			fmt.Fprintf(stdout, "Status: %s\n", receipt.Diagnostic.Status)
-			fmt.Fprintf(stdout, "Duration: %dms\n", receipt.Diagnostic.TotalDurationMS)
-			for _, st := range receipt.Diagnostic.Steps {
-				fmt.Fprintf(stdout, "  step %s (%s): status=%s duration=%dms\n",
-					st.NodeID, st.Kind, st.Status, st.DurationMS)
-			}
-		}
-	}
-	if !receipt.Succeeded {
-		return exitError
-	}
-	return exitOK
+	return renderRunReceipt("run", receipt, execErr, format, stdout, stderr)
 }

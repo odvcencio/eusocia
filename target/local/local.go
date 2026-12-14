@@ -8,6 +8,7 @@ package local
 
 import (
 	"fmt"
+	"time"
 
 	eusocia "github.com/odvcencio/eusocia"
 )
@@ -48,7 +49,7 @@ func (LocalTarget) Capabilities() eusocia.Capabilities {
 		Backoff:           true,
 		Race:              true,
 		BoundedLoop:       true,
-		Approval:          false,
+		Approval:          true,
 		EntityClaims:      false,
 		IsolatedWorkspace: false,
 		CostAccounting:    true,
@@ -179,6 +180,14 @@ type LocalOptions struct {
 	CacheDir string
 	// HistoryBackend selects the history storage engine ("corkscrew" or "json").
 	HistoryBackend string
+	// RunsDir overrides the durable execution journal root (defaults to rt.RunsDir or <workDir>/.eusocia/runs).
+	RunsDir string
+	// RunID optionally pins the run identifier assigned to a new execution.
+	RunID string
+	// ResumeRunID resumes an existing durable execution from its journal without re-running completed nodes.
+	ResumeRunID string
+	// Now optionally supplies the wall-clock time used for durable timers. Defaults to time.Now.
+	Now func() time.Time
 	// OnEvent, when set, receives events streamed by BYO adapters.
 	OnEvent func(eusocia.AdapterEvent)
 }
@@ -217,6 +226,18 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		}
 		if o.HistoryBackend != "" {
 			out.HistoryBackend = o.HistoryBackend
+		}
+		if o.RunsDir != "" {
+			out.RunsDir = o.RunsDir
+		}
+		if o.RunID != "" {
+			out.RunID = o.RunID
+		}
+		if o.ResumeRunID != "" {
+			out.ResumeRunID = o.ResumeRunID
+		}
+		if o.Now != nil {
+			out.Now = o.Now
 		}
 		if o.OnEvent != nil {
 			out.OnEvent = o.OnEvent

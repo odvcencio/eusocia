@@ -791,3 +791,83 @@ pipeline "verify" {
 		t.Fatalf("cache gc code=%d out=%q err=%q", code, gcOut, gcErr)
 	}
 }
+
+func TestCLIDurableRunRunsApproveSignalResume(t *testing.T) {
+	workDir := t.TempDir()
+	runsDir := filepath.Join(workDir, ".eusocia", "runs")
+	historyDir := filepath.Join(workDir, ".eusocia", "history")
+	counterFile := filepath.Join(workDir, "prep.count")
+	eusPath := filepath.Join(workDir, "ship.eus")
+	src := `
+pipeline "ship" {
+  shell "prep" {
+    command = "printf x >> prep.count && echo ready"
+  }
+  approve "gate" {
+    after prep
+    message = "Ship release?"
+  }
+  pause "wait_sig" {
+    after gate
+    signal = "go"
+  }
+  shell "deploy" {
+    after wait_sig
+    env = { WHO = gate.decided_by, PAY = wait_sig.payload }
+    command = "printf 'shipped:%s:%s' \"$WHO\" \"$PAY\" > shipped.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out1, err1, code1 := runCmd(t, "run", "--dir", workDir, "--runs-dir", runsDir, "--history-dir", historyDir, "--format", "json", eusPath)
+	if code1 != 0 {
+		t.Fatalf("run 1 code=%d stderr=%s stdout=%s", code1, err1, out1)
+	}
+	var r1 eusocia.Receipt
+	if err := json.Unmarshal([]byte(out1), &r1); err != nil || r1.Status != "waiting" || r1.RunID == "" {
+		t.Fatalf("run 1 receipt = (%+v, %v)", r1, err)
+	}
+
+	runsOut, runsErr, codeRuns := runCmd(t, "runs", "--runs-dir", runsDir, "--status", "waiting", "--format", "json")
+	if codeRuns != 0 || !strings.Contains(runsOut, r1.RunID) {
+		t.Fatalf("runs code=%d out=%s err=%s", codeRuns, runsOut, runsErr)
+	}
+
+	if _, errApp, codeApp := runCmd(t, "approve", "--runs-dir", runsDir, "--by", "alice", "--reason", "green", r1.RunID); codeApp != 0 {
+		t.Fatalf("approve code=%d err=%s", codeApp, errApp)
+	}
+
+	out2, err2, code2 := runCmd(t, "resume", "--dir", workDir, "--runs-dir", runsDir, "--history-dir", historyDir, "--format", "json", r1.RunID, eusPath)
+	if code2 != 0 {
+		t.Fatalf("resume 1 code=%d stderr=%s stdout=%s", code2, err2, out2)
+	}
+	var r2 eusocia.Receipt
+	if err := json.Unmarshal([]byte(out2), &r2); err != nil || r2.Status != "waiting" || r2.WaitSignal != "go" {
+		t.Fatalf("resume 1 receipt = (%+v, %v)", r2, err)
+	}
+
+	if _, errSig, codeSig := runCmd(t, "signal", "--runs-dir", runsDir, "--payload", "v0.4", r1.RunID, "go"); codeSig != 0 {
+		t.Fatalf("signal code=%d err=%s", codeSig, errSig)
+	}
+
+	out3, err3, code3 := runCmd(t, "resume", "--dir", workDir, "--runs-dir", runsDir, "--history-dir", historyDir, "--format", "json", r1.RunID, eusPath)
+	if code3 != 0 {
+		t.Fatalf("resume 2 code=%d stderr=%s stdout=%s", code3, err3, out3)
+	}
+	var r3 eusocia.Receipt
+	if err := json.Unmarshal([]byte(out3), &r3); err != nil || !r3.Succeeded || r3.Status != "ok" {
+		t.Fatalf("resume 2 receipt = (%+v, %v)", r3, err)
+	}
+
+	cnt, _ := os.ReadFile(counterFile)
+	if string(cnt) != "x" {
+		t.Fatalf("prep step re-executed! count=%q want \"x\"", string(cnt))
+	}
+	shipped, _ := os.ReadFile(filepath.Join(workDir, "shipped.txt"))
+	if string(shipped) != "shipped:alice:v0.4" {
+		t.Fatalf("shipped.txt = %q, want shipped:alice:v0.4", string(shipped))
+	}
+}

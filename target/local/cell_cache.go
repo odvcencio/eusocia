@@ -20,10 +20,6 @@ func preflightIR(ctx context.Context, root *eusocia.Region, rt eusocia.Runtime) 
 	walk = func(r *eusocia.Region) error {
 		for _, n := range r.Nodes {
 			switch kindName(&n) {
-			case "approve":
-				return fmt.Errorf("local-shell: preflight: node %q: approval is not supported by the local-shell target", n.ID)
-			case "pause":
-				return fmt.Errorf("local-shell: preflight: node %q: pause is not supported by the local-shell target", n.ID)
 			case "container", "cell":
 				needsCell = append(needsCell, n)
 			}

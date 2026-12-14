@@ -68,6 +68,7 @@ type Runtime struct {
 	Secrets    func(context.Context, string) (string, error) `json:"-"`
 	Env        func(string) string                           `json:"-"`
 	HistoryDir string                                        `json:"history_dir,omitempty"`
+	RunsDir    string                                        `json:"runs_dir,omitempty"`
 	Cells      CellRuntime                                   `json:"-"`
 }
 
@@ -98,6 +99,11 @@ type Receipt struct {
 	TargetID      string           `json:"target_id"`
 	PlanHash      string           `json:"plan_hash"`
 	Succeeded     bool             `json:"succeeded"`
+	Status        string           `json:"status,omitempty"`
+	WaitingNodeID string           `json:"waiting_node_id,omitempty"`
+	WaitKind      string           `json:"wait_kind,omitempty"`
+	WaitSignal    string           `json:"wait_signal,omitempty"`
+	WaitUntil     string           `json:"wait_until,omitempty"`
 	Outputs       map[string]Value `json:"outputs,omitempty"`
 	Diagnostic    *RunDiagnostic   `json:"diagnostic,omitempty"`
 	CostMicros    int64            `json:"cost_micros,omitempty"`

@@ -389,19 +389,26 @@ func Schema() eusocia.Schema {
 					Optional("condition", boolType(), nil, "alias for when").
 					Output("ok", boolType()).
 					Output("approved", boolType()).
+					Output("reason", stringType()).
+					Output("decided_by", stringType()).
 					Output("evidence", evidenceType()).
 					Effects(eusocia.Effect("approve")),
 				eusocia.ControlSet{Timeout: true, Condition: true}),
 
 			"pause": buildControls(
 				eusocia.NewKind("pause").
-					Describe("Pause execution until resumed.").
+					Describe("Pause execution until resumed manually, by named signal, or by durable timer.").
 					Optional("message", stringType(), nil, "message presented while paused").
+					Optional("delay", durationType(), nil, "durable timer duration before auto-resuming").
+					Optional("until", stringType(), nil, "RFC3339 wall-clock timestamp before auto-resuming").
+					Optional("signal", stringType(), nil, "named external signal required before resuming").
 					Optional("evidence", evidenceType(), nil, "evidence presented while paused").
 					Optional("timeout", durationType(), nil, "generic timeout control").
 					Optional("when", boolType(), nil, "pause only when this predicate is true").
 					Optional("condition", boolType(), nil, "alias for when").
 					Output("ok", boolType()).
+					Output("payload", stringType()).
+					Output("resumed_by", stringType()).
 					Output("evidence", evidenceType()).
 					Effects(eusocia.Effect("pause")),
 				eusocia.ControlSet{Timeout: true, Condition: true}),

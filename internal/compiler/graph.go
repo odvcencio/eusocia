@@ -478,8 +478,15 @@ func (c *compiler) collectDataRefs(bctx *bodyCtx, expr eusocia.Expr, toID string
 	for _, el := range expr.List {
 		c.collectDataRefs(bctx, el, toID, span)
 	}
-	for _, v := range expr.Record {
-		c.collectDataRefs(bctx, v, toID, span)
+	if len(expr.Record) > 0 {
+		rkeys := make([]string, 0, len(expr.Record))
+		for k := range expr.Record {
+			rkeys = append(rkeys, k)
+		}
+		sort.Strings(rkeys)
+		for _, k := range rkeys {
+			c.collectDataRefs(bctx, expr.Record[k], toID, span)
+		}
 	}
 }
 

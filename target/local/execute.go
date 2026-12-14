@@ -21,6 +21,7 @@ import (
 	"github.com/odvcencio/eusocia/cache"
 	"github.com/odvcencio/eusocia/execution"
 	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/journal"
 )
 
 // Step and run statuses recorded in diagnostics. "ok", "domain_failed"
@@ -74,6 +75,58 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	start := time.Now()
 	st := newExecState(rt, opts, lf, ir, params)
 	defer st.destroyCells()
+
+	pipelineID := pipelineIDFor(ir, opts)
+	sourcePath := opts.SourcePath
+	if sourcePath == "" {
+		sourcePath = firstOriginFile(&ir.Root)
+	}
+	bindingHash := execution.BindingHash(st.baseVars)
+
+	if runsDir := resolveRunsDir(rt, opts); runsDir != "" {
+		jstore, jerr := journal.NewStore(runsDir)
+		if jerr != nil {
+			return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: open journal store: %w", jerr)
+		}
+		if strings.TrimSpace(opts.ResumeRunID) != "" {
+			rl, prevState, oerr := jstore.OpenRun(opts.ResumeRunID)
+			if oerr != nil {
+				return eusocia.Receipt{RunID: opts.ResumeRunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: %w", opts.ResumeRunID, oerr)
+			}
+			if prevState.SemanticPlanHash != "" && hash != "" && prevState.SemanticPlanHash != hash {
+				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash},
+					fmt.Errorf("local-shell: resume %s: plan semantic hash mismatch (recorded=%s current=%s)", prevState.RunID, prevState.SemanticPlanHash, hash)
+			}
+			if prevState.BindingHash != "" && bindingHash != "" && prevState.BindingHash != bindingHash {
+				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash},
+					fmt.Errorf("local-shell: resume %s: input binding hash mismatch (recorded=%s current=%s)", prevState.RunID, prevState.BindingHash, bindingHash)
+			}
+			if rerr := rl.RecordRunResumed(); rerr != nil {
+				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: record resume %s: %w", prevState.RunID, rerr)
+			}
+			st.runLog = rl
+			st.runID = prevState.RunID
+			st.replayState, st.isResuming = mergeCompletedReplayState(rl)
+		} else {
+			rl, cerr := jstore.CreateRun(journal.RunMeta{
+				RunID:            opts.RunID,
+				PipelineID:       pipelineID,
+				SourcePath:       sourcePath,
+				SemanticPlanHash: hash,
+				BindingHash:      bindingHash,
+				Params:           st.baseVars,
+				Now:              st.nowTime(),
+			})
+			if cerr != nil {
+				return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: create run journal: %w", cerr)
+			}
+			st.runLog = rl
+			st.runID = rl.RunID()
+		}
+	} else if strings.TrimSpace(opts.ResumeRunID) != "" {
+		return eusocia.Receipt{RunID: opts.ResumeRunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s requires RunsDir or WorkDir", opts.ResumeRunID)
+	}
+
 	vars := make(map[string]eusocia.Value, len(st.baseVars))
 	for k, v := range st.baseVars {
 		vars[k] = v
@@ -97,11 +150,6 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	})
 	envSnap.EnvironmentDigest = envDigest
 
-	pipelineID := pipelineIDFor(ir, opts)
-	sourcePath := opts.SourcePath
-	if sourcePath == "" {
-		sourcePath = firstOriginFile(&ir.Root)
-	}
 	configVersion := ir.Version
 	if ir.Lifecycle != nil && ir.Lifecycle.Version != "" {
 		configVersion = ir.Lifecycle.Version
@@ -111,11 +159,12 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		lifecycleStatus = ir.Lifecycle.Status
 	}
 	diag := eusocia.RunDiagnostic{
+		RunID:              st.runID,
 		PipelineID:         pipelineID,
 		SourcePath:         sourcePath,
 		SourceDigest:       ir.Metadata.SourceDigest,
 		SemanticPlanHash:   hash,
-		BindingHash:        execution.BindingHash(st.baseVars),
+		BindingHash:        bindingHash,
 		WorkspaceDigest:    workspaceDigest,
 		EnvironmentDigest:  envDigest,
 		ConfigVersion:      configVersion,
@@ -128,6 +177,32 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		TotalCostMicrosUSD: st.totalCost(),
 		Steps:              st.stepsSnapshot(),
 		Tags:               telemetryTags(ir.Telemetry),
+	}
+
+	if status == statusWaiting {
+		wNode, wKind, wSig, wUntil := st.currentWait()
+		receipt := eusocia.Receipt{
+			RunID:         st.runID,
+			TargetID:      TargetID,
+			PlanHash:      hash,
+			Succeeded:     false,
+			Status:        statusWaiting,
+			WaitingNodeID: wNode,
+			WaitKind:      wKind,
+			WaitSignal:    wSig,
+			WaitUntil:     wUntil,
+			Outputs:       st.snapshotOutputs(),
+			Diagnostic:    &diag,
+			CostMicrosUSD: diag.TotalCostMicrosUSD,
+			CostMicros:    diag.TotalCostMicrosUSD,
+		}
+		return receipt, nil
+	}
+
+	if st.runLog != nil {
+		if jerr := st.runLog.RecordRunCompleted(status, diag.TotalCostMicrosUSD); jerr != nil {
+			return eusocia.Receipt{RunID: st.runID, TargetID: TargetID, PlanHash: hash, Status: status}, fmt.Errorf("local-shell: complete run journal: %w", jerr)
+		}
 	}
 
 	historyDir := rt.HistoryDir
@@ -154,6 +229,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		TargetID:      TargetID,
 		PlanHash:      hash,
 		Succeeded:     status == statusOK && recordErr == nil,
+		Status:        status,
 		Outputs:       st.snapshotOutputs(),
 		Diagnostic:    &recorded,
 		CostMicrosUSD: diag.TotalCostMicrosUSD,
@@ -307,6 +383,9 @@ func combineStatus(a, b string) string {
 	if a == statusCanceled || b == statusCanceled {
 		return statusCanceled
 	}
+	if a == statusWaiting || b == statusWaiting {
+		return statusWaiting
+	}
 	return statusOK
 }
 
@@ -329,6 +408,15 @@ type execState struct {
 	activeCells map[string]eusocia.CellInstance
 	cellImages  []string
 	actionCache *cache.ActionCache
+
+	runLog      *journal.RunLog
+	runID       string
+	replayState journal.RunState
+	isResuming  bool
+	waitNodeID  string
+	waitKind    string
+	waitSignal  string
+	waitUntil   string
 }
 
 func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockfile, ir *eusocia.IR, params map[string]eusocia.Value) *execState {
@@ -508,6 +596,25 @@ func (st *execState) findPort(port string) (eusocia.Value, bool) {
 	return eusocia.Value{}, false
 }
 
+func (st *execState) findNodeOutputBySuffix(label, port string) (eusocia.Value, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	suffix := "." + label
+	ids := make([]string, 0, len(st.nodeOutputs))
+	for id := range st.nodeOutputs {
+		if id == label || strings.HasSuffix(id, suffix) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if v, ok := st.nodeOutputs[id][port]; ok {
+			return v, true
+		}
+	}
+	return eusocia.Value{}, false
+}
+
 func (st *execState) allNodeOutputs() map[string]map[string]eusocia.Value {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -627,7 +734,7 @@ func execRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[
 			}
 		}
 		status = execRegionOnce(rctx, r, st, vars)
-		if status == statusOK || status == statusSkipped || status == statusCanceled {
+		if status == statusOK || status == statusSkipped || status == statusCanceled || status == statusWaiting {
 			break
 		}
 	}
@@ -1014,6 +1121,9 @@ func runUnitRaw(ctx context.Context, u *unit, st *execState, vars map[string]eus
 }
 
 func runUnit(ctx context.Context, u *unit, predStatuses []string, st *execState, vars map[string]eusocia.Value, queueMS int64) string {
+	if predHasWaiting(u, predStatuses) {
+		return statusWaiting
+	}
 	if u.node != nil {
 		return runNodeUnit(ctx, u, predStatuses, st, vars, queueMS)
 	}
@@ -1210,6 +1320,9 @@ func infraResult(err error) nodeResult {
 }
 
 func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execState, vars map[string]eusocia.Value, preds []predSnapshot, queueMS int64) string {
+	if replayedStatus, hit := st.tryReplayNode(node); hit {
+		return replayedStatus
+	}
 	nodeID := node.ID
 	ec0 := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: nodeID}
 	if ctx.Err() != nil {
@@ -1231,6 +1344,7 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 			if !truthy(v) {
 				recordSimpleStep(st, node, regionID, 1, statusSkipped, queueMS)
 				st.setNodeStatus(nodeID, statusSkipped)
+				st.journalNodeCompletion(node, statusSkipped, nil, 0)
 				return statusSkipped
 			}
 		}
@@ -1247,6 +1361,7 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 		if !truthy(v) {
 			recordSimpleStep(st, node, regionID, 1, statusSkipped, queueMS)
 			st.setNodeStatus(nodeID, statusSkipped)
+			st.journalNodeCompletion(node, statusSkipped, nil, 0)
 			return statusSkipped
 		}
 	}
@@ -1266,6 +1381,8 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 	addAttempts, backoff := retryPolicy(ec0, node)
 
 	status := statusOK
+	var finalRes nodeResult
+	var totalNodeCost int64
 	for attempt := 0; attempt <= addAttempts; attempt++ {
 		if attempt > 0 {
 			if serr := sleepCtx(ctx, backoffDelay(backoff, attempt)); serr != nil {
@@ -1289,16 +1406,19 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 		}
 		recordAttemptStep(st, node, regionID, attempt+1, res, start, finish, q)
 		st.addCost(res.cost)
+		totalNodeCost += res.cost
 		st.storeNodeOutputs(nodeID, res.outputs, res.status)
 		if res.status == statusInfra && res.err != nil {
 			st.noteInfra(res.err)
 		}
 		cancel()
 		status = res.status
-		if status == statusOK || status == statusSkipped || status == statusCanceled {
+		finalRes = res
+		if status == statusOK || status == statusSkipped || status == statusCanceled || status == statusWaiting {
 			break
 		}
 	}
+	st.journalNodeCompletion(node, status, finalRes.outputs, totalNodeCost)
 	return status
 }
 
@@ -1371,9 +1491,9 @@ func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 	case "route":
 		return execRoute(node, ec)
 	case "approve":
-		return infraResult(fmt.Errorf("local-shell: node %q: approval is not supported by the local-shell target", node.ID))
+		return execApproveNode(node, ec)
 	case "pause":
-		return infraResult(fmt.Errorf("local-shell: node %q: pause is not supported by the local-shell target", node.ID))
+		return execPauseNode(node, ec)
 	case "container", "cell":
 		return execCellNode(attemptCtx, parentCtx, node, ec, envPairs, preds)
 	default:
@@ -2503,6 +2623,9 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 			if v, ok := base.Map[port]; ok {
 				return v
 			}
+		}
+		if v, ok := ec.st.findNodeOutputBySuffix(ident, port); ok {
+			return v
 		}
 	}
 	if ident == "" && strings.Contains(port, ".") {

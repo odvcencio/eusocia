@@ -586,17 +586,26 @@ func sortSemanticByJSON[T any](items []T) []T {
 	if len(items) < 2 {
 		return items
 	}
-	keys := make([]string, len(items))
+	type keyed struct {
+		key  string
+		item T
+	}
+	wrapped := make([]keyed, len(items))
 	for i, item := range items {
 		data, err := json.Marshal(item)
+		var key string
 		if err != nil {
-			keys[i] = fmt.Sprintf("%#v", item)
+			key = fmt.Sprintf("%#v", item)
 		} else {
-			keys[i] = string(data)
+			key = string(data)
 		}
+		wrapped[i] = keyed{key: key, item: item}
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return keys[i] < keys[j]
+	sort.SliceStable(wrapped, func(i, j int) bool {
+		return wrapped[i].key < wrapped[j].key
 	})
+	for i := range wrapped {
+		items[i] = wrapped[i].item
+	}
 	return items
 }
