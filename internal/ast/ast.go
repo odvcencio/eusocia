@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"m31labs.dev/eusocia"
+	"github.com/odvcencio/eusocia"
 )
 
 // File is the root of a parsed Eusocia source file.

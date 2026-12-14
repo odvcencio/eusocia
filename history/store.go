@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 // DefaultRootDir is used when NewStore receives an empty root directory.

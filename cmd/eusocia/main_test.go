@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/compile"
-	"m31labs.dev/eusocia/history"
-	"m31labs.dev/eusocia/target/irjson"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/compile"
+	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/target/irjson"
 )
 
 func examplePath(name string) string {

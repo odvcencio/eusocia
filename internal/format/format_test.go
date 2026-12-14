@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/internal/parser"
+	"github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/parser"
 )
 
 // exampleFiles returns every .eus fixture under testdata/examples.

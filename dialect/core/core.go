@@ -15,7 +15,7 @@
 //     are optional attributes whose descriptions state the alternative.
 package core
 
-import eusocia "m31labs.dev/eusocia"
+import eusocia "github.com/odvcencio/eusocia"
 
 const (
 	dialectName    = "core"

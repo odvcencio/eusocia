@@ -19,10 +19,10 @@ import (
 	"strings"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/adapter/stdio"
-	"m31labs.dev/eusocia/compile"
-	"m31labs.dev/eusocia/history"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/adapter/stdio"
+	"github.com/odvcencio/eusocia/compile"
+	"github.com/odvcencio/eusocia/history"
 )
 
 const (

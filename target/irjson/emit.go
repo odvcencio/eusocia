@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"io"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 // TargetID is the ID of the canonical IR JSON target.

@@ -1,4 +1,4 @@
-module m31labs.dev/eusocia
+module github.com/odvcencio/eusocia
 
 go 1.26.11
 

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"m31labs.dev/eusocia"
+	"github.com/odvcencio/eusocia"
 )
 
 // BenchmarkParsePerfSwarm measures warm parsing of the perf example

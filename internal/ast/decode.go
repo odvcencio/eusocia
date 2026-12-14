@@ -21,7 +21,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/gotreesitter"
-	"m31labs.dev/eusocia"
+	"github.com/odvcencio/eusocia"
 )
 
 // DecodeTree decodes tree (parsed from src) into a File AST rooted at

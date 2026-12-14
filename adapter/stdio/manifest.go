@@ -16,7 +16,7 @@ import (
 	"os"
 	"strings"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 // LoadManifest reads and validates an adapter manifest JSON file.

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
-	irjson "m31labs.dev/eusocia/target/irjson"
+	eusocia "github.com/odvcencio/eusocia"
+	irjson "github.com/odvcencio/eusocia/target/irjson"
 )
 
 // Compile-time interface conformance, exercised through the public API.

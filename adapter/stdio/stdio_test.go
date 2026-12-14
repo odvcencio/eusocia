@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
-	stdio "m31labs.dev/eusocia/adapter/stdio"
+	eusocia "github.com/odvcencio/eusocia"
+	stdio "github.com/odvcencio/eusocia/adapter/stdio"
 )
 
 const (

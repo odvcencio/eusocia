@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	eusocia "m31labs.dev/eusocia"
-	core "m31labs.dev/eusocia/dialect/core"
+	eusocia "github.com/odvcencio/eusocia"
+	core "github.com/odvcencio/eusocia/dialect/core"
 )
 
 var expectedKinds = []string{

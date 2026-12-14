@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/adapter/stdio"
-	"m31labs.dev/eusocia/internal/ast"
-	"m31labs.dev/eusocia/internal/parser"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/adapter/stdio"
+	"github.com/odvcencio/eusocia/internal/ast"
+	"github.com/odvcencio/eusocia/internal/parser"
 )
 
 // --- helpers ---------------------------------------------------------------

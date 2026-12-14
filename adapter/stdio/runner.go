@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 // Runner executes one pinned adapter binary per Run over NDJSON stdio.

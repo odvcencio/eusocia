@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 const testPlanHash = "plan1234567890abcdef"

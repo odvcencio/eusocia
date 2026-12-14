@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/odvcencio/gotreesitter"
-	"m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/grammar"
+	"github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/grammar"
 )
 
 func compileTestLanguage(t *testing.T) *gotreesitter.Language {

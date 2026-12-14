@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 // Handler is implemented by an out-of-process adapter binary. The host

@@ -11,7 +11,7 @@ import (
 	"os/exec"
 	"strings"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 // ErrSHA256Mismatch reports that a command on disk does not hash to the

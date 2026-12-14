@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"m31labs.dev/eusocia/grammar"
+	"github.com/odvcencio/eusocia/grammar"
 )
 
 func main() {

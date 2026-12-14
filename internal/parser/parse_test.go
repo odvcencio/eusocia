@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"m31labs.dev/eusocia"
+	"github.com/odvcencio/eusocia"
 )
 
 var exampleFixtures = []string{

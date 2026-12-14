@@ -8,9 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/dialect/core"
-	"m31labs.dev/eusocia/internal/ast"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/dialect/core"
+	"github.com/odvcencio/eusocia/internal/ast"
 )
 
 // Options controls compilation.

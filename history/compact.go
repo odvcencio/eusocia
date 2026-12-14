@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
+	eusocia "github.com/odvcencio/eusocia"
 )
 
 // CompactReport describes one Compact operation. BytesBefore/BytesAfter

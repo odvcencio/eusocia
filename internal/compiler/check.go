@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/internal/ast"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/ast"
 )
 
 // Compile statically compiles a parsed AST file to IR: it binds

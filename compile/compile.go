@@ -17,14 +17,14 @@ import (
 	"io"
 	"os"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/adapter/stdio"
-	"m31labs.dev/eusocia/internal/ast"
-	"m31labs.dev/eusocia/internal/compiler"
-	"m31labs.dev/eusocia/internal/explain"
-	"m31labs.dev/eusocia/internal/format"
-	"m31labs.dev/eusocia/internal/parser"
-	"m31labs.dev/eusocia/target/irjson"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/adapter/stdio"
+	"github.com/odvcencio/eusocia/internal/ast"
+	"github.com/odvcencio/eusocia/internal/compiler"
+	"github.com/odvcencio/eusocia/internal/explain"
+	"github.com/odvcencio/eusocia/internal/format"
+	"github.com/odvcencio/eusocia/internal/parser"
+	"github.com/odvcencio/eusocia/target/irjson"
 )
 
 // Options controls compilation.

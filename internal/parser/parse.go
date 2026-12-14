@@ -5,7 +5,7 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 
-	"m31labs.dev/eusocia"
+	"github.com/odvcencio/eusocia"
 )
 
 // MaxSourceBytes bounds the size of a single source input accepted by

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/target/irjson"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/target/irjson"
 )
 
 func examplePath(name string) string {

@@ -22,8 +22,8 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 
-	"m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/internal/parser"
+	"github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/parser"
 )
 
 // FormatSourceName is the synthetic file name used when parsing source

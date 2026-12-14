@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	eusocia "m31labs.dev/eusocia"
-	"m31labs.dev/eusocia/internal/explain"
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/explain"
 )
 
 func explainPtr[T any](v T) *T { return &v }
