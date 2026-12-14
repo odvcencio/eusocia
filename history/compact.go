@@ -297,7 +297,7 @@ func (d *durationAccumulator) count() int {
 // --- bucket accumulation ----------------------------------------------------
 
 type bucketKey struct {
-	planHash     string
+	planHash       string
 	envFingerprint string
 }
 

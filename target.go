@@ -64,10 +64,10 @@ type LowerOptions struct {
 // and Env lookups are host functions so secrets are never embedded in a
 // Plan or in IR.
 type Runtime struct {
-	WorkDir    string `json:"work_dir,omitempty"`
+	WorkDir    string                                        `json:"work_dir,omitempty"`
 	Secrets    func(context.Context, string) (string, error) `json:"-"`
-	Env        func(string) string `json:"-"`
-	HistoryDir string `json:"history_dir,omitempty"`
+	Env        func(string) string                           `json:"-"`
+	HistoryDir string                                        `json:"history_dir,omitempty"`
 }
 
 // Capabilities declares what a target honestly supports. A capability
@@ -93,12 +93,12 @@ type Capabilities struct {
 // micro-USD; CostMicros is retained as the shorter alias name used by
 // some contracts, in micro-USD.
 type Receipt struct {
-	RunID           string          `json:"run_id"`
-	TargetID        string          `json:"target_id"`
-	PlanHash        string          `json:"plan_hash"`
-	Succeeded       bool            `json:"succeeded"`
-	Outputs         map[string]Value `json:"outputs,omitempty"`
-	Diagnostic      *RunDiagnostic  `json:"diagnostic,omitempty"`
-	CostMicros      int64           `json:"cost_micros,omitempty"`
-	CostMicrosUSD   int64           `json:"cost_micros_usd,omitempty"`
+	RunID         string           `json:"run_id"`
+	TargetID      string           `json:"target_id"`
+	PlanHash      string           `json:"plan_hash"`
+	Succeeded     bool             `json:"succeeded"`
+	Outputs       map[string]Value `json:"outputs,omitempty"`
+	Diagnostic    *RunDiagnostic   `json:"diagnostic,omitempty"`
+	CostMicros    int64            `json:"cost_micros,omitempty"`
+	CostMicrosUSD int64            `json:"cost_micros_usd,omitempty"`
 }

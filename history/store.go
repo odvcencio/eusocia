@@ -63,10 +63,10 @@ func (s *Store) RootDir() string {
 // and sunset digest. RunNumber is monotonic per pipeline (see
 // eusocia.RunDiagnostic).
 type indexFile struct {
-	NextRunNumber    uint64                       `json:"next_run_number"`
-	SemanticPlanHash string                       `json:"semantic_plan_hash"`
-	SunsetDigest     string                       `json:"sunset_digest"`
-	Pipelines        map[string]*pipelineIndex    `json:"pipelines,omitempty"`
+	NextRunNumber    uint64                    `json:"next_run_number"`
+	SemanticPlanHash string                    `json:"semantic_plan_hash"`
+	SunsetDigest     string                    `json:"sunset_digest"`
+	Pipelines        map[string]*pipelineIndex `json:"pipelines,omitempty"`
 }
 
 type pipelineIndex struct {

@@ -41,19 +41,19 @@ func testEnv(fingerprint, target string) eusocia.EnvironmentSnapshot {
 func makeRun(label, pipeline string, env eusocia.EnvironmentSnapshot, start time.Time, totalMS int64, status string, cost int64, buildMS int64, buildStatus, testStatus string) eusocia.RunDiagnostic {
 	buildCost := cost / 2
 	return eusocia.RunDiagnostic{
-		RunID:             label,
-		PipelineID:        pipeline,
-		SourcePath:        "pipelines/" + pipeline + ".eus",
-		SourceDigest:      "sha256:source",
-		SemanticPlanHash:  testPlanHash,
-		ConfigVersion:     "1",
-		LifecycleStatus:   eusocia.LifecycleActive,
-		Environment:       env,
-		StartedAt:         start.UTC().Format(time.RFC3339),
-		FinishedAt:        start.UTC().Add(time.Duration(totalMS) * time.Millisecond).Format(time.RFC3339),
-		TotalDurationMS:   totalMS,
-		QueueDurationMS:   5,
-		Status:            status,
+		RunID:              label,
+		PipelineID:         pipeline,
+		SourcePath:         "pipelines/" + pipeline + ".eus",
+		SourceDigest:       "sha256:source",
+		SemanticPlanHash:   testPlanHash,
+		ConfigVersion:      "1",
+		LifecycleStatus:    eusocia.LifecycleActive,
+		Environment:        env,
+		StartedAt:          start.UTC().Format(time.RFC3339),
+		FinishedAt:         start.UTC().Add(time.Duration(totalMS) * time.Millisecond).Format(time.RFC3339),
+		TotalDurationMS:    totalMS,
+		QueueDurationMS:    5,
+		Status:             status,
 		TotalCostMicrosUSD: cost,
 		Steps: []eusocia.StepDiagnostic{
 			{NodeID: "build", Kind: "build", Attempt: 1, Status: buildStatus, DurationMS: buildMS, CostMicrosUSD: buildCost},
@@ -159,10 +159,10 @@ func TestCaptureEnvironmentFingerprint(t *testing.T) {
 	workDir := t.TempDir() // not a git checkout: git fields must stay empty
 
 	hostCases := []struct {
-		name        string
-		ci          string
-		ghActions   string
-		wantHost    string // "" means local/container per /.dockerenv
+		name      string
+		ci        string
+		ghActions string
+		wantHost  string // "" means local/container per /.dockerenv
 	}{
 		{name: "ci env", ci: "true", ghActions: "", wantHost: "ci"},
 		{name: "github actions env", ci: "", ghActions: "true", wantHost: "ci"},
@@ -210,10 +210,10 @@ func TestCaptureEnvironmentFingerprint(t *testing.T) {
 	}
 
 	variants := []struct {
-		name       string
-		target     string
-		adapters   map[string]string
-		wantSame   bool
+		name     string
+		target   string
+		adapters map[string]string
+		wantSame bool
 	}{
 		{name: "same inputs", target: "t1", adapters: map[string]string{"py": "1"}, wantSame: true},
 		{name: "different target", target: "t2", adapters: map[string]string{"py": "1"}, wantSame: false},
@@ -496,10 +496,10 @@ func TestCompactMultiRoundExactPercentiles(t *testing.T) {
 
 func TestCompactKeepPolicies(t *testing.T) {
 	cases := []struct {
-		name    string
-		policy  eusocia.RetentionPolicy
-		now     time.Time
-		want    []uint64
+		name   string
+		policy eusocia.RetentionPolicy
+		now    time.Time
+		want   []uint64
 	}{
 		{
 			name:   "newest two kept",
@@ -726,10 +726,10 @@ func TestSunsetCompressedPruneAndQuery(t *testing.T) {
 
 func TestSunsetArchiveModes(t *testing.T) {
 	cases := []struct {
-		name       string
-		mode       eusocia.ArchiveSourceMode
-		wantText   bool
-		wantGzip   bool
+		name     string
+		mode     eusocia.ArchiveSourceMode
+		wantText bool
+		wantGzip bool
 	}{
 		{name: "hash only", mode: eusocia.ArchiveHash, wantText: false, wantGzip: false},
 		{name: "compressed", mode: eusocia.ArchiveCompressed, wantText: false, wantGzip: true},

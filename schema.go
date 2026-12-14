@@ -8,31 +8,31 @@ type Schema struct {
 
 // TypeSpec describes a named type in a dialect schema.
 type TypeSpec struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description,omitempty"`
-	Fields      map[string]Type  `json:"fields,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Fields      map[string]Type `json:"fields,omitempty"`
 }
 
 // KindSpec describes one node kind: its attributes, children, ports,
 // effects, and which generic controls it supports.
 type KindSpec struct {
-	Description   string                 `json:"description,omitempty"`
-	RequiresLabel bool                   `json:"requires_label"`
-	Attributes    map[string]AttrSpec    `json:"attributes,omitempty"`
-	Children      map[string]ChildSpec   `json:"children,omitempty"`
-	Inputs        []PortSpec             `json:"inputs,omitempty"`
-	Outputs       []PortSpec             `json:"outputs,omitempty"`
-	Effects       []Effect               `json:"effects,omitempty"`
-	Controls      ControlSet             `json:"controls"`
+	Description   string               `json:"description,omitempty"`
+	RequiresLabel bool                 `json:"requires_label"`
+	Attributes    map[string]AttrSpec  `json:"attributes,omitempty"`
+	Children      map[string]ChildSpec `json:"children,omitempty"`
+	Inputs        []PortSpec           `json:"inputs,omitempty"`
+	Outputs       []PortSpec           `json:"outputs,omitempty"`
+	Effects       []Effect             `json:"effects,omitempty"`
+	Controls      ControlSet           `json:"controls"`
 }
 
 // AttrSpec describes one node attribute.
 type AttrSpec struct {
-	Type        Type    `json:"type"`
-	Required    bool    `json:"required"`
-	Default     *Value  `json:"default,omitempty"`
-	Description string  `json:"description,omitempty"`
-	Deprecated  string  `json:"deprecated,omitempty"`
+	Type        Type   `json:"type"`
+	Required    bool   `json:"required"`
+	Default     *Value `json:"default,omitempty"`
+	Description string `json:"description,omitempty"`
+	Deprecated  string `json:"deprecated,omitempty"`
 }
 
 // ChildSpec constrains how many child nodes of a kind may appear.

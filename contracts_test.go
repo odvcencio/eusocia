@@ -267,8 +267,8 @@ func TestContractsSemanticHashNilAndNoMutation(t *testing.T) {
 
 func TestContractsParseMoneyUSD(t *testing.T) {
 	tests := []struct {
-		name      string
-		input     string
+		name       string
+		input      string
 		wantMicros int64
 		wantString string
 	}{
@@ -528,10 +528,10 @@ func contractsJSONRoundTrip[T any](t *testing.T, in T) {
 
 func contractsSampleRollup() RollupSummary {
 	return RollupSummary{
-		PipelineID:         "release",
-		SemanticPlanHash:   "abc123",
-		ConfigVersion:      "2",
-		EnvFingerprint:     "env1",
+		PipelineID:       "release",
+		SemanticPlanHash: "abc123",
+		ConfigVersion:    "2",
+		EnvFingerprint:   "env1",
 		Environment: EnvironmentSnapshot{
 			Target:          "eusocia-native",
 			HostClass:       "ci",
@@ -685,7 +685,7 @@ func TestContractsJSONRoundTrip(t *testing.T) {
 							Attempt:       2,
 							Status:        "ok",
 							StartedAt:     "2026-01-03T00:00:31Z",
-							FinishedAt:      "2026-01-03T00:00:59Z",
+							FinishedAt:    "2026-01-03T00:00:59Z",
 							DurationMS:    28000,
 							QueueMS:       50,
 							CacheHit:      false,

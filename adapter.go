@@ -16,9 +16,9 @@ const (
 
 // Adapter result statuses.
 const (
-	AdapterStatusOK            = "ok"
-	AdapterStatusDomainFailed  = "domain_failed"
-	AdapterStatusInfraError    = "infra_error"
+	AdapterStatusOK           = "ok"
+	AdapterStatusDomainFailed = "domain_failed"
+	AdapterStatusInfraError   = "infra_error"
 )
 
 // AdapterManifest is a static adapter.schema.json manifest describing the
@@ -36,13 +36,13 @@ type AdapterManifest struct {
 
 // AdapterKindManifest describes one kind implemented by an adapter.
 type AdapterKindManifest struct {
-	Name           string                            `json:"name"`
-	Description    string                            `json:"description,omitempty"`
-	RequiresLabel  bool                              `json:"requires_label"`
-	Attributes     map[string]AdapterAttrManifest    `json:"attributes,omitempty"`
-	Inputs         []AdapterPortManifest             `json:"inputs,omitempty"`
-	Outputs        []AdapterPortManifest             `json:"outputs,omitempty"`
-	Effects        []Effect                          `json:"effects,omitempty"`
+	Name          string                         `json:"name"`
+	Description   string                         `json:"description,omitempty"`
+	RequiresLabel bool                           `json:"requires_label"`
+	Attributes    map[string]AdapterAttrManifest `json:"attributes,omitempty"`
+	Inputs        []AdapterPortManifest          `json:"inputs,omitempty"`
+	Outputs       []AdapterPortManifest          `json:"outputs,omitempty"`
+	Effects       []Effect                       `json:"effects,omitempty"`
 }
 
 // AdapterAttrManifest describes one adapter kind attribute. Type is the
@@ -64,8 +64,8 @@ type AdapterPortManifest struct {
 // AdapterLockfile pins adapter commands by digest (eusocia.adapters.lock),
 // so execution uses exactly the verified adapter binaries.
 type AdapterLockfile struct {
-	Version  string              `json:"version"`
-	Adapters []AdapterLockEntry  `json:"adapters,omitempty"`
+	Version  string             `json:"version"`
+	Adapters []AdapterLockEntry `json:"adapters,omitempty"`
 }
 
 // AdapterLockEntry pins one adapter command.

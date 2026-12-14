@@ -131,27 +131,27 @@ func TestExampleFixturesParse(t *testing.T) {
 func TestFeatureSnippetsParse(t *testing.T) {
 	lang, _ := mustCompile(t)
 	snippets := map[string]string{
-		"defaults without kind":       `defaults { retries = 2 }`,
-		"defaults string kind":        `defaults "worker" { retries = 2 }`,
-		"defaults identifier kind":    `defaults worker { retries = 2 }`,
-		"after multiple top level":    `after a, b`,
-		"after multiple in block":     "stage \"x\" {\n  after a, b\n}",
-		"retry bare":                  "stage \"x\" {\n  retry 2\n}",
-		"retry with backoff":          "stage \"x\" {\n  retry 2 backoff 5s\n}",
-		"retry with fallback":         "stage \"x\" {\n  retry 2 backoff 5s fallback model(\"backup\")\n}",
-		"comparisons":                 `value = a < 1 || b <= 2 && c >= 3 && d != 4`,
-		"equality and unary not":      `value = !(a == b)`,
-		"kebab identifier":            "stage \"x\" {\n  task = exec-mode\n}",
-		"for loop":                    "for repo in repos {\n  working_dir = repo\n}",
-		"loop until":                  "loop \"x\" {\n  retry 1\n} until state.ok",
-		"pipe fan out":                `argv = rust.cargo |> py.uv |> [bun.run, verify] |> join`,
-		"duration money and decimal":  "stage \"x\" {\n  timeout = 30m\n  budget = $0.50\n  score = 0.95\n}",
-		"multiline and raw command":   "stage \"x\" {\n  command = `go test ./...`\n  notes = \"\"\"hello\nworld\"\"\"\n}",
-		"lifecycle retention":         "lifecycle {\n  version = \"2026.12\"\n  retention {\n    keep_detailed_runs = 20\n  }\n}",
-		"scatter named arguments":     "scatter \"fanout\"(max = 8, from = scope.slices) {\n  stage \"s\" {}\n}",
-		"param fn and template":       "param owner: string = \"m31labs\"\nfn ready(repo: string) -> bool = repo != \"\"\ntemplate each(repo: string) {\n  stage \"audit\" {}\n}",
-		"use declarations":            "use rust\nuse py\nuse bun",
-		"comment forms":               "# hash comment\n// slash comment\nstage \"x\" {}",
+		"defaults without kind":      `defaults { retries = 2 }`,
+		"defaults string kind":       `defaults "worker" { retries = 2 }`,
+		"defaults identifier kind":   `defaults worker { retries = 2 }`,
+		"after multiple top level":   `after a, b`,
+		"after multiple in block":    "stage \"x\" {\n  after a, b\n}",
+		"retry bare":                 "stage \"x\" {\n  retry 2\n}",
+		"retry with backoff":         "stage \"x\" {\n  retry 2 backoff 5s\n}",
+		"retry with fallback":        "stage \"x\" {\n  retry 2 backoff 5s fallback model(\"backup\")\n}",
+		"comparisons":                `value = a < 1 || b <= 2 && c >= 3 && d != 4`,
+		"equality and unary not":     `value = !(a == b)`,
+		"kebab identifier":           "stage \"x\" {\n  task = exec-mode\n}",
+		"for loop":                   "for repo in repos {\n  working_dir = repo\n}",
+		"loop until":                 "loop \"x\" {\n  retry 1\n} until state.ok",
+		"pipe fan out":               `argv = rust.cargo |> py.uv |> [bun.run, verify] |> join`,
+		"duration money and decimal": "stage \"x\" {\n  timeout = 30m\n  budget = $0.50\n  score = 0.95\n}",
+		"multiline and raw command":  "stage \"x\" {\n  command = `go test ./...`\n  notes = \"\"\"hello\nworld\"\"\"\n}",
+		"lifecycle retention":        "lifecycle {\n  version = \"2026.12\"\n  retention {\n    keep_detailed_runs = 20\n  }\n}",
+		"scatter named arguments":    "scatter \"fanout\"(max = 8, from = scope.slices) {\n  stage \"s\" {}\n}",
+		"param fn and template":      "param owner: string = \"m31labs\"\nfn ready(repo: string) -> bool = repo != \"\"\ntemplate each(repo: string) {\n  stage \"audit\" {}\n}",
+		"use declarations":           "use rust\nuse py\nuse bun",
+		"comment forms":              "# hash comment\n// slash comment\nstage \"x\" {}",
 	}
 	for label, src := range snippets {
 		t.Run(label, func(t *testing.T) {
@@ -163,9 +163,9 @@ func TestFeatureSnippetsParse(t *testing.T) {
 func TestNegativeSyntax(t *testing.T) {
 	lang, _ := mustCompile(t)
 	cases := map[string]string{
-		"unclosed brace":         "swarm \"x\" {\n  stage \"y\" {\n",
-		"unclosed top brace":     `swarm "x" {`,
-		"missing attribute RHS":  "stage \"x\" {\n  model =\n}",
+		"unclosed brace":               "swarm \"x\" {\n  stage \"y\" {\n",
+		"unclosed top brace":           `swarm "x" {`,
+		"missing attribute RHS":        "stage \"x\" {\n  model =\n}",
 		"missing attribute RHS at EOF": `model =`,
 	}
 	for label, src := range cases {

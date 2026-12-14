@@ -41,10 +41,10 @@ const ArchiveSourceFull = ArchiveFull
 // RetentionPolicy controls how long detailed run records are kept before
 // they are folded into rollups, and how source is archived at sunset.
 type RetentionPolicy struct {
-	KeepDetailedRuns  int               `json:"keep_detailed_runs"`
-	KeepDetailedFor   time.Duration     `json:"keep_detailed_for"`
-	RollupBy          string            `json:"rollup_by"`
-	ArchiveSource     ArchiveSourceMode `json:"archive_source"`
+	KeepDetailedRuns int               `json:"keep_detailed_runs"`
+	KeepDetailedFor  time.Duration     `json:"keep_detailed_for"`
+	RollupBy         string            `json:"rollup_by"`
+	ArchiveSource    ArchiveSourceMode `json:"archive_source"`
 }
 
 // LifecycleConfig is the first-class lifecycle/retention configuration of
@@ -105,23 +105,23 @@ type StepDiagnostic struct {
 // RunDiagnostic is one recorded pipeline run. RunNumber is monotonic per
 // pipeline and costs are exact micro-USD.
 type RunDiagnostic struct {
-	RunID             string             `json:"run_id"`
-	RunNumber         uint64             `json:"run_number"`
-	PipelineID        string             `json:"pipeline_id"`
-	SourcePath        string             `json:"source_path"`
-	SourceDigest      string             `json:"source_digest"`
-	SemanticPlanHash  string             `json:"semantic_plan_hash"`
-	ConfigVersion     string             `json:"config_version"`
-	LifecycleStatus   LifecycleStatus    `json:"lifecycle_status"`
-	Environment       EnvironmentSnapshot `json:"environment"`
-	StartedAt         string             `json:"started_at"`
-	FinishedAt        string             `json:"finished_at"`
-	TotalDurationMS   int64              `json:"total_duration_ms"`
-	QueueDurationMS   int64              `json:"queue_duration_ms"`
-	Status            string             `json:"status"`
-	TotalCostMicrosUSD int64             `json:"total_cost_micros_usd"`
-	Steps             []StepDiagnostic   `json:"steps,omitempty"`
-	Tags              map[string]string  `json:"tags,omitempty"`
+	RunID              string              `json:"run_id"`
+	RunNumber          uint64              `json:"run_number"`
+	PipelineID         string              `json:"pipeline_id"`
+	SourcePath         string              `json:"source_path"`
+	SourceDigest       string              `json:"source_digest"`
+	SemanticPlanHash   string              `json:"semantic_plan_hash"`
+	ConfigVersion      string              `json:"config_version"`
+	LifecycleStatus    LifecycleStatus     `json:"lifecycle_status"`
+	Environment        EnvironmentSnapshot `json:"environment"`
+	StartedAt          string              `json:"started_at"`
+	FinishedAt         string              `json:"finished_at"`
+	TotalDurationMS    int64               `json:"total_duration_ms"`
+	QueueDurationMS    int64               `json:"queue_duration_ms"`
+	Status             string              `json:"status"`
+	TotalCostMicrosUSD int64               `json:"total_cost_micros_usd"`
+	Steps              []StepDiagnostic    `json:"steps,omitempty"`
+	Tags               map[string]string   `json:"tags,omitempty"`
 }
 
 // DurationStats summarizes durations in milliseconds. MeanMS is the only
@@ -138,49 +138,49 @@ type DurationStats struct {
 
 // StepRollup aggregates diagnostics for one step kind.
 type StepRollup struct {
-	Kind           string        `json:"kind"`
-	Count          int           `json:"count"`
-	PassCount      int           `json:"pass_count"`
-	FailCount      int           `json:"fail_count"`
-	Duration       DurationStats `json:"duration"`
-	CostMicrosUSD  int64         `json:"cost_micros_usd"`
+	Kind          string        `json:"kind"`
+	Count         int           `json:"count"`
+	PassCount     int           `json:"pass_count"`
+	FailCount     int           `json:"fail_count"`
+	Duration      DurationStats `json:"duration"`
+	CostMicrosUSD int64         `json:"cost_micros_usd"`
 }
 
 // RollupSummary is a compacted bucket of runs sharing a semantic plan
 // hash, configuration version, and environment fingerprint.
 type RollupSummary struct {
-	PipelineID           string                  `json:"pipeline_id"`
-	SemanticPlanHash     string                  `json:"semantic_plan_hash"`
-	ConfigVersion        string                  `json:"config_version"`
-	EnvFingerprint       string                  `json:"env_fingerprint"`
-	Environment          EnvironmentSnapshot     `json:"environment"`
-	RunCount             int                     `json:"run_count"`
-	SuccessCount         int                     `json:"success_count"`
-	DomainFailCount      int                     `json:"domain_fail_count"`
-	InfraFailCount       int                     `json:"infra_fail_count"`
-	CanceledCount        int                     `json:"canceled_count"`
-	FirstRunAt           string                  `json:"first_run_at"`
-	LastRunAt            string                  `json:"last_run_at"`
-	TotalDuration        DurationStats           `json:"total_duration"`
-	TotalCostMicrosUSD   int64                   `json:"total_cost_micros_usd"`
-	Steps                map[string]StepRollup   `json:"steps,omitempty"`
-	FoldedRunIDsDigest   string                  `json:"folded_run_ids_digest"`
+	PipelineID         string                `json:"pipeline_id"`
+	SemanticPlanHash   string                `json:"semantic_plan_hash"`
+	ConfigVersion      string                `json:"config_version"`
+	EnvFingerprint     string                `json:"env_fingerprint"`
+	Environment        EnvironmentSnapshot   `json:"environment"`
+	RunCount           int                   `json:"run_count"`
+	SuccessCount       int                   `json:"success_count"`
+	DomainFailCount    int                   `json:"domain_fail_count"`
+	InfraFailCount     int                   `json:"infra_fail_count"`
+	CanceledCount      int                   `json:"canceled_count"`
+	FirstRunAt         string                `json:"first_run_at"`
+	LastRunAt          string                `json:"last_run_at"`
+	TotalDuration      DurationStats         `json:"total_duration"`
+	TotalCostMicrosUSD int64                 `json:"total_cost_micros_usd"`
+	Steps              map[string]StepRollup `json:"steps,omitempty"`
+	FoldedRunIDsDigest string                `json:"folded_run_ids_digest"`
 }
 
 // SunsetRecord is the queryable tombstone left when a configuration is
 // retired, preserving its rollup history and (per ArchiveMode) its source.
 type SunsetRecord struct {
-	PipelineID          string            `json:"pipeline_id"`
-	SourcePath          string            `json:"source_path"`
-	ConfigVersion       string            `json:"config_version"`
-	SourceDigest        string            `json:"source_digest"`
-	SemanticPlanHash    string            `json:"semantic_plan_hash"`
-	SunsetAt            string            `json:"sunset_at"`
-	Reason              string            `json:"reason"`
-	ReplacedBy          string            `json:"replaced_by,omitempty"`
-	ArchiveMode         ArchiveSourceMode `json:"archive_mode"`
-	SourceGzipBase64    string            `json:"source_gzip_base64,omitempty"`
-	SourceText          string            `json:"source_text,omitempty"`
-	TotalRuns           int               `json:"total_runs"`
-	Rollups             []RollupSummary   `json:"rollups,omitempty"`
+	PipelineID       string            `json:"pipeline_id"`
+	SourcePath       string            `json:"source_path"`
+	ConfigVersion    string            `json:"config_version"`
+	SourceDigest     string            `json:"source_digest"`
+	SemanticPlanHash string            `json:"semantic_plan_hash"`
+	SunsetAt         string            `json:"sunset_at"`
+	Reason           string            `json:"reason"`
+	ReplacedBy       string            `json:"replaced_by,omitempty"`
+	ArchiveMode      ArchiveSourceMode `json:"archive_mode"`
+	SourceGzipBase64 string            `json:"source_gzip_base64,omitempty"`
+	SourceText       string            `json:"source_text,omitempty"`
+	TotalRuns        int               `json:"total_runs"`
+	Rollups          []RollupSummary   `json:"rollups,omitempty"`
 }

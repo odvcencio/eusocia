@@ -36,10 +36,10 @@ type SunsetOptions struct {
 // plus the source file size when it was pruned; the sunset tombstone
 // itself is retained history and is not subtracted.
 type SunsetReport struct {
-	Record        eusocia.SunsetRecord
-	RunsFolded    int
+	Record         eusocia.SunsetRecord
+	RunsFolded     int
 	BytesReclaimed int64
-	SourcePruned  bool
+	SourcePruned   bool
 }
 
 // rollupSamples holds exact samples for one rollup inside a sunset
@@ -203,16 +203,16 @@ func (s *Store) Sunset(opts SunsetOptions) (SunsetReport, error) {
 	}
 
 	record := eusocia.SunsetRecord{
-		PipelineID:       opts.PipelineID,
-		SourcePath:       opts.SourcePath,
-		ConfigVersion:    configVersion,
-		SourceDigest:     sourceDigest,
-		SunsetAt:         sunsetAt,
-		Reason:           opts.Reason,
-		ReplacedBy:       opts.ReplacedBy,
-		ArchiveMode:      mode,
-		TotalRuns:        totalRuns,
-		Rollups:          rollups,
+		PipelineID:    opts.PipelineID,
+		SourcePath:    opts.SourcePath,
+		ConfigVersion: configVersion,
+		SourceDigest:  sourceDigest,
+		SunsetAt:      sunsetAt,
+		Reason:        opts.Reason,
+		ReplacedBy:    opts.ReplacedBy,
+		ArchiveMode:   mode,
+		TotalRuns:     totalRuns,
+		Rollups:       rollups,
 	}
 	if sourceRead {
 		switch mode {

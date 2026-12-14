@@ -33,9 +33,9 @@ type EdgeKind string
 // Edge kinds.
 const (
 	EdgeRequiresSuccess EdgeKind = "requires_success"
-	EdgeData             EdgeKind = "data"
-	EdgePipe             EdgeKind = "pipe"
-	EdgeConditional      EdgeKind = "conditional"
+	EdgeData            EdgeKind = "data"
+	EdgePipe            EdgeKind = "pipe"
+	EdgeConditional     EdgeKind = "conditional"
 )
 
 // DialectRef identifies a dialect and its version.
@@ -73,13 +73,13 @@ type Metadata struct {
 // IR is the one typed eusocia intermediate representation that every
 // dialect and target compiles to and from.
 type IR struct {
-	Version   string          `json:"version"`
-	Dialects  []DialectRef    `json:"dialects,omitempty"`
-	Inputs    []Parameter     `json:"inputs,omitempty"`
-	Root      Region          `json:"root"`
+	Version   string           `json:"version"`
+	Dialects  []DialectRef     `json:"dialects,omitempty"`
+	Inputs    []Parameter      `json:"inputs,omitempty"`
+	Root      Region           `json:"root"`
 	Lifecycle *LifecycleConfig `json:"lifecycle,omitempty"`
 	Telemetry *TelemetryConfig `json:"telemetry,omitempty"`
-	Metadata  Metadata        `json:"metadata"`
+	Metadata  Metadata         `json:"metadata"`
 }
 
 // Region is a graph, stage, parallel, group, matrix, scatter, race, or
@@ -87,19 +87,19 @@ type IR struct {
 // bounds scatter/loop cardinality, and Seed/Yield/ExitCond carry loop and
 // reduction expressions.
 type Region struct {
-	ID        string    `json:"id"`
-	Kind      RegionKind `json:"kind"`
-	Label     string    `json:"label,omitempty"`
-	Nodes     []Node    `json:"nodes,omitempty"`
-	Edges     []Edge    `json:"edges,omitempty"`
-	Children  []Region  `json:"children,omitempty"`
-	Controls  Controls  `json:"controls"`
-	Exports   []Output  `json:"exports,omitempty"`
-	Collection *Expr    `json:"collection,omitempty"`
-	MaxBound  int       `json:"max_bound,omitempty"`
-	Seed      *Expr     `json:"seed,omitempty"`
-	Yield     *Expr     `json:"yield,omitempty"`
-	ExitCond  *Expr     `json:"exit_cond,omitempty"`
+	ID         string     `json:"id"`
+	Kind       RegionKind `json:"kind"`
+	Label      string     `json:"label,omitempty"`
+	Nodes      []Node     `json:"nodes,omitempty"`
+	Edges      []Edge     `json:"edges,omitempty"`
+	Children   []Region   `json:"children,omitempty"`
+	Controls   Controls   `json:"controls"`
+	Exports    []Output   `json:"exports,omitempty"`
+	Collection *Expr      `json:"collection,omitempty"`
+	MaxBound   int        `json:"max_bound,omitempty"`
+	Seed       *Expr      `json:"seed,omitempty"`
+	Yield      *Expr      `json:"yield,omitempty"`
+	ExitCond   *Expr      `json:"exit_cond,omitempty"`
 }
 
 // Node is one typed invocation in a Region.
@@ -172,9 +172,9 @@ type Controls struct {
 // after the first attempt, InitialBackoff is the first delay, and
 // Fallback optionally invokes another kind instead.
 type RetryPolicy struct {
-	AdditionalAttempts uint32     `json:"additional_attempts"`
+	AdditionalAttempts uint32        `json:"additional_attempts"`
 	InitialBackoff     time.Duration `json:"initial_backoff"`
-	Fallback           *Invocation `json:"fallback,omitempty"`
+	Fallback           *Invocation   `json:"fallback,omitempty"`
 }
 
 // CachePolicy describes cache key expressions and cached paths.

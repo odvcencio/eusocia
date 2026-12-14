@@ -13,35 +13,35 @@ type TypeKind string
 
 // Type kinds.
 const (
-	TypeBool      TypeKind = "bool"
-	TypeInt       TypeKind = "int"
-	TypeDecimal   TypeKind = "decimal"
-	TypeString    TypeKind = "string"
-	TypeBytes     TypeKind = "bytes"
-	TypeDuration  TypeKind = "duration"
-	TypeMoney     TypeKind = "money"
-	TypePath      TypeKind = "path"
-	TypeCommand   TypeKind = "command"
-	TypeList      TypeKind = "list"
-	TypeMap       TypeKind = "map"
-	TypeRecord    TypeKind = "record"
-	TypeOption    TypeKind = "option"
-	TypeResult    TypeKind = "result"
-	TypeArtifact  TypeKind = "artifact"
-	TypeEvidence  TypeKind = "evidence"
-	TypeSecret    TypeKind = "secret"
-	TypeEnv       TypeKind = "env"
-	TypeSnapshot  TypeKind = "snapshot"
-	TypeNominal   TypeKind = "nominal"
+	TypeBool     TypeKind = "bool"
+	TypeInt      TypeKind = "int"
+	TypeDecimal  TypeKind = "decimal"
+	TypeString   TypeKind = "string"
+	TypeBytes    TypeKind = "bytes"
+	TypeDuration TypeKind = "duration"
+	TypeMoney    TypeKind = "money"
+	TypePath     TypeKind = "path"
+	TypeCommand  TypeKind = "command"
+	TypeList     TypeKind = "list"
+	TypeMap      TypeKind = "map"
+	TypeRecord   TypeKind = "record"
+	TypeOption   TypeKind = "option"
+	TypeResult   TypeKind = "result"
+	TypeArtifact TypeKind = "artifact"
+	TypeEvidence TypeKind = "evidence"
+	TypeSecret   TypeKind = "secret"
+	TypeEnv      TypeKind = "env"
+	TypeSnapshot TypeKind = "snapshot"
+	TypeNominal  TypeKind = "nominal"
 )
 
 // Type is a typed value descriptor in the IR and in dialect schemas.
 type Type struct {
-	Kind   TypeKind           `json:"kind"`
-	Name   string             `json:"name,omitempty"`
-	Elem   *Type              `json:"elem,omitempty"`
-	Error  *Type              `json:"error,omitempty"`
-	Fields map[string]Type    `json:"fields,omitempty"`
+	Kind   TypeKind        `json:"kind"`
+	Name   string          `json:"name,omitempty"`
+	Elem   *Type           `json:"elem,omitempty"`
+	Error  *Type           `json:"error,omitempty"`
+	Fields map[string]Type `json:"fields,omitempty"`
 }
 
 // Money is an exact amount of money in micro-units of its currency.
@@ -197,21 +197,21 @@ const (
 // exact micro-units; durations are time.Duration values. No float64 is
 // used for money or decimal values.
 type Value struct {
-	Kind        ValueKind         `json:"kind"`
-	Bool        bool              `json:"bool,omitempty"`
-	Int         int64             `json:"int,omitempty"`
-	Decimal     string            `json:"decimal,omitempty"`
-	String      string            `json:"string,omitempty"`
-	Bytes       int64             `json:"bytes,omitempty"`
-	Duration    time.Duration     `json:"duration,omitempty"`
-	Money       Money             `json:"money,omitempty"`
-	Path        string            `json:"path,omitempty"`
-	Command     string            `json:"command,omitempty"`
-	List        []Value           `json:"list,omitempty"`
-	Map         map[string]Value  `json:"map,omitempty"`
-	SecretRef   string            `json:"secret_ref,omitempty"`
-	EnvRef      string            `json:"env_ref,omitempty"`
-	ArtifactRef string            `json:"artifact_ref,omitempty"`
+	Kind        ValueKind        `json:"kind"`
+	Bool        bool             `json:"bool,omitempty"`
+	Int         int64            `json:"int,omitempty"`
+	Decimal     string           `json:"decimal,omitempty"`
+	String      string           `json:"string,omitempty"`
+	Bytes       int64            `json:"bytes,omitempty"`
+	Duration    time.Duration    `json:"duration,omitempty"`
+	Money       Money            `json:"money,omitempty"`
+	Path        string           `json:"path,omitempty"`
+	Command     string           `json:"command,omitempty"`
+	List        []Value          `json:"list,omitempty"`
+	Map         map[string]Value `json:"map,omitempty"`
+	SecretRef   string           `json:"secret_ref,omitempty"`
+	EnvRef      string           `json:"env_ref,omitempty"`
+	ArtifactRef string           `json:"artifact_ref,omitempty"`
 }
 
 // MarshalJSON emits only the field selected by Kind, keeping the tagged
@@ -424,15 +424,15 @@ const (
 // Expr is an IR expression: a literal, identifier or port reference, a
 // call, a binary (or unary, via Left only) operation, a list, or a record.
 type Expr struct {
-	Kind    string            `json:"kind"`
-	Literal *Value            `json:"literal,omitempty"`
-	Ident   string            `json:"ident,omitempty"`
-	Port    string            `json:"port,omitempty"`
-	Callee  string            `json:"callee,omitempty"`
-	Args    []Expr            `json:"args,omitempty"`
-	Op      string            `json:"op,omitempty"`
-	Left    *Expr             `json:"left,omitempty"`
-	Right   *Expr             `json:"right,omitempty"`
-	List    []Expr            `json:"list,omitempty"`
-	Record  map[string]Expr   `json:"record,omitempty"`
+	Kind    string          `json:"kind"`
+	Literal *Value          `json:"literal,omitempty"`
+	Ident   string          `json:"ident,omitempty"`
+	Port    string          `json:"port,omitempty"`
+	Callee  string          `json:"callee,omitempty"`
+	Args    []Expr          `json:"args,omitempty"`
+	Op      string          `json:"op,omitempty"`
+	Left    *Expr           `json:"left,omitempty"`
+	Right   *Expr           `json:"right,omitempty"`
+	List    []Expr          `json:"list,omitempty"`
+	Record  map[string]Expr `json:"record,omitempty"`
 }

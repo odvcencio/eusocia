@@ -29,7 +29,7 @@ func identExpr(name string) eusocia.Expr {
 
 func fullControls() eusocia.Controls {
 	return eusocia.Controls{
-		Timeout:     ptr(30 * time.Second),
+		Timeout: ptr(30 * time.Second),
 		Retry: &eusocia.RetryPolicy{
 			AdditionalAttempts: 2,
 			InitialBackoff:     250 * time.Millisecond,
@@ -52,9 +52,9 @@ func fullControls() eusocia.Controls {
 
 func stageRegion(id string) eusocia.Region {
 	return eusocia.Region{
-		ID:      id,
-		Kind:    eusocia.RegionStage,
-		Label:   id,
+		ID:       id,
+		Kind:     eusocia.RegionStage,
+		Label:    id,
 		Controls: fullControls(),
 		Nodes: []eusocia.Node{
 			{
@@ -152,10 +152,10 @@ func representativeIR() *eusocia.IR {
 			Children: []eusocia.Region{
 				stageRegion("stage"),
 				{
-					ID:         "scatter",
-					Kind:       eusocia.RegionScatter,
-					Label:      "fan-out",
-					Controls:   fullControls(),
+					ID:       "scatter",
+					Kind:     eusocia.RegionScatter,
+					Label:    "fan-out",
+					Controls: fullControls(),
 					Collection: ptr(eusocia.Expr{Kind: eusocia.ExprList, List: []eusocia.Expr{
 						literalExpr(eusocia.Value{Kind: eusocia.ValueString, String: "a"}),
 						literalExpr(eusocia.Value{Kind: eusocia.ValueString, String: "b"}),

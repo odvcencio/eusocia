@@ -100,9 +100,9 @@ func TestParseExampleFixturesClean(t *testing.T) {
 
 func TestParseBrokenSyntaxReportsError(t *testing.T) {
 	cases := map[string]string{
-		"garbage tokens":      "stage \"x\" {\n  model = = \n}\n",
-		"unexpected closing":  "stage \"x\" {}\n}\n",
-		"stray punctuation":   "swarm \"x\" {\n  @@@ \n}\n",
+		"garbage tokens":        "stage \"x\" {\n  model = = \n}\n",
+		"unexpected closing":    "stage \"x\" {}\n}\n",
+		"stray punctuation":     "swarm \"x\" {\n  @@@ \n}\n",
 		"missing attribute rhs": "stage \"x\" {\n  model =\n}\n",
 	}
 	for label, src := range cases {
@@ -166,9 +166,9 @@ func TestParseMissingNodeDiagnostic(t *testing.T) {
 
 func TestParseErrorNodeDiagnostic(t *testing.T) {
 	cases := map[string]string{
-		"double equals":  "stage \"x\" {\n  model = = \n}\n",
-		"stray tokens":   "swarm \"x\" {\n  @@@ \n}\n",
-		"extra closing":  "stage \"x\" {}\n}\n",
+		"double equals": "stage \"x\" {\n  model = = \n}\n",
+		"stray tokens":  "swarm \"x\" {\n  @@@ \n}\n",
+		"extra closing": "stage \"x\" {}\n}\n",
 	}
 	sawErrorNode := false
 	for label, src := range cases {
