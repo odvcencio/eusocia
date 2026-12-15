@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +25,7 @@ import (
 	"github.com/odvcencio/eusocia/adapter/stdio"
 	"github.com/odvcencio/eusocia/cache"
 	"github.com/odvcencio/eusocia/compile"
+	"github.com/odvcencio/eusocia/examples"
 	"github.com/odvcencio/eusocia/history"
 	"github.com/odvcencio/eusocia/target/local"
 )
@@ -50,6 +52,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	switch args[0] {
+	case "version", "--version", "-v":
+		if len(args) != 1 {
+			return usageError(stderr, "version", fmt.Errorf("expected no arguments"))
+		}
+		fmt.Fprintln(stdout, "eusocia v"+eusocia.Version)
+		return exitOK
+	case "init":
+		return cmdInit(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return exitOK
@@ -98,6 +108,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: eusocia <command> [options] [file]
 
 Commands:
+  version                                   Print the release version
+  init [file.eus]                           Create a starter (default pipeline.eus)
   parse [--format sexpr|json] <file.eus>
   check [--allow-sunset] [--target NAME] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
   fmt [--check|-w] <file.eus>
@@ -122,6 +134,38 @@ Commands:
   cache gc [--dir DIR] [--max-age DUR]
   sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
 `)
+}
+
+func cmdInit(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, nil)
+	if err != nil {
+		return usageError(stderr, "init", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	path := "pipeline.eus"
+	if len(pf.positionals) > 1 {
+		return usageError(stderr, "init", fmt.Errorf("expected at most one path"))
+	}
+	if len(pf.positionals) == 1 {
+		path = pf.positionals[0]
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return failError(stderr, "init", err)
+	}
+	_, writeErr := io.WriteString(f, examples.Starter)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return failError(stderr, "init", writeErr)
+	}
+	if closeErr != nil {
+		return failError(stderr, "init", closeErr)
+	}
+	fmt.Fprintf(stdout, "Created %s\n", path)
+	return exitOK
 }
 
 // --- flag parsing ---------------------------------------------------------
@@ -1433,6 +1477,17 @@ func cmdSunset(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+// The compiler resolves declared overrides into typed IR inputs. Passing
+// the original strings to the executor would overwrite those values.
+// Only undeclared variables still need a separate binding at run time.
+func runtimeBindings(ir *eusocia.IR, params map[string]eusocia.Value) map[string]eusocia.Value {
+	extra := maps.Clone(params)
+	for _, input := range ir.Inputs {
+		delete(extra, input.Name)
+	}
+	return extra
+}
+
 // --- run ------------------------------------------------------------------
 
 func cmdRun(args []string, stdout, stderr io.Writer) int {
@@ -1483,7 +1538,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 
 	tgt := local.NewTarget()
-	plan, lowerDiags := tgt.Lower(ir, eusocia.LowerOptions{Params: copts.Params})
+	plan, lowerDiags := tgt.Lower(ir, eusocia.LowerOptions{Params: runtimeBindings(ir, copts.Params)})
 	if eusocia.HasErrors(lowerDiags) {
 		printDiagnostics(stderr, lowerDiags)
 		return exitError

@@ -5,6 +5,8 @@
 
 (string) @string
 (multiline_string) @string
+(raw_multiline_string) @string
+(raw_heredoc) @string.special
 (raw_command) @string.special
 
 (integer) @number
@@ -32,7 +34,7 @@
 (template_decl name: (identifier) @function)
 (use_decl source: (qualified_name) @module)
 
-(attribute_tail) @operator
+(ident_or_attr_stmt head: (qualified_name) @property (attribute_tail))
 (named_argument name: (identifier) @property)
 
 "use" @keyword
@@ -43,6 +45,7 @@
 "template" @keyword
 "fn" @keyword
 "for" @keyword
+"for_each" @keyword
 "in" @keyword
 "as" @keyword
 "after" @keyword
@@ -57,6 +60,8 @@
 "&&" @operator
 "==" @operator
 "!=" @operator
+"<" @operator
+">" @operator
 "<=" @operator
 ">=" @operator
 "!" @operator

@@ -1,0 +1,14 @@
+pipeline "release" {
+  exec "test" {
+    argv = ["go", "test", "./..."]
+  }
+
+  exec "vet" {
+    argv = ["go", "vet", "./..."]
+  }
+
+  exec "build" {
+    after test, vet
+    argv = ["go", "build", "./..."]
+  }
+}

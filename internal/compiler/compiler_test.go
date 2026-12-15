@@ -1371,3 +1371,40 @@ worker "a" {
 `, Options{Dialects: []eusocia.Dialect{d}})
 	assertNoErrors(t, okDiags)
 }
+
+func TestTypedUnitOverrides(t *testing.T) {
+	const src = `param limit: duration = 1m30s
+param cap: Money<USD> = $1
+param size: bytes = 1Mi
+param label: string = "label"
+exec "probe" {
+  argv = ["echo", label]
+  timeout = limit
+  budget = cap
+  retry 2 backoff 1.25s
+}`
+	str := func(s string) eusocia.Value { return eusocia.Value{Kind: eusocia.ValueString, String: s} }
+	options := Options{Params: map[string]eusocia.Value{
+		"limit": str("2m0.5s"), "cap": str("$0.000001"), "size": str("2Mi"), "label": str("1h"),
+	}}
+	ir, diags := compileSource(t, src, options)
+	assertNoErrors(t, diags)
+	n, ok := findNode(&ir.Root, "core", "exec")
+	if !ok || n.Controls.Timeout == nil || *n.Controls.Timeout != 120500*time.Millisecond ||
+		n.Controls.Budget == nil || n.Controls.Budget.Micros != 1 ||
+		n.Controls.Retry == nil || n.Controls.Retry.InitialBackoff != 1250*time.Millisecond {
+		t.Fatalf("wrong controls for typed parameters: %+v", n)
+	}
+	if ir.Inputs[2].Default.Bytes != 2<<20 || !reflect.DeepEqual(*ir.Inputs[3].Default, str("1h")) {
+		t.Fatalf("unexpected typed inputs: %+v", ir.Inputs)
+	}
+	if options.Params["limit"].Kind != eusocia.ValueString {
+		t.Fatal("compile changed the caller's parameters")
+	}
+	for name, invalid := range map[string]string{"limit": "5msX", "cap": "0.0000001", "size": "5Z"} {
+		_, ds := compileSource(t, src, Options{Params: map[string]eusocia.Value{name: str(invalid)}})
+		if d, ok := findDiag(ds, "EUS1201"); !ok || !strings.Contains(d.Message, name) {
+			t.Errorf("expected error for %s, got %v", name, ds)
+		}
+	}
+}

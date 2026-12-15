@@ -41,6 +41,10 @@ type Options struct {
 	Params         map[string]eusocia.Value
 }
 
+// GrammarBlob returns a copy of the CLI's compiled gotreesitter language
+// for syntax highlighting and editor integrations.
+func GrammarBlob() []byte { return parser.Blob() }
+
 // Source compiles Eusocia source bytes from filename to IR.
 //
 // The SHA-256 hex digest of src is recorded on the returned IR as

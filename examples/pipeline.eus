@@ -1,0 +1,6 @@
+param limit: duration = 1m30s
+
+exec "hello" {
+  argv = ["echo", "Hello, Eusocia!"]
+  timeout = limit
+}

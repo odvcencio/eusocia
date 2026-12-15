@@ -24,10 +24,6 @@ import (
 	eusocia "github.com/odvcencio/eusocia"
 )
 
-// eusociaVersion is reported in environment snapshots captured by this
-// package until the module gains a release-version variable.
-const eusociaVersion = "0.1.0"
-
 // CaptureEnvironment builds a sanitized EnvironmentSnapshot for workDir
 // running target. AdapterVersions is cloned. Git information is captured
 // best-effort: when workDir is not inside a git checkout (or git is not
@@ -44,7 +40,7 @@ func CaptureEnvironment(workDir, target string, adapterVersions map[string]strin
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
 		CPUCount:        runtime.NumCPU(),
-		EusociaVersion:  eusociaVersion,
+		EusociaVersion:  eusocia.Version,
 		AdapterVersions: cloneStringMap(adapterVersions),
 	}
 	commit, branch, dirty := gitInfo(workDir)

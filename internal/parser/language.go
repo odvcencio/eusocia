@@ -14,6 +14,9 @@ import (
 //go:embed eusocia.bin
 var eusociaBlob []byte
 
+// Blob returns a copy of the compiled grammar used by Parse.
+func Blob() []byte { return append([]byte(nil), eusociaBlob...) }
+
 var (
 	loadOnce       sync.Once
 	loadedLanguage *gotreesitter.Language

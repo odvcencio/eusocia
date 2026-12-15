@@ -1,6 +1,37 @@
 # Eusocia (`.eus`)
 
-A universal, declarative workflow & pipeline language with a deterministic `GLR=0` grammar (`gotreesitter`), a typed graph IR, native run diagnostics and config sunsetting, and Bring-Your-Own (BYO) out-of-process language runtime adapters.
+Define a workflow in a text file, check it without executing commands, then run it locally. The language, CLI, local cache, and run history are MIT licensed. No account is required.
+
+[Docs](https://eusocia.m31labs.dev/docs) · [Community](https://eusocia.m31labs.dev/community) · [Cloud pilot](https://eusocia.m31labs.dev/cloud)
+
+## Run your first workflow
+
+Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With Go 1.26.11 or later, you can also install from source.
+
+```sh
+go install github.com/odvcencio/eusocia/cmd/eusocia@v0.8.0
+eusocia version
+eusocia init
+eusocia check pipeline.eus
+eusocia run pipeline.eus
+```
+
+`init` creates [pipeline.eus](examples/pipeline.eus) in the current directory and refuses to overwrite a file. The example runs `echo` from your path. On Windows, use a shell environment with an `echo` executable or change `argv` to a command on your path.
+
+```eus
+param limit: duration = 1m30s
+
+exec "hello" {
+  argv = ["echo", "Hello, Eusocia!"]
+  timeout = limit
+}
+```
+
+Try `eusocia explain --param limit=2m0.5s pipeline.eus`. The compiler resolves overrides using the declared units, so a string like `"1h"` stays a string. Durations accept compound and fractional units, byte sizes accept `Mi` and `MB`, and money uses exact millionths of a US dollar. Try the [Go build](examples/release.eus), [retry](examples/retry.eus), and [approval](examples/approval.eus) examples in a trusted Go module.
+
+## Editor integration
+
+Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotreesitter's `LoadLanguage` and pass the language and query to `NewHighlighter`. In Go, `compile.GrammarBlob()` and `grammar.Highlights()` provide the same pair. After changing the grammar, regenerate the embedded blob with `go run ./cmd/eusocia-gen`. The grammar tests check for conflicts and stale output.
 
 ## Five Invariants
 
@@ -12,7 +43,7 @@ A universal, declarative workflow & pipeline language with a deterministic `GLR=
 
 ## Native Run Telemetry & Config Sunsetting
 
-Every Eusocia run records monotonic `run_number`, sanitized `EnvironmentSnapshot` + `env_fingerprint`, total duration, and per-step durations/costs in `.eusocia/history/`. Older detailed runs compact cleanly into per-`(semantic_plan_hash, env_fingerprint)` statistical `RollupSummary` buckets, and `eusocia sunset` retires old configs while preserving 100% of their run history.
+Completed runs record a run number, environment fingerprint, total duration, and per-step timings and costs in `.eusocia/history/`. Compaction replaces older details with statistical summaries by plan and environment. Use `eusocia sunset` to retire a configuration and retain its history.
 
 ## CLI
 

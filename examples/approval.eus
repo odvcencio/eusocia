@@ -1,0 +1,10 @@
+pipeline "publish" {
+  exec "check" {
+    argv = ["go", "test", "./..."]
+  }
+
+  approve "review" {
+    after check
+    message = "Ready to publish?"
+  }
+}

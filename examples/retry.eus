@@ -1,0 +1,7 @@
+param limit: duration = 2m30s
+
+exec "probe" {
+  argv = ["go", "version"]
+  timeout = limit
+  retry 2 backoff 1.5s
+}

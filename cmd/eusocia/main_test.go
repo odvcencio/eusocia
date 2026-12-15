@@ -954,3 +954,36 @@ func TestCLIResumeWithoutFileOrParam(t *testing.T) {
 		t.Fatalf("prep step re-executed! count=%q want \"x\"", string(cnt))
 	}
 }
+
+func TestStarterAndRelease(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, arg := range []string{"--version", "version", "-v"} {
+		if out, errOut, code := runCmd(t, arg); code != 0 || out != "eusocia v"+eusocia.Version+"\n" || errOut != "" {
+			t.Fatalf("%s: %d %s %s", arg, code, out, errOut)
+		}
+	}
+	if v := history.CaptureEnvironment(dir, "local-shell", nil).EusociaVersion; v != eusocia.Version {
+		t.Errorf("history reports %q, want %q", v, eusocia.Version)
+	}
+	for _, args := range [][]string{
+		{"init"}, {"fmt", "--check", "pipeline.eus"}, {"check", "pipeline.eus"},
+		{"explain", "pipeline.eus"}, {"run", "--backend", "json", "--param", "limit=2m1.5s", "pipeline.eus"},
+	} {
+		if out, errOut, code := runCmd(t, args...); code != 0 {
+			t.Fatalf("%v: %d %s %s", args, code, out, errOut)
+		}
+	}
+	if out, errOut, code := runCmd(t, "check", "--param", "limit=forever", "pipeline.eus"); code == 0 || !strings.Contains(out, "EUS1201") {
+		t.Fatalf("invalid duration: %d %s %s", code, out, errOut)
+	}
+	if err := os.WriteFile("mine.eus", []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code := runCmd(t, "init", "mine.eus"); code == 0 {
+		t.Error("init accepted existing file")
+	}
+	if b, err := os.ReadFile("mine.eus"); err != nil || string(b) != "keep" {
+		t.Fatalf("init changed existing workflow: %q %v", b, err)
+	}
+}

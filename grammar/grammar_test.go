@@ -39,6 +39,7 @@ func parseTree(t *testing.T, lang *gotreesitter.Language, src string) *gotreesit
 	if tree == nil {
 		t.Fatalf("parse returned nil tree\nsource:\n%s", src)
 	}
+	t.Cleanup(tree.Release)
 	return tree
 }
 
@@ -199,5 +200,27 @@ func TestHighlightsMatchGrammar(t *testing.T) {
 		if !symbols[m[1]] {
 			t.Errorf("highlights refer to unknown node type %q", m[1])
 		}
+	}
+}
+
+func TestEmbeddedGrammarMatchesSource(t *testing.T) {
+	lang, generated := mustCompile(t)
+	embedded, err := os.ReadFile("../internal/parser/eusocia.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(embedded, generated) {
+		t.Fatal("stale embedded grammar: run go run ./cmd/eusocia-gen from the repository root")
+	}
+	if _, err := gotreesitter.NewHighlighter(lang, Highlights()); err != nil {
+		t.Fatalf("compile highlights.scm against the release grammar: %v", err)
+	}
+	for _, src := range []string{
+		"exec \"x\" { timeout = 1d2h3m4.5s retry 2 backoff 0.5s }",
+		"let a = 2µs let b = 3μs let c = 50us",
+		"template probe(name: string, wait: duration,) {}",
+		"fn ready(x: list<string,>,) -> bool = true",
+	} {
+		assertCleanParse(t, lang, "release grammar", src)
 	}
 }

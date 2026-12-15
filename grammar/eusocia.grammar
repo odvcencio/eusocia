@@ -7,11 +7,11 @@ rule use_decl = seq("use", field("source", qualified_name), optional(seq("as", f
 rule target_decl = seq("target", field("name", choice(identifier, string)))
 rule param_decl = seq("param", typed_param, optional(seq("=", field("value", pipe_or_expr))))
 rule typed_param = seq(field("name", identifier), ":", field("type", type_expr))
-rule type_expr = seq(field("name", qualified_name), optional(seq("<", type_expr, repeat(seq(",", type_expr)), ">")))
+rule type_expr = seq(field("name", qualified_name), optional(seq("<", type_expr, repeat(seq(",", type_expr)), optional(","), ">")))
 rule let_decl = seq("let", field("name", identifier), optional(seq(":", field("type", type_expr))), "=", field("value", pipe_or_expr))
 rule defaults_decl = seq("defaults", optional(field("kind", choice(string, identifier))), block_body)
 rule template_decl = seq("template", field("name", identifier), "(", optional(param_list), ")", block_body)
-rule param_list = seq(typed_param, repeat(seq(",", typed_param)))
+rule param_list = seq(typed_param, repeat(seq(",", typed_param)), optional(","))
 rule fn_decl = seq("fn", field("name", identifier), "(", optional(param_list), ")", "->", field("return_type", type_expr), "=", field("value", pipe_or_expr))
 rule for_decl = seq(choice("for", "for_each"), field("item", identifier), "in", field("source", value_expr), block_body)
 rule after_clause = seq("after", field("dependencies", seq(identifier, repeat(seq(",", identifier)))))
@@ -49,7 +49,7 @@ rule boolean = choice("true", "false")
 rule identifier = /[A-Za-z_][A-Za-z0-9_]*(-[A-Za-z0-9_]+)*/
 rule integer = /-?(0|[1-9][0-9]*)/
 rule decimal = /-?(0|[1-9][0-9]*)(\.[0-9]+)([eE][+-]?[0-9]+)?/
-rule duration = /[0-9]+(ns|us|ms|s|m|h|d)/
+rule duration = /([0-9]+(\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h|d))+/
 rule byte_size = /[0-9]+(Ki|Mi|Gi|Ti|KB|MB|GB|TB)/
 rule money = /\$[0-9]+(\.[0-9]+)?/
 rule raw_multiline_string = token(/r"""([^"]|"[^"]|""[^"])*"""/)

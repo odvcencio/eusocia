@@ -75,6 +75,18 @@ func assertReparsesCleanly(t *testing.T, label, formatted string) {
 	}
 }
 
+func TestFormatCompoundUnitsAndTrailingCommas(t *testing.T) {
+	const src = "fn ready(x:list<string,>,)->bool=true\nexec \"check\"{timeout=1m0.5s retry 2 backoff 1.25s}"
+	got := formatOrFail(t, src)
+	assertIdempotent(t, "durations", got)
+	assertReparsesCleanly(t, "durations", got)
+	for _, want := range []string{"list<string,>,)", "timeout = 1m0.5s", "backoff 1.25s"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+}
+
 func TestFormatExamplesIdempotent(t *testing.T) {
 	for _, path := range exampleFiles(t) {
 		path := path

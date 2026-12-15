@@ -30,7 +30,9 @@ func Compile(file *ast.File, opts Options) (*eusocia.IR, []eusocia.Diagnostic) {
 		}}
 	}
 	b := newBinder(file, opts)
-	bindDiags := b.bind()
+	b.bind()
+	opts.Params = b.resolveUnits(opts.Params)
+	bindDiags := b.diags
 	ir, comp := lower(file, opts, b)
 	diags := make([]eusocia.Diagnostic, 0, len(bindDiags)+len(comp.diags))
 	diags = append(diags, bindDiags...)

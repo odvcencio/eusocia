@@ -5,7 +5,9 @@ package compiler
 
 import (
 	"fmt"
+	"maps"
 	"sort"
+	"strconv"
 	"strings"
 
 	eusocia "github.com/odvcencio/eusocia"
@@ -20,6 +22,61 @@ type Options struct {
 	AllowSunset bool
 	MaxExpand   int
 	Params      map[string]eusocia.Value
+}
+
+// Resolve unit-bearing overrides only after binding the declarations. A
+// string parameter like a branch named "1h" must stay a string. Both the
+// static controls and the IR inputs need the same typed value.
+func (b *binder) resolveUnits(params map[string]eusocia.Value) map[string]eusocia.Value {
+	if len(params) == 0 {
+		return params
+	}
+	resolved := maps.Clone(params)
+	for _, p := range b.params {
+		v, ok := params[p.Name]
+		if !ok {
+			continue
+		}
+		want := typeFromAST(p.Type).Kind
+		if want != eusocia.TypeDuration && want != eusocia.TypeBytes && want != eusocia.TypeMoney {
+			continue
+		}
+		if eusocia.TypeKind(v.Kind) == want {
+			continue
+		}
+		var raw string
+		switch v.Kind {
+		case eusocia.ValueString:
+			raw = v.String
+		case eusocia.ValueInt:
+			raw = strconv.FormatInt(v.Int, 10)
+		case eusocia.ValueDecimal:
+			raw = v.Decimal
+		}
+		var err error
+		var typed eusocia.Value
+		switch want {
+		case eusocia.TypeDuration:
+			typed.Kind = eusocia.ValueDuration
+			typed.Duration, err = ast.DecodeDuration(raw)
+		case eusocia.TypeBytes:
+			typed.Kind = eusocia.ValueBytes
+			typed.Bytes, err = ast.DecodeByteSize(raw)
+		case eusocia.TypeMoney:
+			typed.Kind = eusocia.ValueMoney
+			typed.Money.Currency = "USD"
+			typed.Money.Micros, err = ast.DecodeMoneyUSD("$" + strings.TrimPrefix(raw, "$"))
+		}
+		if err != nil {
+			b.diags = append(b.diags, eusocia.Diagnostic{
+				Code: "EUS1201", Severity: eusocia.SeverityError, Primary: p.Span,
+				Message: fmt.Sprintf("parameter %q expects %s: %v", p.Name, want, err),
+			})
+			continue
+		}
+		resolved[p.Name] = typed
+	}
+	return resolved
 }
 
 const defaultMaxExpand = 256

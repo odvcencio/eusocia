@@ -476,7 +476,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	plan, lowerDiags := local.NewTarget().Lower(ir, eusocia.LowerOptions{Params: copts.Params})
+	plan, lowerDiags := local.NewTarget().Lower(ir, eusocia.LowerOptions{Params: runtimeBindings(ir, copts.Params)})
 	if eusocia.HasErrors(lowerDiags) {
 		printDiagnostics(stderr, lowerDiags)
 		return exitError
