@@ -92,6 +92,10 @@ type StepDiagnostic struct {
 	NodeID          string   `json:"node_id"`
 	Kind            string   `json:"kind"`
 	RegionID        string   `json:"region_id,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	WorkerID        string   `json:"worker_id,omitempty"`
+	ClaimedLOC      int      `json:"claimed_loc,omitempty"`
+	ClaimedFiles    int      `json:"claimed_files,omitempty"`
 	Attempt         int      `json:"attempt"`
 	Status          string   `json:"status"`
 	StartedAt       string   `json:"started_at"`

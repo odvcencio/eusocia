@@ -1274,3 +1274,100 @@ swarm "s" {
 		t.Errorf("SemanticHash matched despite different Region.Config concurrency (%s)", h1)
 	}
 }
+
+func TestDynamicForEachLowersToBoundedScatter(t *testing.T) {
+	ir, diags := compileSource(t, `
+swarm "fanout" {
+  for_each target in canopy.plan(path = "pkg/", mode = "decl") {
+    worker "w" {
+      initial_task = <<-EOF
+        work on target with \n intact
+      EOF
+    }
+  }
+}
+`, Options{Dialects: []eusocia.Dialect{buckleyLikeDialect("buckley")}})
+	assertNoErrors(t, diags)
+	scatters := findRegions(&ir.Root, eusocia.RegionScatter)
+	if len(scatters) != 1 {
+		t.Fatalf("expected 1 scatter region for dynamic for_each, got %d", len(scatters))
+	}
+	sc := scatters[0]
+	if sc.BindVar != "target" {
+		t.Errorf("BindVar = %q, want %q", sc.BindVar, "target")
+	}
+	if sc.MaxBound != defaultMaxExpand {
+		t.Errorf("MaxBound = %d, want %d", sc.MaxBound, defaultMaxExpand)
+	}
+	if sc.Collection == nil || sc.Collection.Kind != eusocia.ExprCall || sc.Collection.Callee != "canopy.plan" {
+		t.Fatalf("Collection = %+v, want call to canopy.plan", sc.Collection)
+	}
+	if got := sc.Collection.NamedArgs["mode"]; got.Literal == nil || got.Literal.String != "decl" {
+		t.Errorf("NamedArgs[mode] = %+v, want \"decl\"", got)
+	}
+	if len(sc.Nodes) != 1 {
+		t.Fatalf("expected 1 template worker node in scatter, got %d", len(sc.Nodes))
+	}
+}
+
+type typedTestDialect struct {
+	ref    eusocia.DialectRef
+	schema eusocia.Schema
+}
+
+func (d typedTestDialect) ID() eusocia.DialectRef { return d.ref }
+func (d typedTestDialect) Schema() eusocia.Schema { return d.schema }
+
+func TestStaticAttrTypeAndEnumValidationEUS1201AndEUS1202(t *testing.T) {
+	strType := eusocia.Type{Kind: eusocia.TypeString}
+	d := typedTestDialect{
+		ref: eusocia.DialectRef{Name: "buckley", Version: "1"},
+		schema: eusocia.Schema{
+			Kinds: map[string]eusocia.KindSpec{
+				"worker": {
+					Attributes: map[string]eusocia.AttrSpec{
+						"max_retries": {Type: eusocia.Type{Kind: eusocia.TypeInt}},
+						"resources":   {Type: eusocia.Type{Kind: eusocia.TypeList, Elem: &strType}},
+						"strategy":    {Type: strType, Enum: []string{"default", "tournament"}},
+					},
+				},
+			},
+		},
+	}
+
+	_, badInt := compileSource(t, `
+worker "a" {
+  max_retries = "three"
+}
+`, Options{Dialects: []eusocia.Dialect{d}})
+	if !hasCode(badInt, "EUS1201") {
+		t.Fatalf("expected EUS1201 for string in int attr, got:\n%s", formatDiags(badInt))
+	}
+
+	_, badElem := compileSource(t, `
+worker "a" {
+  resources = [123]
+}
+`, Options{Dialects: []eusocia.Dialect{d}})
+	if !hasCode(badElem, "EUS1201") {
+		t.Fatalf("expected EUS1201 for int in list<string> attr, got:\n%s", formatDiags(badElem))
+	}
+
+	_, badEnum := compileSource(t, `
+worker "a" {
+  strategy = "bogus"
+}
+`, Options{Dialects: []eusocia.Dialect{d}})
+	if !hasCode(badEnum, "EUS1202") {
+		t.Fatalf("expected EUS1202 for invalid enum value, got:\n%s", formatDiags(badEnum))
+	}
+
+	_, okDiags := compileSource(t, `
+worker "a" {
+  max_retries = 2
+  resources = ["pkg/a.go"]
+  strategy = "tournament"
+}
+`, Options{Dialects: []eusocia.Dialect{d}})
+	assertNoErrors(t, okDiags)
+}

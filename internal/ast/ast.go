@@ -54,6 +54,8 @@ const (
 	LitMoney
 	LitString
 	LitMultilineString
+	LitRawMultilineString
+	LitHeredoc
 	LitRawCommand
 )
 
@@ -78,6 +80,10 @@ func (k LiteralKind) String() string {
 		return "string"
 	case LitMultilineString:
 		return "multiline_string"
+	case LitRawMultilineString:
+		return "raw_multiline_string"
+	case LitHeredoc:
+		return "heredoc"
 	case LitRawCommand:
 		return "raw_command"
 	default:
@@ -185,6 +191,7 @@ func (*FnDecl) isItem() {}
 
 // ForDecl iterates Collection binding each element to Binding.
 type ForDecl struct {
+	Keyword    string
 	Binding    string
 	Collection Expr
 	Body       []Item

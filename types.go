@@ -424,15 +424,16 @@ const (
 // Expr is an IR expression: a literal, identifier or port reference, a
 // call, a binary (or unary, via Left only) operation, a list, or a record.
 type Expr struct {
-	Kind    string          `json:"kind"`
-	Literal *Value          `json:"literal,omitempty"`
-	Ident   string          `json:"ident,omitempty"`
-	Port    string          `json:"port,omitempty"`
-	Callee  string          `json:"callee,omitempty"`
-	Args    []Expr          `json:"args,omitempty"`
-	Op      string          `json:"op,omitempty"`
-	Left    *Expr           `json:"left,omitempty"`
-	Right   *Expr           `json:"right,omitempty"`
-	List    []Expr          `json:"list,omitempty"`
-	Record  map[string]Expr `json:"record,omitempty"`
+	Kind      string          `json:"kind"`
+	Literal   *Value          `json:"literal,omitempty"`
+	Ident     string          `json:"ident,omitempty"`
+	Port      string          `json:"port,omitempty"`
+	Callee    string          `json:"callee,omitempty"`
+	Args      []Expr          `json:"args,omitempty"`
+	NamedArgs map[string]Expr `json:"named_args,omitempty"`
+	Op        string          `json:"op,omitempty"`
+	Left      *Expr           `json:"left,omitempty"`
+	Right     *Expr           `json:"right,omitempty"`
+	List      []Expr          `json:"list,omitempty"`
+	Record    map[string]Expr `json:"record,omitempty"`
 }

@@ -603,3 +603,121 @@ func TestDurable_RejectCompletedResumeAndValidateUnknownHandlerStatus(t *testing
 		t.Fatal("expected Resume on completed run to fail")
 	}
 }
+
+func TestDurableFaultTrapAndPatchedResume(t *testing.T) {
+	ws := t.TempDir()
+	runsDir := filepath.Join(ws, ".eusocia", "runs")
+	rt := eusocia.Runtime{WorkDir: ws, RunsDir: runsDir}
+
+	baseIR := &eusocia.IR{
+		Version: eusocia.IRVersion,
+		Root: eusocia.Region{
+			ID:   "root",
+			Kind: eusocia.RegionGraph,
+			Nodes: []eusocia.Node{
+				{ID: "root.a1", Kind: eusocia.KindRef{Name: "custom.step"}},
+				{ID: "root.a2", Kind: eusocia.KindRef{Name: "custom.step"}},
+				{ID: "root.b1", Kind: eusocia.KindRef{Name: "custom.step"}},
+				{ID: "root.b2", Kind: eusocia.KindRef{Name: "custom.step"}},
+			},
+			Edges: []eusocia.Edge{
+				{From: eusocia.Endpoint{Node: "root.a1"}, To: eusocia.Endpoint{Node: "root.a2"}, Kind: eusocia.EdgeRequiresSuccess},
+				{From: eusocia.Endpoint{Node: "root.b1"}, To: eusocia.Endpoint{Node: "root.b2"}, Kind: eusocia.EdgeRequiresSuccess},
+			},
+		},
+	}
+	plan1, ldiags := local.NewTarget().Lower(baseIR, eusocia.LowerOptions{})
+	if eusocia.HasErrors(ldiags) {
+		t.Fatalf("lower plan1: %+v", ldiags)
+	}
+
+	var mu sync.Mutex
+	calls := map[string]int{}
+	faultA1 := true
+	handler := func(_ context.Context, req local.NodeRequest) (local.NodeResponse, error) {
+		mu.Lock()
+		calls[req.Node.ID]++
+		shouldFault := faultA1 && req.Node.ID == "root.a1"
+		mu.Unlock()
+		if shouldFault {
+			return local.NodeResponse{
+				Status:         "waiting",
+				WaitKind:       "scope_fault",
+				WaitMessage:    "need pkg/extra.go",
+				FaultKind:      "scope_fault",
+				FaultDigest:    "worker a1 needs pkg/extra.go",
+				FaultResources: []string{"pkg/extra.go"},
+			}, nil
+		}
+		return local.NodeResponse{Status: "ok"}, nil
+	}
+
+	exec1 := local.NewExecutor(local.LocalOptions{
+		RunID:        "fault-trap-1",
+		RunsDir:      runsDir,
+		KindHandlers: map[string]local.NodeHandler{"custom.step": handler},
+	})
+	rec1, err := exec1.Execute(context.Background(), plan1, rt)
+	if err != nil {
+		t.Fatalf("Execute plan1: %v", err)
+	}
+	if rec1.Status != journal.StatusWaiting || rec1.WaitKind != "scope_fault" || rec1.WaitingNodeID != "root.a1" {
+		t.Fatalf("unexpected receipt1: %+v", rec1)
+	}
+	// Independent branch B1 + B2 completed while faulted subgraph A2 did not run.
+	if calls["root.b1"] != 1 || calls["root.b2"] != 1 || calls["root.a2"] != 0 {
+		t.Fatalf("unexpected branch calls during fault trap: %+v", calls)
+	}
+
+	jstore, err := journal.NewStore(runsDir)
+	if err != nil {
+		t.Fatalf("journal.NewStore: %v", err)
+	}
+	st, err := jstore.LoadState("fault-trap-1")
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if rec, ok := st.Faults["root.a1"]; !ok || rec.FaultKind != "scope_fault" || len(rec.Resources) != 1 || rec.Resources[0] != "pkg/extra.go" {
+		t.Fatalf("RunState.Faults missing expected record: %+v", st.Faults)
+	}
+
+	// Patch plan (new SemanticPlanHash via extra config attribute on root.a1).
+	patchedIR := *baseIR
+	patchedIR.Root.Nodes = append([]eusocia.Node(nil), baseIR.Root.Nodes...)
+	patchedIR.Root.Nodes[0].Config = []eusocia.Attribute{{
+		Name:  "granted",
+		Value: eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &eusocia.Value{Kind: eusocia.ValueString, String: "pkg/extra.go"}},
+	}}
+	plan2, _ := local.NewTarget().Lower(&patchedIR, eusocia.LowerOptions{})
+
+	mu.Lock()
+	faultA1 = false
+	mu.Unlock()
+
+	execNoPatch := local.NewExecutor(local.LocalOptions{
+		RunsDir:      runsDir,
+		KindHandlers: map[string]local.NodeHandler{"custom.step": handler},
+	})
+	if _, err := execNoPatch.Resume(context.Background(), "fault-trap-1", plan2, rt); err == nil {
+		t.Fatal("expected Resume without AllowPlanPatch to reject hash mismatch")
+	}
+
+	execPatch := local.NewExecutor(local.LocalOptions{
+		RunsDir:        runsDir,
+		AllowPlanPatch: true,
+		KindHandlers:   map[string]local.NodeHandler{"custom.step": handler},
+	})
+	rec2, err := execPatch.Resume(context.Background(), "fault-trap-1", plan2, rt)
+	if err != nil {
+		t.Fatalf("Resume with AllowPlanPatch: %v", err)
+	}
+	if rec2.Status != "ok" || !rec2.Succeeded {
+		t.Fatalf("unexpected resumed receipt: %+v", rec2)
+	}
+	if calls["root.b1"] != 1 || calls["root.b2"] != 1 {
+		t.Fatalf("completed branch B re-executed unexpectedly: %+v", calls)
+	}
+	if calls["root.a1"] != 2 || calls["root.a2"] != 1 {
+		t.Fatalf("patched branch A calls = %+v, want a1=2, a2=1", calls)
+	}
+}

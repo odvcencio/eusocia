@@ -693,7 +693,7 @@ func TestASTNodesCompose(t *testing.T) {
 func TestLiteralKindString(t *testing.T) {
 	kinds := []LiteralKind{
 		LitBool, LitNull, LitInt, LitDecimal, LitDuration,
-		LitByteSize, LitMoney, LitString, LitMultilineString, LitRawCommand,
+		LitByteSize, LitMoney, LitString, LitMultilineString, LitRawMultilineString, LitHeredoc, LitRawCommand,
 	}
 	seen := make(map[string]LiteralKind, len(kinds))
 	for _, kind := range kinds {
@@ -709,5 +709,40 @@ func TestLiteralKindString(t *testing.T) {
 	}
 	if got := LiteralKind(999).String(); got != "unknown" {
 		t.Errorf("LiteralKind(999).String() = %q, want %q", got, "unknown")
+	}
+}
+
+func TestDecodeRawMultilineAndHeredoc(t *testing.T) {
+	rawTriple := "r\"\"\"\n    first \\n line\n      second \\t line\n    \"\"\""
+	gotTriple, err := DecodeRawMultilineString(rawTriple)
+	if err != nil {
+		t.Fatalf("DecodeRawMultilineString: %v", err)
+	}
+	wantTriple := "first \\n line\n  second \\t line"
+	if gotTriple != wantTriple {
+		t.Fatalf("DecodeRawMultilineString = %q, want %q", gotTriple, wantTriple)
+	}
+
+	dedentedHeredoc := "<<-EOF\n    hello 'world'\n      indented \\n line\n  EOF"
+	gotHeredoc, err := DecodeHeredoc(dedentedHeredoc)
+	if err != nil {
+		t.Fatalf("DecodeHeredoc(<<-EOF): %v", err)
+	}
+	wantHeredoc := "hello 'world'\n  indented \\n line"
+	if gotHeredoc != wantHeredoc {
+		t.Fatalf("DecodeHeredoc(<<-EOF) = %q, want %q", gotHeredoc, wantHeredoc)
+	}
+
+	rawHeredoc := "<<MARKER\r\n  keep indent\r\nMARKER"
+	gotRaw, err := DecodeHeredoc(rawHeredoc)
+	if err != nil {
+		t.Fatalf("DecodeHeredoc(<<MARKER): %v", err)
+	}
+	if gotRaw != "  keep indent" {
+		t.Fatalf("DecodeHeredoc(<<MARKER) = %q, want %q", gotRaw, "  keep indent")
+	}
+
+	if _, err := DecodeHeredoc("'single quoted'"); err == nil {
+		t.Fatal("expected DecodeHeredoc to reject literal single-quoted strings")
 	}
 }

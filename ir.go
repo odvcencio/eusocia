@@ -91,6 +91,7 @@ type Region struct {
 	ID         string      `json:"id"`
 	Kind       RegionKind  `json:"kind"`
 	Label      string      `json:"label,omitempty"`
+	BindVar    string      `json:"bind_var,omitempty"`
 	Nodes      []Node      `json:"nodes,omitempty"`
 	Edges      []Edge      `json:"edges,omitempty"`
 	Children   []Region    `json:"children,omitempty"`
@@ -311,6 +312,7 @@ func cloneSemanticRegion(r Region) Region {
 		ID:         r.ID,
 		Kind:       r.Kind,
 		Label:      r.Label,
+		BindVar:    r.BindVar,
 		Controls:   cloneSemanticControls(r.Controls),
 		Collection: cloneSemanticExprPtr(r.Collection),
 		MaxBound:   r.MaxBound,
@@ -563,6 +565,14 @@ func cloneSemanticExpr(e Expr) Expr {
 		}
 	} else {
 		out.Args = nil
+	}
+	if len(e.NamedArgs) > 0 {
+		out.NamedArgs = make(map[string]Expr, len(e.NamedArgs))
+		for k, v := range e.NamedArgs {
+			out.NamedArgs[k] = cloneSemanticExpr(v)
+		}
+	} else {
+		out.NamedArgs = nil
 	}
 	if len(e.List) > 0 {
 		// List order is significant and preserved.

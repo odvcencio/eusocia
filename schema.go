@@ -28,11 +28,12 @@ type KindSpec struct {
 
 // AttrSpec describes one node attribute.
 type AttrSpec struct {
-	Type        Type   `json:"type"`
-	Required    bool   `json:"required"`
-	Default     *Value `json:"default,omitempty"`
-	Description string `json:"description,omitempty"`
-	Deprecated  string `json:"deprecated,omitempty"`
+	Type        Type     `json:"type"`
+	Required    bool     `json:"required"`
+	Default     *Value   `json:"default,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Deprecated  string   `json:"deprecated,omitempty"`
 }
 
 // ChildSpec constrains how many child nodes of a kind may appear.

@@ -664,6 +664,7 @@ func (c *compiler) processRegion(label string, span eusocia.Span, res resolvedKi
 	for _, lp := range lowered {
 		region.Config = append(region.Config, eusocia.Attribute{Name: lp.pair.name, Value: lp.expr})
 	}
+	c.checkAttrTypes(res, lowered)
 	c.fillRegionStructural(&region, bare, parts, effective, lowered, bctx, span)
 	c.registerID(bctx, id, segment, label, span)
 	for _, dep := range afterDeps {
@@ -813,6 +814,169 @@ func (c *compiler) fillMatrix(region *eusocia.Region, effective []attrPair, lowe
 	c.addExpand(count, span, "matrix")
 }
 
+func (c *compiler) checkAttrTypes(res resolvedKind, lowered []loweredPair) {
+	if !res.HasSpec || len(res.Spec.Attributes) == 0 {
+		return
+	}
+	display := res.display()
+	for _, lp := range lowered {
+		spec, ok := res.Spec.Attributes[lp.pair.name]
+		if !ok {
+			continue
+		}
+		if errMsg, hint := checkExprMatchesType(lp.expr, spec.Type); errMsg != "" {
+			c.diags = append(c.diags, eusocia.Diagnostic{
+				Code:     "EUS1201",
+				Severity: eusocia.SeverityError,
+				Message:  fmt.Sprintf("attribute %q on kind %q %s", lp.pair.name, display, errMsg),
+				Hint:     hint,
+				Primary:  lp.pair.span,
+			})
+			continue
+		}
+		if len(spec.Enum) > 0 && lp.expr.Kind == eusocia.ExprLiteral && lp.expr.Literal != nil && lp.expr.Literal.Kind == eusocia.ValueString {
+			got := lp.expr.Literal.String
+			matched := false
+			for _, allowed := range spec.Enum {
+				if got == allowed {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				c.diags = append(c.diags, eusocia.Diagnostic{
+					Code:     "EUS1202",
+					Severity: eusocia.SeverityError,
+					Message:  fmt.Sprintf("attribute %q on kind %q has invalid value %q", lp.pair.name, display, got),
+					Hint:     fmt.Sprintf("allowed values: %s", strings.Join(spec.Enum, ", ")),
+					Primary:  lp.pair.span,
+				})
+			}
+		}
+	}
+}
+
+func checkExprMatchesType(expr eusocia.Expr, want eusocia.Type) (string, string) {
+	if want.Kind == "" || want.Kind == "any" {
+		return "", ""
+	}
+	switch expr.Kind {
+	case eusocia.ExprList:
+		if want.Kind == eusocia.TypeEvidence {
+			return "", ""
+		}
+		if want.Kind != eusocia.TypeList {
+			return fmt.Sprintf("expects %s, got list", formatExpectedType(want)), ""
+		}
+		if want.Elem != nil {
+			for idx, el := range expr.List {
+				if msg, hint := checkExprMatchesType(el, *want.Elem); msg != "" {
+					return fmt.Sprintf("element[%d] %s", idx, msg), hint
+				}
+			}
+		}
+		return "", ""
+	case eusocia.ExprRecord:
+		if want.Kind != eusocia.TypeMap && want.Kind != eusocia.TypeRecord {
+			return fmt.Sprintf("expects %s, got map", formatExpectedType(want)), ""
+		}
+		return "", ""
+	case eusocia.ExprLiteral:
+		if expr.Literal == nil || expr.Literal.Kind == eusocia.ValueNull {
+			return "", ""
+		}
+		return checkValueMatchesType(*expr.Literal, want)
+	default:
+		return "", ""
+	}
+}
+
+func checkValueMatchesType(val eusocia.Value, want eusocia.Type) (string, string) {
+	if want.Kind == "" || want.Kind == "any" || val.Kind == eusocia.ValueNull {
+		return "", ""
+	}
+	switch want.Kind {
+	case eusocia.TypeString:
+		switch val.Kind {
+		case eusocia.ValueString, eusocia.ValuePath, eusocia.ValueCommand, eusocia.ValueSecretRef, eusocia.ValueEnvRef, eusocia.ValueArtifactRef:
+			return "", ""
+		}
+	case eusocia.TypePath:
+		if val.Kind == eusocia.ValuePath || val.Kind == eusocia.ValueString {
+			return "", ""
+		}
+	case eusocia.TypeCommand:
+		if val.Kind == eusocia.ValueCommand || val.Kind == eusocia.ValueString {
+			return "", ""
+		}
+	case eusocia.TypeInt:
+		if val.Kind == eusocia.ValueInt {
+			return "", ""
+		}
+	case eusocia.TypeDecimal:
+		if val.Kind == eusocia.ValueDecimal || val.Kind == eusocia.ValueInt {
+			return "", ""
+		}
+	case eusocia.TypeBool:
+		if val.Kind == eusocia.ValueBool {
+			return "", ""
+		}
+	case eusocia.TypeDuration:
+		if val.Kind == eusocia.ValueDuration {
+			return "", ""
+		}
+	case eusocia.TypeMoney:
+		if val.Kind == eusocia.ValueMoney || val.Kind == eusocia.ValueDecimal || val.Kind == eusocia.ValueInt {
+			return "", ""
+		}
+	case eusocia.TypeBytes:
+		if val.Kind == eusocia.ValueBytes || val.Kind == eusocia.ValueInt {
+			return "", ""
+		}
+	case eusocia.TypeArtifact:
+		if val.Kind == eusocia.ValueArtifactRef || val.Kind == eusocia.ValueString || val.Kind == eusocia.ValuePath {
+			return "", ""
+		}
+	case eusocia.TypeEvidence:
+		if val.Kind == eusocia.ValueString || val.Kind == eusocia.ValueList || val.Kind == eusocia.ValueArtifactRef {
+			return "", ""
+		}
+	case eusocia.TypeSecret:
+		if val.Kind == eusocia.ValueSecretRef || val.Kind == eusocia.ValueString {
+			return "", ""
+		}
+	case eusocia.TypeEnv:
+		if val.Kind == eusocia.ValueEnvRef || val.Kind == eusocia.ValueString {
+			return "", ""
+		}
+	case eusocia.TypeList:
+		if val.Kind == eusocia.ValueList {
+			if want.Elem != nil {
+				for idx, el := range val.List {
+					if msg, hint := checkValueMatchesType(el, *want.Elem); msg != "" {
+						return fmt.Sprintf("element[%d] %s", idx, msg), hint
+					}
+				}
+			}
+			return "", ""
+		}
+	case eusocia.TypeMap, eusocia.TypeRecord:
+		if val.Kind == eusocia.ValueMap {
+			return "", ""
+		}
+	default:
+		return "", ""
+	}
+	return fmt.Sprintf("expects %s, got %s", formatExpectedType(want), val.Kind), ""
+}
+
+func formatExpectedType(t eusocia.Type) string {
+	if t.Kind == eusocia.TypeList && t.Elem != nil && t.Elem.Kind != "" {
+		return fmt.Sprintf("list<%s>", formatExpectedType(*t.Elem))
+	}
+	return string(t.Kind)
+}
+
 func (c *compiler) processLeaf(label string, span eusocia.Span, res resolvedKind, parts bodyParts, effective []attrPair, lowered []loweredPair, retry *ast.RetryClause, afterDeps []string, bctx *bodyCtx) string {
 	bare := res.Name
 	segment := label
@@ -845,6 +1009,7 @@ func (c *compiler) processLeaf(label string, span eusocia.Span, res resolvedKind
 			node.Inputs = append(node.Inputs, eusocia.Binding{Port: lp.pair.name, Value: lp.expr})
 		}
 	}
+	c.checkAttrTypes(res, lowered)
 	controls := eusocia.Controls{}
 	c.applyControls(&controls, lowered, retry, bctx.env)
 	node.Controls = controls
@@ -1057,6 +1222,9 @@ func (c *compiler) processIdentItem(ie *ast.IdentExpr, bctx *bodyCtx) string {
 func (c *compiler) processFor(fd *ast.ForDecl, bctx *bodyCtx) string {
 	val, ok := c.evalStatic(fd.Collection, bctx.env)
 	if !ok || val.Kind != eusocia.ValueList {
+		if c.canLowerDynamicFor(fd, bctx.env) {
+			return c.processDynamicFor(fd, bctx)
+		}
 		c.diag("EUS1402", eusocia.SeverityError,
 			fmt.Sprintf("for loop over %q requires a static collection", fd.Binding), fd.Span)
 		derived := c.derive(bctx, nil, "")
@@ -1078,6 +1246,64 @@ func (c *compiler) processFor(fd *ast.ForDecl, bctx *bodyCtx) string {
 		}
 	}
 	return last
+}
+
+func (c *compiler) canLowerDynamicFor(fd *ast.ForDecl, env map[string]ast.Expr) bool {
+	if fd == nil || fd.Collection == nil {
+		return false
+	}
+	// Resolve single identifier aliases via env first.
+	expr := fd.Collection
+	if id, isID := expr.(*ast.IdentExpr); isID && len(id.Parts) == 1 {
+		if bound, ok := env[id.Parts[0]]; ok && bound != nil {
+			expr = bound
+		}
+	}
+	if fd.Keyword == "for_each" {
+		switch expr.(type) {
+		case *ast.LiteralExpr, *ast.DurationLiteral, *ast.RecordExpr:
+			return false
+		}
+		return true
+	}
+	switch v := expr.(type) {
+	case *ast.CallExpr, *ast.PipeExpr:
+		return true
+	case *ast.IdentExpr:
+		return len(v.Parts) > 1
+	}
+	return false
+}
+
+func (c *compiler) processDynamicFor(fd *ast.ForDecl, bctx *bodyCtx) string {
+	collExpr := c.lowerExpr(fd.Collection, bctx.env)
+	maxBound := c.opts.MaxExpand
+	if maxBound <= 0 {
+		maxBound = defaultMaxExpand
+	}
+	baseID := bctx.idScope + ".for_" + sanitizeSegment(fd.Binding)
+	id := baseID
+	for suffix := 2; ; suffix++ {
+		if _, exists := c.idSeen[id]; !exists {
+			break
+		}
+		id = fmt.Sprintf("%s_%d", baseID, suffix)
+	}
+	region := eusocia.Region{
+		ID:         id,
+		Kind:       eusocia.RegionScatter,
+		Label:      fd.Binding,
+		BindVar:    fd.Binding,
+		Collection: &collExpr,
+		MaxBound:   maxBound,
+	}
+	c.registerID(bctx, id, fd.Binding, fd.Binding, fd.Span)
+	bctx.reg.Children = append(bctx.reg.Children, region)
+	childReg := &bctx.reg.Children[len(bctx.reg.Children)-1]
+	childEnv := maps.Clone(bctx.env)
+	childCtx := c.childCtx(bctx, childReg, childEnv, bctx.defaults)
+	c.processItems(fd.Body, childCtx)
+	return id
 }
 
 func (c *compiler) expandTemplate(name, label string, parts bodyParts, span eusocia.Span, bctx *bodyCtx) string {
@@ -1594,7 +1820,14 @@ func (c *compiler) lowerCall(v *ast.CallExpr, env map[string]ast.Expr, depth int
 	}
 	out := eusocia.Expr{Kind: eusocia.ExprCall, Callee: callee}
 	for _, a := range v.Args {
-		out.Args = append(out.Args, c.lowerExprDepth(a.Value, env, depth+1))
+		lowered := c.lowerExprDepth(a.Value, env, depth+1)
+		out.Args = append(out.Args, lowered)
+		if a.Name != "" {
+			if out.NamedArgs == nil {
+				out.NamedArgs = make(map[string]eusocia.Expr)
+			}
+			out.NamedArgs[a.Name] = lowered
+		}
 	}
 	return out
 }
@@ -1654,6 +1887,14 @@ func decodeLiteralValue(lit *ast.LiteralExpr) (eusocia.Value, bool) {
 		}
 	case ast.LitMultilineString:
 		if s, err := ast.DecodeMultilineString(lit.Raw); err == nil {
+			return eusocia.Value{Kind: eusocia.ValueString, String: s}, true
+		}
+	case ast.LitRawMultilineString:
+		if s, err := ast.DecodeRawMultilineString(lit.Raw); err == nil {
+			return eusocia.Value{Kind: eusocia.ValueString, String: s}, true
+		}
+	case ast.LitHeredoc:
+		if s, err := ast.DecodeHeredoc(lit.Raw); err == nil {
 			return eusocia.Value{Kind: eusocia.ValueString, String: s}, true
 		}
 	case ast.LitRawCommand:

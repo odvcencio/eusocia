@@ -387,3 +387,29 @@ func TestFormatSyntaxErrorRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatPreservesHeredocsRawStringsAndForEach(t *testing.T) {
+	src := `for_each target in canopy.plan(path = "pkg/") {
+  stage "x" {
+    prompt = <<-EOF
+      line one with 'quotes' and \n
+    EOF
+    raw = r"""
+      keep \t raw
+    """
+  }
+}
+`
+	out, err := Format([]byte(src))
+	if err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	if !strings.Contains(string(out), "<<-EOF\n      line one with 'quotes' and \\n\n    EOF") {
+		t.Fatalf("heredoc contents altered:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), "r\"\"\"\n      keep \\t raw\n    \"\"\"") {
+		t.Fatalf("raw multiline string altered:\n%s", string(out))
+	}
+	assertIdempotent(t, "heredoc and for_each", string(out))
+	assertReparsesCleanly(t, "heredoc and for_each", string(out))
+}

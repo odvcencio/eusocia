@@ -287,3 +287,68 @@ func TestParseConcurrent(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestParseHeredocAndPinpointDiagnostics(t *testing.T) {
+	heredocSrc := `# comment with <<-IGNORED
+stage "heredoc" {
+  prompt = <<-PROMPT
+    line one with 'single quotes' and "double quotes"
+    path: C:\repo\pkg\foo and \n literal
+  PROMPT
+  raw = <<RAW_BLOCK
+  keep indent
+    and #{not_a_comment}
+RAW_BLOCK
+  triple = r"""
+    keep \n \t raw
+  """
+}
+`
+	res, err := Parse("heredoc.eus", []byte(heredocSrc))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	defer res.Close()
+	if len(res.Diagnostics) != 0 {
+		t.Fatalf("expected clean parse for heredoc & raw multiline strings, got: %s", formatDiags(res.Diagnostics))
+	}
+	if string(res.Source) != heredocSrc {
+		t.Fatalf("Result.Source mutated during heredoc masking")
+	}
+
+	unclosed := "stage \"bad\" {\n  prompt = <<-EOF\n    hello\n}\n"
+	resBad, err := Parse("unclosed.eus", []byte(unclosed))
+	if err != nil {
+		t.Fatalf("Parse unclosed: %v", err)
+	}
+	defer resBad.Close()
+	if !hasCode(resBad.Diagnostics, CodeUnterminatedHeredoc) {
+		t.Fatalf("expected %s for unterminated heredoc, got: %s", CodeUnterminatedHeredoc, formatDiags(resBad.Diagnostics))
+	}
+	if resBad.Diagnostics[0].Hint == "" {
+		t.Fatalf("expected actionable hint on %s", CodeUnterminatedHeredoc)
+	}
+
+	dupLine := "stage \"x\" {\n  a = = = @ @\n  b = 'bad'\n}\n"
+	resDup, err := Parse("dup.eus", []byte(dupLine))
+	if err != nil {
+		t.Fatalf("Parse dup: %v", err)
+	}
+	defer resDup.Close()
+	if len(resDup.Diagnostics) > 3 {
+		t.Fatalf("expected line-deduplicated diagnostics (<= 3), got %d: %s", len(resDup.Diagnostics), formatDiags(resDup.Diagnostics))
+	}
+	seenLines := map[uint32]int{}
+	for _, d := range resDup.Diagnostics {
+		seenLines[d.Primary.StartLine]++
+		if seenLines[d.Primary.StartLine] > 1 {
+			t.Errorf("expected at most 1 error diagnostic on line %d: %s", d.Primary.StartLine, formatDiags(resDup.Diagnostics))
+		}
+		if d.Hint == "" {
+			t.Errorf("expected non-empty Hint on syntax diagnostic: %+v", d)
+		}
+		if !strings.Contains(d.Message, "line ") {
+			t.Errorf("expected line number context in Message: %q", d.Message)
+		}
+	}
+}

@@ -185,14 +185,17 @@ type NodeRequest struct {
 // defaults to "ok". WaitKind/WaitMessage/WaitSignal/WakeAt describe a
 // durable wait when Status is "waiting".
 type NodeResponse struct {
-	Status      string
-	Outputs     map[string]eusocia.Value
-	CostMicros  int64
-	Evidence    []string
-	WaitKind    string
-	WaitMessage string
-	WaitSignal  string
-	WakeAt      string
+	Status         string
+	Outputs        map[string]eusocia.Value
+	CostMicros     int64
+	Evidence       []string
+	WaitKind       string
+	WaitMessage    string
+	WaitSignal     string
+	WakeAt         string
+	FaultKind      string
+	FaultDigest    string
+	FaultResources []string
 }
 
 // LocalOptions configures a local Executor.
@@ -227,6 +230,9 @@ type LocalOptions struct {
 	RunID string
 	// ResumeRunID resumes an existing durable execution from its journal without re-running completed nodes.
 	ResumeRunID string
+	// AllowPlanPatch permits resuming with an updated IR SemanticPlanHash while
+	// still replaying already-completed nodes verbatim.
+	AllowPlanPatch bool
 	// Now optionally supplies the wall-clock time used for durable timers. Defaults to time.Now.
 	Now func() time.Time
 	// OnEvent, when set, receives events streamed by BYO adapters.
@@ -282,6 +288,9 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		}
 		if o.ResumeRunID != "" {
 			out.ResumeRunID = o.ResumeRunID
+		}
+		if o.AllowPlanPatch {
+			out.AllowPlanPatch = true
 		}
 		if o.Now != nil {
 			out.Now = o.Now

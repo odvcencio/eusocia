@@ -255,6 +255,10 @@ func (d *decoder) validateLiteral(kind LiteralKind, raw string, sp eusocia.Span)
 		_, err = DecodeQuotedString(raw)
 	case LitMultilineString:
 		_, err = DecodeMultilineString(raw)
+	case LitRawMultilineString:
+		_, err = DecodeRawMultilineString(raw)
+	case LitHeredoc:
+		_, err = DecodeHeredoc(raw)
 	case LitRawCommand:
 		_, err = DecodeRawCommand(raw)
 	default:
@@ -329,6 +333,12 @@ func (d *decoder) decodeLiteral(n *gotreesitter.Node) Expr {
 	case "multiline_string":
 		d.validateLiteral(LitMultilineString, raw, sp)
 		return &LiteralExpr{Kind: LitMultilineString, Raw: raw, Span: sp}
+	case "raw_multiline_string":
+		d.validateLiteral(LitRawMultilineString, raw, sp)
+		return &LiteralExpr{Kind: LitRawMultilineString, Raw: raw, Span: sp}
+	case "raw_heredoc":
+		d.validateLiteral(LitHeredoc, raw, sp)
+		return &LiteralExpr{Kind: LitHeredoc, Raw: raw, Span: sp}
 	case "raw_command":
 		d.validateLiteral(LitRawCommand, raw, sp)
 		return &LiteralExpr{Kind: LitRawCommand, Raw: raw, Span: sp}
@@ -362,6 +372,20 @@ func (d *decoder) decodedString(n *gotreesitter.Node) string {
 			d.literalDiag(d.span(n), LitMultilineString.String(), raw, err)
 		}
 		return strings.Trim(raw, "\"")
+	case "raw_multiline_string":
+		if v, err := DecodeRawMultilineString(raw); err == nil {
+			return v
+		} else {
+			d.literalDiag(d.span(n), LitRawMultilineString.String(), raw, err)
+		}
+		return strings.TrimPrefix(strings.Trim(raw, "\""), "r")
+	case "raw_heredoc":
+		if v, err := DecodeHeredoc(raw); err == nil {
+			return v
+		} else {
+			d.literalDiag(d.span(n), LitHeredoc.String(), raw, err)
+		}
+		return raw
 	default:
 		return raw
 	}
@@ -604,7 +628,12 @@ func (d *decoder) decodeItem(n *gotreesitter.Node, depth int) Item {
 		}
 		return decl
 	case "for_decl":
+		kw := "for"
+		if ch := d.children(n); len(ch) > 0 && d.text(ch[0]) == "for_each" {
+			kw = "for_each"
+		}
 		decl := &ForDecl{
+			Keyword: kw,
 			Binding: d.text(d.fieldChild(n, "item", "identifier")),
 			Span:    d.span(n),
 		}
@@ -988,7 +1017,7 @@ func (d *decoder) decodeExpr(n *gotreesitter.Node, depth int) Expr {
 			return d.decodeExpr(c, depth+1)
 		}
 		return nil
-	case "literal", "string", "multiline_string", "raw_command", "boolean",
+	case "literal", "string", "multiline_string", "raw_multiline_string", "raw_heredoc", "raw_command", "boolean",
 		"integer", "decimal", "duration", "byte_size", "money", "null":
 		return d.decodeLiteral(n)
 	case "list_expr":

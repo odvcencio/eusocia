@@ -99,7 +99,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 			if prevState.Status == journal.StatusCanceled || prevState.CancelRequested {
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: run was canceled and cannot be resumed", prevState.RunID)
 			}
-			if prevState.SemanticPlanHash != "" && hash != "" && prevState.SemanticPlanHash != hash {
+			if !opts.AllowPlanPatch && prevState.SemanticPlanHash != "" && hash != "" && prevState.SemanticPlanHash != hash {
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash},
 					fmt.Errorf("local-shell: resume %s: plan semantic hash mismatch (recorded=%s current=%s)", prevState.RunID, prevState.SemanticPlanHash, hash)
 			}
@@ -850,6 +850,9 @@ func execExpansionRegion(ctx context.Context, r *eusocia.Region, st *execState, 
 		ivars["value"] = item
 		ivars["axis"] = item
 		ivars["index"] = intVal(int64(i))
+		if r.BindVar != "" {
+			ivars[r.BindVar] = item
+		}
 		s := execNormalUnits(ctx, r, st, ivars)
 		overall = combineStatus(overall, s)
 		collectRegionExports(ctx, r, st, ivars)
@@ -1631,9 +1634,15 @@ func execKindHandler(ctx context.Context, node *eusocia.Node, handler NodeHandle
 	if status == statusWaiting && ec.st != nil && node != nil {
 		waitKind := resp.WaitKind
 		if waitKind == "" {
+			waitKind = resp.FaultKind
+		}
+		if waitKind == "" {
 			waitKind = kindName(node)
 		}
 		ec.st.noteWait(node.ID, waitKind, resp.WaitMessage, resp.WaitSignal, resp.WakeAt)
+		if strings.TrimSpace(resp.FaultKind) != "" && ec.st.runLog != nil {
+			_ = ec.st.runLog.RecordNodeFaulted(node.ID, resp.FaultKind, resp.WaitMessage, resp.FaultResources, resp.FaultDigest)
+		}
 	}
 	var outputs map[string]eusocia.Value
 	if len(resp.Outputs) > 0 {

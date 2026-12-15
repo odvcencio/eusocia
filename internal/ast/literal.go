@@ -535,8 +535,66 @@ func DecodeMultilineString(raw string) (string, error) {
 	if len(raw) < 2*len(delim) || !strings.HasPrefix(raw, delim) || !strings.HasSuffix(raw, delim) {
 		return "", fmt.Errorf("multiline string %q: must begin and end with %s delimiters", raw, delim)
 	}
-	inner := raw[len(delim) : len(raw)-len(delim)]
+	return decodeTripleQuotedInner(raw[len(delim) : len(raw)-len(delim)]), nil
+}
 
+// DecodeRawMultilineString decodes an r"""...""" raw multiline string literal
+// using the same dedent rules without interpreting backslash escapes.
+func DecodeRawMultilineString(raw string) (string, error) {
+	const prefix = "r\"\"\""
+	const suffix = "\"\"\""
+	if len(raw) < len(prefix)+len(suffix) || !strings.HasPrefix(raw, prefix) || !strings.HasSuffix(raw, suffix) {
+		return "", fmt.Errorf("raw multiline string %q: must begin with %s and end with %s", raw, prefix, suffix)
+	}
+	return decodeTripleQuotedInner(raw[len(prefix) : len(raw)-len(suffix)]), nil
+}
+
+// DecodeHeredoc decodes a <<TAG ... TAG (raw) or <<-TAG ... TAG (dedented)
+// heredoc literal preserved verbatim in Result.Source.
+func DecodeHeredoc(raw string) (string, error) {
+	if !strings.HasPrefix(raw, "<<") {
+		return "", fmt.Errorf(`single-quoted string literals are not valid; use "...", r"""...""", or <<-EOF`)
+	}
+	nl := strings.IndexByte(raw, '\n')
+	if nl < 0 {
+		return "", fmt.Errorf("heredoc %q: missing header newline", raw)
+	}
+	header := strings.TrimRight(strings.TrimSuffix(raw[2:nl], "\r"), " \t")
+	dedent := strings.HasPrefix(header, "-")
+	if dedent {
+		header = header[1:]
+	}
+	if header == "" {
+		return "", fmt.Errorf("heredoc %q: empty delimiter tag", raw)
+	}
+	rest := raw[nl+1:]
+	lastNL := strings.LastIndexByte(rest, '\n')
+	var body, closeLine string
+	if lastNL < 0 {
+		body = ""
+		closeLine = rest
+	} else {
+		body = rest[:lastNL]
+		body = strings.TrimSuffix(body, "\r")
+		closeLine = rest[lastNL+1:]
+	}
+	closeCheck := strings.TrimSuffix(closeLine, "\r")
+	if dedent {
+		closeCheck = strings.TrimLeft(closeCheck, " \t")
+	}
+	if closeCheck != header {
+		return "", fmt.Errorf("heredoc: expected closing delimiter %q, got %q", header, closeCheck)
+	}
+	if lastNL < 0 {
+		return "", nil
+	}
+	if dedent {
+		return dedentLines(splitLines(body)), nil
+	}
+	return strings.ReplaceAll(body, "\r\n", "\n"), nil
+}
+
+func decodeTripleQuotedInner(inner string) string {
 	// Step 2: opening newline.
 	switch {
 	case strings.HasPrefix(inner, "\r\n"):
@@ -554,8 +612,10 @@ func DecodeMultilineString(raw string) (string, error) {
 		inner = inner[:end]
 	}
 
-	lines := splitLines(inner)
+	return dedentLines(splitLines(inner))
+}
 
+func dedentLines(lines []string) string {
 	// Step 4: common leading space/tab prefix of non-blank lines.
 	common := ""
 	seen := false
@@ -585,7 +645,7 @@ func DecodeMultilineString(raw string) (string, error) {
 		}
 		out[i] = strings.TrimPrefix(line, common)
 	}
-	return strings.Join(out, "\n"), nil
+	return strings.Join(out, "\n")
 }
 
 // splitLines splits s on "\n", treating a "\r\n" pair as one separator.

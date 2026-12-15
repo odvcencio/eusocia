@@ -29,6 +29,7 @@ const (
 	EventRunStarted     EventKind = "run_started"
 	EventNodeCompleted  EventKind = "node_completed"
 	EventNodeWaiting    EventKind = "node_waiting"
+	EventNodeFaulted    EventKind = "node_faulted"
 	EventApprovalDecide EventKind = "approval_decided"
 	EventSignalReceived EventKind = "signal_received"
 	EventRunResumed     EventKind = "run_resumed"
@@ -70,6 +71,11 @@ type Event struct {
 	WaitMessage string `json:"wait_message,omitempty"`
 	WaitSignal  string `json:"wait_signal,omitempty"`
 	WakeAt      string `json:"wake_at,omitempty"`
+
+	FaultKind      string   `json:"fault_kind,omitempty"`
+	FaultSummary   string   `json:"fault_summary,omitempty"`
+	FaultResources []string `json:"fault_resources,omitempty"`
+	FaultDigest    string   `json:"fault_digest,omitempty"`
 
 	Approved  *bool  `json:"approved,omitempty"`
 	Reason    string `json:"reason,omitempty"`
@@ -119,6 +125,17 @@ type SignalRecord struct {
 	ReceivedAt string `json:"received_at"`
 }
 
+// FaultRecord captures a typed subgraph escalation or scope fault emitted
+// during execution so an external conductor can patch and resume the run.
+type FaultRecord struct {
+	NodeID    string   `json:"node_id"`
+	FaultKind string   `json:"fault_kind"`
+	Summary   string   `json:"summary,omitempty"`
+	Resources []string `json:"resources,omitempty"`
+	Digest    string   `json:"digest,omitempty"`
+	FaultedAt string   `json:"faulted_at"`
+}
+
 // RunMeta initializes a new durable run journal.
 type RunMeta struct {
 	RunID            string
@@ -151,6 +168,7 @@ type RunState struct {
 	WaitUntil        string                    `json:"wait_until,omitempty"`
 	Completed        map[string]CompletedNode  `json:"completed,omitempty"`
 	Waits            map[string]WaitingNode    `json:"waits,omitempty"`
+	Faults           map[string]FaultRecord    `json:"faults,omitempty"`
 	Approvals        map[string]ApprovalRecord `json:"approvals,omitempty"`
 	Signals          map[string]SignalRecord   `json:"signals,omitempty"`
 	TotalCostMicros  int64                     `json:"total_cost_micros,omitempty"`
@@ -558,6 +576,20 @@ func (l *RunLog) RecordNodeWaiting(nodeID, kind, message, signal, wakeAt string)
 	})
 }
 
+// RecordNodeFaulted appends a typed fault trap record for nodeID (e.g. a
+// worker scope_fault escalation) so a conductor can patch and resume.
+func (l *RunLog) RecordNodeFaulted(nodeID, faultKind, summary string, resources []string, digest string) error {
+	return l.appendEvent(Event{
+		Kind:           EventNodeFaulted,
+		At:             time.Now().UTC().Format(time.RFC3339Nano),
+		NodeID:         nodeID,
+		FaultKind:      faultKind,
+		FaultSummary:   summary,
+		FaultResources: append([]string(nil), resources...),
+		FaultDigest:    digest,
+	})
+}
+
 // RecordRunResumed marks a resumed execution attempt in the WAL.
 // RecordRunResumed marks a resumed execution attempt in the WAL.
 func (l *RunLog) RecordRunResumed() error {
@@ -749,6 +781,7 @@ func replayJournalFile(path string) (RunState, uint64, int64, error) {
 	state := RunState{
 		Completed: make(map[string]CompletedNode),
 		Waits:     make(map[string]WaitingNode),
+		Faults:    make(map[string]FaultRecord),
 		Approvals: make(map[string]ApprovalRecord),
 		Signals:   make(map[string]SignalRecord),
 	}
@@ -893,6 +926,7 @@ func applyEvent(st *RunState, ev Event) {
 			CompletedAt: ev.At,
 		}
 		delete(st.Waits, ev.NodeID)
+		delete(st.Faults, ev.NodeID)
 		if st.WaitingNodeID == ev.NodeID {
 			st.WaitingNodeID = ""
 			st.WaitKind = ""
@@ -916,6 +950,15 @@ func applyEvent(st *RunState, ev Event) {
 			Signal:    ev.WaitSignal,
 			WakeAt:    ev.WakeAt,
 			CreatedAt: ev.At,
+		}
+	case EventNodeFaulted:
+		st.Faults[ev.NodeID] = FaultRecord{
+			NodeID:    ev.NodeID,
+			FaultKind: ev.FaultKind,
+			Summary:   ev.FaultSummary,
+			Resources: append([]string(nil), ev.FaultResources...),
+			Digest:    ev.FaultDigest,
+			FaultedAt: ev.At,
 		}
 	case EventApprovalDecide:
 		approved := false
@@ -983,6 +1026,9 @@ func ensureStateMaps(st *RunState) {
 	}
 	if st.Waits == nil {
 		st.Waits = make(map[string]WaitingNode)
+	}
+	if st.Faults == nil {
+		st.Faults = make(map[string]FaultRecord)
 	}
 	if st.Approvals == nil {
 		st.Approvals = make(map[string]ApprovalRecord)
