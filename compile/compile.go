@@ -27,6 +27,7 @@ import (
 	"github.com/odvcencio/eusocia/target/githubactions"
 	"github.com/odvcencio/eusocia/target/irjson"
 	"github.com/odvcencio/eusocia/target/local"
+	"github.com/odvcencio/eusocia/target/slurm"
 )
 
 // Options controls compilation.
@@ -116,6 +117,8 @@ func resolveTarget(opts Options) (eusocia.Target, error) {
 		return githubactions.NewTarget(), nil
 	case local.TargetID: // "local-shell"
 		return local.NewTarget(), nil
+	case slurm.TargetID: // "slurm"
+		return slurm.NewTarget(), nil
 	default:
 		return nil, fmt.Errorf("compile: unknown target %q", opts.TargetName)
 	}
@@ -216,6 +219,8 @@ func EmitTarget(ir *eusocia.IR, targetName string, out io.Writer) ([]eusocia.Dia
 		return EmitIRJSON(ir, out)
 	case githubactions.TargetID:
 		return Emit(ir, githubactions.NewTarget(), githubactions.NewEmitter(), out)
+	case slurm.TargetID:
+		return Emit(ir, slurm.NewTarget(), slurm.NewEmitter(), out)
 	case local.TargetID:
 		return nil, fmt.Errorf("compile: emit: target %q is an execution target and cannot be emitted (use run instead)", targetName)
 	default:

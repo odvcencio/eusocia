@@ -195,6 +195,7 @@ var genericAttrSet = func() map[string]bool {
 // resolved as dialect kinds.
 var builtinExprFuncs = map[string]bool{
 	"secret": true, "artifact": true, "env": true, "getenv": true,
+	"manifest": true, "file_pairs": true, "glob": true,
 }
 
 // resolvedKind is the result of dialect/kind resolution.

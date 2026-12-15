@@ -220,6 +220,10 @@ type LocalOptions struct {
 	NoCache bool
 	// RefreshCache bypasses action cache lookups while still publishing fresh results.
 	RefreshCache bool
+	// CacheDigestMode selects how cached artifacts are fingerprinted ("sha256", "stat", "merkle").
+	CacheDigestMode string
+	// ZeroCopyArtifacts prefers zero-copy hardlink staging when caching/restoring artifacts.
+	ZeroCopyArtifacts bool
 	// CacheDir overrides the action cache root (defaults to <workDir>/.eusocia/cache).
 	CacheDir string
 	// HistoryBackend selects the history storage engine ("corkscrew" or "json").
@@ -273,6 +277,12 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		}
 		if o.RefreshCache {
 			out.RefreshCache = true
+		}
+		if o.CacheDigestMode != "" {
+			out.CacheDigestMode = o.CacheDigestMode
+		}
+		if o.ZeroCopyArtifacts {
+			out.ZeroCopyArtifacts = true
 		}
 		if o.CacheDir != "" {
 			out.CacheDir = o.CacheDir

@@ -19,6 +19,7 @@ import (
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/adapter/stdio"
 	"github.com/odvcencio/eusocia/cache"
+	"github.com/odvcencio/eusocia/dataset"
 	"github.com/odvcencio/eusocia/execution"
 	"github.com/odvcencio/eusocia/history"
 	"github.com/odvcencio/eusocia/journal"
@@ -482,7 +483,15 @@ func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockf
 			cacheDir = filepath.Join(rt.WorkDir, ".eusocia", "cache")
 		}
 		if cacheDir != "" {
-			if ac, err := cache.NewActionCache(cacheDir); err == nil {
+			digestMode := cache.DigestMode(opts.CacheDigestMode)
+			zeroCopy := opts.ZeroCopyArtifacts
+			if digestMode == "" {
+				digestMode = cache.DigestMode(irDigestMode(ir))
+			}
+			if ac, err := cache.NewActionCacheWithOptions(cacheDir, cache.Options{
+				DigestMode: digestMode,
+				ZeroCopy:   zeroCopy,
+			}); err == nil {
 				st.actionCache = ac
 			}
 		}
@@ -803,7 +812,11 @@ func execRegionOnce(ctx context.Context, r *eusocia.Region, st *execState, vars 
 	case eusocia.RegionRace:
 		return execRaceRegion(ctx, r, st, vars)
 	case eusocia.RegionScatter, eusocia.RegionMatrix:
-		if items, ok := expansionItems(ctx, r, st, vars); ok {
+		if items, ok, err := expansionItems(ctx, r, st, vars); err != nil {
+			st.noteInfra(err)
+			markSubtreeStatus(st, r, statusInfra)
+			return statusInfra
+		} else if ok {
 			return execExpansionRegion(ctx, r, st, vars, items)
 		}
 		return execNormalUnits(ctx, r, st, vars)
@@ -814,22 +827,22 @@ func execRegionOnce(ctx context.Context, r *eusocia.Region, st *execState, vars 
 	}
 }
 
-func expansionItems(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) ([]eusocia.Value, bool) {
+func expansionItems(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) ([]eusocia.Value, bool, error) {
 	if r.Collection == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	ec := evalCtx{ctx: ctx, st: st, vars: vars}
 	v, err := ec.eval(*r.Collection)
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	switch v.Kind {
 	case eusocia.ValueList:
-		return v.List, true
+		return v.List, true, nil
 	case eusocia.ValueNull, "":
-		return nil, false
+		return nil, false, nil
 	default:
-		return []eusocia.Value{v}, true
+		return []eusocia.Value{v}, true, nil
 	}
 }
 
@@ -2480,6 +2493,12 @@ func (ec evalCtx) resolveEnv(name string) string {
 
 func (ec evalCtx) resolveLiteral(v eusocia.Value) (eusocia.Value, error) {
 	switch v.Kind {
+	case eusocia.ValueString:
+		v.String = ec.interpolateKnownVars(v.String)
+		return v, nil
+	case eusocia.ValueCommand:
+		v.Command = ec.interpolateKnownVars(v.Command)
+		return v, nil
 	case eusocia.ValueSecretRef:
 		s, err := ec.resolveSecret(v.SecretRef)
 		if err != nil {
@@ -2640,6 +2659,62 @@ func (ec evalCtx) evalCall(expr eusocia.Expr) (eusocia.Value, error) {
 			return strVal(valueToString(v)), nil
 		}
 		return strVal(""), nil
+	case "manifest":
+		workDir := ""
+		if ec.st != nil {
+			workDir = ec.st.rt.WorkDir
+		}
+		relPath, err := ec.evalStringArg(expr, "path", 0)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		delim := rune(0)
+		if dStr, derr := ec.evalNamedStringArg(expr, "delimiter"); derr == nil && len(dStr) > 0 {
+			delim = rune(dStr[0])
+		}
+		var reqCols []string
+		if reqExpr, has := expr.NamedArgs["required"]; has {
+			if rv, rerr := ec.eval(reqExpr); rerr == nil && rv.Kind == eusocia.ValueList {
+				for _, el := range rv.List {
+					if s := strings.TrimSpace(valueToString(el)); s != "" {
+						reqCols = append(reqCols, s)
+					}
+				}
+			}
+		}
+		rows, err := dataset.LoadManifest(workDir, relPath, delim, reqCols)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: rows}, nil
+	case "file_pairs":
+		workDir := ""
+		if ec.st != nil {
+			workDir = ec.st.rt.WorkDir
+		}
+		pattern, err := ec.evalStringArg(expr, "pattern", 0)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		rows, err := dataset.LoadFilePairs(workDir, pattern)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: rows}, nil
+	case "glob":
+		workDir := ""
+		if ec.st != nil {
+			workDir = ec.st.rt.WorkDir
+		}
+		pattern, err := ec.evalStringArg(expr, "pattern", 0)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		rows, err := dataset.LoadGlob(workDir, pattern)
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: rows}, nil
 	default:
 		if len(expr.Args) == 1 {
 			return ec.eval(expr.Args[0])
@@ -2778,10 +2853,74 @@ func valuesEqual(a, b eusocia.Value) bool {
 	return valueToString(a) == valueToString(b)
 }
 
+func (ec evalCtx) evalStringArg(expr eusocia.Expr, name string, pos int) (string, error) {
+	if ex, ok := expr.NamedArgs[name]; ok {
+		v, err := ec.eval(ex)
+		if err != nil {
+			return "", err
+		}
+		return valueToString(v), nil
+	}
+	if pos >= 0 && pos < len(expr.Args) {
+		v, err := ec.eval(expr.Args[pos])
+		if err != nil {
+			return "", err
+		}
+		return valueToString(v), nil
+	}
+	return "", fmt.Errorf("local-shell: call %q missing argument %q", expr.Callee, name)
+}
+
+func (ec evalCtx) evalNamedStringArg(expr eusocia.Expr, name string) (string, error) {
+	if ex, ok := expr.NamedArgs[name]; ok {
+		v, err := ec.eval(ex)
+		if err != nil {
+			return "", err
+		}
+		return valueToString(v), nil
+	}
+	return "", fmt.Errorf("missing %q", name)
+}
+
+func irDigestMode(ir *eusocia.IR) string {
+	if ir == nil {
+		return ""
+	}
+	var find func(r *eusocia.Region) string
+	find = func(r *eusocia.Region) string {
+		for _, a := range r.Config {
+			if a.Name == "digest_mode" && a.Value.Literal != nil && a.Value.Literal.String != "" {
+				return a.Value.Literal.String
+			}
+		}
+		for _, n := range r.Nodes {
+			for _, a := range n.Config {
+				if a.Name == "digest_mode" && a.Value.Literal != nil && a.Value.Literal.String != "" {
+					return a.Value.Literal.String
+				}
+			}
+		}
+		for i := range r.Children {
+			if m := find(&r.Children[i]); m != "" {
+				return m
+			}
+		}
+		return ""
+	}
+	return find(&ir.Root)
+}
+
 func (ec evalCtx) lookupIdent(name string) eusocia.Value {
 	if ec.vars != nil {
 		if v, ok := ec.vars[name]; ok {
 			return v
+		}
+		if base, field, hasDot := strings.Cut(name, "."); hasDot {
+			if bval, ok := ec.vars[base]; ok && bval.Kind == eusocia.ValueMap {
+				if fv, exists := bval.Map[field]; exists {
+					return fv
+				}
+			}
 		}
 	}
 	if ec.st != nil {
@@ -2802,6 +2941,53 @@ func (ec evalCtx) lookupIdent(name string) eusocia.Value {
 		}
 	}
 	return nullVal()
+}
+
+func (ec evalCtx) interpolateKnownVars(s string) string {
+	if !strings.Contains(s, "${") || len(ec.vars) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "${")
+		if idx < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		b.WriteString(s[i : i+idx])
+		start := i + idx + 2
+		end := strings.IndexByte(s[start:], '}')
+		if end < 0 {
+			b.WriteString(s[i+idx:])
+			break
+		}
+		key := strings.TrimSpace(s[start : start+end])
+		if val, ok := ec.lookupVarOnly(key); ok {
+			b.WriteString(valueToString(val))
+		} else {
+			b.WriteString(s[i+idx : start+end+1])
+		}
+		i = start + end + 1
+	}
+	return b.String()
+}
+
+func (ec evalCtx) lookupVarOnly(key string) (eusocia.Value, bool) {
+	if key == "" || ec.vars == nil {
+		return eusocia.Value{}, false
+	}
+	if v, ok := ec.vars[key]; ok {
+		return v, true
+	}
+	if base, field, hasDot := strings.Cut(key, "."); hasDot {
+		if bval, ok := ec.vars[base]; ok && bval.Kind == eusocia.ValueMap {
+			if fv, exists := bval.Map[field]; exists {
+				return fv, true
+			}
+		}
+	}
+	return eusocia.Value{}, false
 }
 
 func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {

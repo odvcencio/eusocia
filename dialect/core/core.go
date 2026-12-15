@@ -497,6 +497,13 @@ func addExecAttrs(b *eusocia.KindBuilder) *eusocia.KindBuilder {
 		Optional("env", mapOf(stringType()), nil, "environment variables; values may be secret or env references").
 		Optional("inputs", mapOf(artifactType()), nil, "named input artifacts").
 		Optional("outputs", mapOf(artifactType()), nil, "named output artifacts").
+		Optional("artifacts", listOf(artifactType()), nil, "zero-copy staged artifact inputs").
+		Optional("cpu", decimalType(), nil, "CPU quota / cores requested").
+		Optional("memory", bytesType(), nil, "memory quota limit").
+		Optional("gpu", stringType(), nil, "accelerator/GPU specification (e.g. a100:1)").
+		Optional("partition", stringType(), nil, "cluster queue or partition name (for batch targets such as slurm)").
+		Optional("account", stringType(), nil, "cluster billing/allocation account (for batch targets such as slurm)").
+		Optional("digest_mode", stringType(), nil, "artifact cache digest strategy: sha256, stat, or merkle").
 		Optional("when", boolType(), nil, "run only when this predicate is true").
 		Optional("condition", boolType(), nil, "alias for when").
 		Optional("timeout", durationType(), nil, "generic timeout control").

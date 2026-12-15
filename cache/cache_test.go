@@ -3,6 +3,7 @@ package cache
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,5 +105,45 @@ func TestActionCache_SecurityAndValidation(t *testing.T) {
 	got.Artifacts[0].RelPath = "escape/pwn.txt"
 	if err := c.Restore(got, workDir); err == nil {
 		t.Fatal("expected Restore through symlink parent to fail")
+	}
+}
+
+func TestActionCache_FastStatMerkleAndZeroCopy(t *testing.T) {
+	for _, mode := range []DigestMode{DigestFastStat, DigestMerkle} {
+		t.Run(string(mode), func(t *testing.T) {
+			workDir := t.TempDir()
+			cacheDir := filepath.Join(workDir, ".eusocia", "cache")
+			c, err := NewActionCacheWithOptions(cacheDir, Options{DigestMode: mode, ZeroCopy: true})
+			if err != nil {
+				t.Fatalf("NewActionCacheWithOptions: %v", err)
+			}
+			payload := make([]byte, 128<<10)
+			for i := range payload {
+				payload[i] = byte(i % 251)
+			}
+			outPath := filepath.Join(workDir, "shard.parquet")
+			if err := os.WriteFile(outPath, payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Put("sha256:k_"+string(mode), CachedResult{NodeID: "root.train"}, workDir, []string{"shard.parquet"}); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			got, ok, err := c.Get("sha256:k_" + string(mode))
+			if err != nil || !ok || len(got.Artifacts) != 1 {
+				t.Fatalf("Get: ok=%v err=%v artifacts=%+v", ok, err, got.Artifacts)
+			}
+			if !strings.HasPrefix(got.Artifacts[0].Digest, string(mode)+":") {
+				t.Fatalf("expected %s: digest, got %q", mode, got.Artifacts[0].Digest)
+			}
+
+			restoreDir := t.TempDir()
+			if err := c.Restore(got, restoreDir); err != nil {
+				t.Fatalf("Restore: %v", err)
+			}
+			restored, err := os.ReadFile(filepath.Join(restoreDir, "shard.parquet"))
+			if err != nil || len(restored) != len(payload) || restored[0] != payload[0] {
+				t.Fatalf("restored mismatch: len=%d err=%v", len(restored), err)
+			}
+		})
 	}
 }

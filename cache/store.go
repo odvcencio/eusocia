@@ -4,6 +4,7 @@ package cache
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,31 @@ import (
 
 // DefaultRootDir is the default step cache directory under a workspace.
 const DefaultRootDir = ".eusocia/cache"
+
+// DigestMode selects how artifacts are fingerprinted into the CAS.
+type DigestMode string
+
+const (
+	// DigestSHA256 streams full file content through SHA-256 (default).
+	DigestSHA256 DigestMode = "sha256"
+	// DigestFastStat computes an O(1) fingerprint from file size, mtime_ns, and
+	// 64 KiB head+tail samples for multi-hundred-GB artifacts.
+	DigestFastStat DigestMode = "stat"
+	// DigestMerkle hashes 4 MiB chunks into a Merkle tree root digest.
+	DigestMerkle DigestMode = "merkle"
+)
+
+const (
+	merkleChunkBytes       = 4 << 20
+	fastStatSampleBytes    = 64 << 10
+	autoZeroCopySizeThresh = 16 << 20
+)
+
+// Options configures ActionCache behavior.
+type Options struct {
+	DigestMode DigestMode
+	ZeroCopy   bool
+}
 
 // OutputArtifact records one cached file output by workspace-relative path and blob digest.
 type OutputArtifact struct {
@@ -47,16 +73,28 @@ type GCReport struct {
 
 // ActionCache is a local content-addressed step action cache.
 type ActionCache struct {
-	rootDir string
+	rootDir    string
+	digestMode DigestMode
+	zeroCopy   bool
 }
 
 // NewActionCache opens (creating if needed) a step cache rooted at rootDir.
 func NewActionCache(rootDir string) (*ActionCache, error) {
+	return NewActionCacheWithOptions(rootDir, Options{})
+}
+
+// NewActionCacheWithOptions opens a step cache rooted at rootDir using opts.
+func NewActionCacheWithOptions(rootDir string, opts Options) (*ActionCache, error) {
 	if strings.TrimSpace(rootDir) == "" {
 		rootDir = DefaultRootDir
 	}
-	c := &ActionCache{rootDir: rootDir}
-	for _, dir := range []string{c.rootDir, c.actionsDir(), c.blobsDir()} {
+	mode := normalizeDigestMode(opts.DigestMode)
+	c := &ActionCache{
+		rootDir:    rootDir,
+		digestMode: mode,
+		zeroCopy:   opts.ZeroCopy,
+	}
+	for _, dir := range []string{c.rootDir, c.actionsDir(), c.blobsRoot()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("cache: create %s: %w", dir, err)
 		}
@@ -64,8 +102,29 @@ func NewActionCache(rootDir string) (*ActionCache, error) {
 	return c, nil
 }
 
+func normalizeDigestMode(mode DigestMode) DigestMode {
+	switch DigestMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
+	case DigestFastStat:
+		return DigestFastStat
+	case DigestMerkle:
+		return DigestMerkle
+	default:
+		return DigestSHA256
+	}
+}
+
 func (c *ActionCache) actionsDir() string { return filepath.Join(c.rootDir, "actions") }
-func (c *ActionCache) blobsDir() string   { return filepath.Join(c.rootDir, "blobs", "sha256") }
+func (c *ActionCache) blobsRoot() string  { return filepath.Join(c.rootDir, "blobs") }
+func (c *ActionCache) blobsDir() string {
+	return filepath.Join(c.blobsRoot(), string(c.effectiveMode()))
+}
+
+func (c *ActionCache) effectiveMode() DigestMode {
+	if c == nil || c.digestMode == "" {
+		return DigestSHA256
+	}
+	return c.digestMode
+}
 
 func (c *ActionCache) actionPath(key string) string {
 	clean := strings.TrimPrefix(key, "sha256:")
@@ -74,35 +133,44 @@ func (c *ActionCache) actionPath(key string) string {
 	return filepath.Join(c.actionsDir(), clean+".json")
 }
 
-// isValidDigest reports whether digest matches ^sha256:[0-9a-f]{64}$.
-func isValidDigest(digest string) bool {
-	const prefix = "sha256:"
-	if len(digest) != len(prefix)+64 || !strings.HasPrefix(digest, prefix) {
-		return false
+func splitDigest(digest string) (scheme, hexPart string, ok bool) {
+	s, h, found := strings.Cut(digest, ":")
+	if !found || len(h) != 64 {
+		return "", "", false
 	}
-	for _, r := range digest[len(prefix):] {
+	switch DigestMode(s) {
+	case DigestSHA256, DigestFastStat, DigestMerkle:
+	default:
+		return "", "", false
+	}
+	for _, r := range h {
 		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
-			return false
+			return "", "", false
 		}
 	}
-	return true
+	return s, h, true
+}
+
+// isValidDigest reports whether digest matches ^(sha256|stat|merkle):[0-9a-f]{64}$.
+func isValidDigest(digest string) bool {
+	_, _, ok := splitDigest(digest)
+	return ok
 }
 
 // blobPathChecked validates digest before constructing any path from it,
 // so a traversal digest such as "sha256:../../etc/passwd" can never escape
 // the blob store. It returns an error for any malformed digest.
 func (c *ActionCache) blobPathChecked(digest string) (string, error) {
-	if !isValidDigest(digest) {
+	scheme, hexPart, ok := splitDigest(digest)
+	if !ok {
 		return "", fmt.Errorf("cache: invalid digest %q", digest)
 	}
-	hexPart := strings.TrimPrefix(digest, "sha256:")
 	prefix := hexPart[:2]
-	return filepath.Join(c.blobsDir(), prefix, hexPart), nil
+	return filepath.Join(c.blobsRoot(), scheme, prefix, hexPart), nil
 }
 
 // blobPath returns the blob path for a valid digest, or "" for an invalid
-// one (the invalid-path signal; callers that can fail should prefer
-// blobPathChecked).
+// one.
 func (c *ActionCache) blobPath(digest string) string {
 	p, err := c.blobPathChecked(digest)
 	if err != nil {
@@ -139,23 +207,114 @@ func (c *ActionCache) Get(key string) (CachedResult, bool, error) {
 }
 
 func (c *ActionCache) verifyBlob(digest string) bool {
+	scheme, _, ok := splitDigest(digest)
+	if !ok {
+		return false
+	}
 	p, err := c.blobPathChecked(digest)
 	if err != nil {
 		return false
 	}
-	f, err := os.Open(p)
+	computed, _, err := digestFileWithMode(p, DigestMode(scheme))
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return false
-	}
-	return "sha256:"+hex.EncodeToString(h.Sum(nil)) == digest
+	return computed == digest
 }
 
-// Put stores res atomically after ingesting declared outputPaths from workDir into CAS.
+func digestFileWithMode(path string, mode DigestMode) (string, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", nil, err
+	}
+	switch normalizeDigestMode(mode) {
+	case DigestFastStat:
+		d, err := fastStatDigest(f, fi)
+		return d, fi, err
+	case DigestMerkle:
+		d, err := merkleDigest(f)
+		return d, fi, err
+	default:
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return "", nil, err
+		}
+		return "sha256:" + hex.EncodeToString(h.Sum(nil)), fi, nil
+	}
+}
+
+func fastStatDigest(f *os.File, fi os.FileInfo) (string, error) {
+	h := sha256.New()
+	var hdr [16]byte
+	binary.LittleEndian.PutUint64(hdr[0:8], uint64(fi.Size()))
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(fi.ModTime().UnixNano()))
+	_, _ = h.Write(hdr[:])
+
+	buf := make([]byte, fastStatSampleBytes)
+	headN, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", err
+	}
+	if headN > 0 {
+		_, _ = h.Write(buf[:headN])
+	}
+	if fi.Size() > int64(fastStatSampleBytes) {
+		if _, err := f.Seek(-int64(fastStatSampleBytes), io.SeekEnd); err == nil {
+			tailN, rerr := io.ReadFull(f, buf)
+			if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+				return "", rerr
+			}
+			if tailN > 0 {
+				_, _ = h.Write(buf[:tailN])
+			}
+		}
+	}
+	return "stat:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func merkleDigest(f *os.File) (string, error) {
+	buf := make([]byte, merkleChunkBytes)
+	var leaves [][32]byte
+	for {
+		n, err := io.ReadFull(f, buf)
+		if n > 0 {
+			leaves = append(leaves, sha256.Sum256(buf[:n]))
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if len(leaves) == 0 {
+		empty := sha256.Sum256(nil)
+		return "merkle:" + hex.EncodeToString(empty[:]), nil
+	}
+	for len(leaves) > 1 {
+		next := make([][32]byte, 0, (len(leaves)+1)/2)
+		for i := 0; i < len(leaves); i += 2 {
+			if i+1 < len(leaves) {
+				pair := sha256.New()
+				_, _ = pair.Write(leaves[i][:])
+				_, _ = pair.Write(leaves[i+1][:])
+				var node [32]byte
+				copy(node[:], pair.Sum(nil))
+				next = append(next, node)
+			} else {
+				next = append(next, leaves[i])
+			}
+		}
+		leaves = next
+	}
+	return "merkle:" + hex.EncodeToString(leaves[0][:]), nil
+}
+
 func pathWithinDir(base, target string) bool {
 	if target == base {
 		return true
@@ -163,6 +322,7 @@ func pathWithinDir(base, target string) bool {
 	return strings.HasPrefix(target, base+string(os.PathSeparator))
 }
 
+// Put stores res atomically after ingesting declared outputPaths from workDir into CAS.
 func (c *ActionCache) Put(key string, res CachedResult, workDir string, outputPaths []string) error {
 	if c == nil || strings.TrimSpace(key) == "" {
 		return fmt.Errorf("cache: key is required")
@@ -256,7 +416,8 @@ func (c *ActionCache) Put(key string, res CachedResult, workDir string, outputPa
 	return writeAtomic(c.actionPath(key), data, 0o644)
 }
 
-// Restore materializes any cached artifact files safely inside workDir.
+// Restore materializes any cached artifact files safely inside workDir, using
+// zero-copy hardlinks when enabled (or >= 16 MiB) and streaming copies otherwise.
 func (c *ActionCache) Restore(res CachedResult, workDir string) error {
 	if c == nil {
 		return fmt.Errorf("cache: nil cache")
@@ -289,9 +450,6 @@ func (c *ActionCache) Restore(res CachedResult, workDir string) error {
 			return fmt.Errorf("cache: output path %q escapes workspace", art.RelPath)
 		}
 		parent := filepath.Dir(target)
-		// Refuse a symlinked ancestor that resolves outside workDir
-		// before creating anything through it: find the deepest
-		// existing ancestor of the parent directory and resolve it.
 		ancestor := parent
 		for {
 			if _, err := os.Lstat(ancestor); err == nil {
@@ -330,16 +488,12 @@ func (c *ActionCache) Restore(res CachedResult, workDir string) error {
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("cache: stat output %q: %w", art.RelPath, err)
 		}
-		raw, err := os.ReadFile(blobPath)
-		if err != nil {
-			return fmt.Errorf("cache: read blob %s: %w", art.Digest, err)
-		}
 		mode := os.FileMode(art.Mode)
 		if mode == 0 {
 			mode = 0o644
 		}
-		if err := writeAtomic(target, raw, mode); err != nil {
-			return err
+		if err := materializeFile(blobPath, target, mode, c.zeroCopy); err != nil {
+			return fmt.Errorf("cache: restore %s: %w", art.RelPath, err)
 		}
 	}
 	return nil
@@ -381,11 +535,13 @@ func (c *ActionCache) GC(maxAge time.Duration) (GCReport, error) {
 			continue
 		}
 		for _, a := range res.Artifacts {
-			liveBlobs[strings.TrimPrefix(a.Digest, "sha256:")] = true
+			if _, hexPart, ok := splitDigest(a.Digest); ok {
+				liveBlobs[hexPart] = true
+			}
 		}
 	}
 
-	_ = filepath.WalkDir(c.blobsDir(), func(p string, d os.DirEntry, walkErr error) error {
+	_ = filepath.WalkDir(c.blobsRoot(), func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
 			return nil
 		}
@@ -403,17 +559,10 @@ func (c *ActionCache) GC(maxAge time.Duration) (GCReport, error) {
 }
 
 func (c *ActionCache) putBlobFile(path string) (string, error) {
-	f, err := os.Open(path)
+	digest, fi, err := digestFileWithMode(path, c.effectiveMode())
 	if err != nil {
-		return "", fmt.Errorf("cache: open output %q: %w", path, err)
+		return "", fmt.Errorf("cache: digest output %q: %w", path, err)
 	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return "", fmt.Errorf("cache: read output %q: %w", path, err)
-	}
-	sum := sha256.Sum256(data)
-	digest := "sha256:" + hex.EncodeToString(sum[:])
 	dst, err := c.blobPathChecked(digest)
 	if err != nil {
 		return "", err
@@ -424,10 +573,65 @@ func (c *ActionCache) putBlobFile(path string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", fmt.Errorf("cache: create blob dir: %w", err)
 	}
-	if err := writeAtomic(dst, data, 0o644); err != nil {
+	if err := materializeFile(path, dst, 0o644, c.zeroCopy || fi.Size() >= autoZeroCopySizeThresh); err != nil {
 		return "", err
 	}
 	return digest, nil
+}
+
+func materializeFile(srcPath, dstPath string, mode os.FileMode, preferZeroCopy bool) error {
+	srcInfo, err := os.Stat(srcPath)
+	if err != nil {
+		return fmt.Errorf("cache: stat %q: %w", srcPath, err)
+	}
+	dir := filepath.Dir(dstPath)
+	if preferZeroCopy || srcInfo.Size() >= autoZeroCopySizeThresh {
+		tmpProbe, cerr := os.CreateTemp(dir, ".tmp-link-*")
+		if cerr == nil {
+			tmpPath := tmpProbe.Name()
+			_ = tmpProbe.Close()
+			_ = os.Remove(tmpPath)
+			if lerr := os.Link(srcPath, tmpPath); lerr == nil {
+				if rerr := os.Rename(tmpPath, dstPath); rerr == nil {
+					return nil
+				}
+				_ = os.Remove(tmpPath)
+			}
+		}
+	}
+
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return fmt.Errorf("cache: open %q: %w", srcPath, err)
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("cache: create temp: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("cache: copy temp: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("cache: sync temp: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("cache: close temp: %w", err)
+	}
+	_ = os.Chmod(tmpName, mode)
+	_ = os.Chtimes(tmpName, srcInfo.ModTime(), srcInfo.ModTime())
+	if err := os.Rename(tmpName, dstPath); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("cache: rename %s: %w", dstPath, err)
+	}
+	return nil
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {

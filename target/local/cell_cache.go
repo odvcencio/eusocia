@@ -227,6 +227,46 @@ func buildCellSpec(ec evalCtx, node *eusocia.Node) eusocia.CellSpec {
 	if spec.Network.Mode == "" {
 		spec.Network.Mode = "none"
 	}
+	appendArtifactMount := func(name, src string) {
+		trimmed := strings.TrimSpace(src)
+		if trimmed == "" {
+			return
+		}
+		for _, existing := range spec.Artifacts {
+			if existing.Source == trimmed {
+				return
+			}
+		}
+		spec.Artifacts = append(spec.Artifacts, eusocia.CellArtifactMount{
+			Name:     name,
+			Source:   trimmed,
+			Target:   trimmed,
+			ReadOnly: true,
+		})
+	}
+	if v, ok, err := ec.attr(node, "artifacts"); err == nil && ok {
+		for _, el := range v.List {
+			appendArtifactMount("", valueToString(el))
+		}
+	}
+	if v, ok, err := ec.attr(node, "inputs"); err == nil && ok && v.Kind == eusocia.ValueMap {
+		for name, val := range v.Map {
+			if val.Kind == eusocia.ValueArtifactRef || val.Kind == eusocia.ValuePath {
+				appendArtifactMount(name, valueToString(val))
+			}
+		}
+	}
+	for _, b := range node.Inputs {
+		if b.Value.Kind == eusocia.ExprLiteral && b.Value.Literal != nil &&
+			(b.Value.Literal.Kind == eusocia.ValueArtifactRef || b.Value.Literal.Kind == eusocia.ValuePath) {
+			appendArtifactMount(b.Port, valueToString(*b.Value.Literal))
+		} else if b.Value.Kind == eusocia.ExprIdent || b.Value.Kind == eusocia.ExprPort {
+			if resolved, rerr := ec.eval(b.Value); rerr == nil &&
+				(resolved.Kind == eusocia.ValueArtifactRef || resolved.Kind == eusocia.ValuePath) {
+				appendArtifactMount(b.Port, valueToString(resolved))
+			}
+		}
+	}
 	return spec
 }
 

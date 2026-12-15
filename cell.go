@@ -81,17 +81,27 @@ type CellSecretRef struct {
 	Target   string `json:"target,omitempty"`
 }
 
+// CellArtifactMount declares a zero-copy read-only (or staged) large artifact
+// mount attached into a Cell before command execution.
+type CellArtifactMount struct {
+	Name     string `json:"name,omitempty"`
+	Source   string `json:"source"`
+	Target   string `json:"target,omitempty"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
 // CellSpec describes a requested Cell execution environment.
 type CellSpec struct {
-	Image       string            `json:"image,omitempty"`
-	Toolchain   string            `json:"toolchain,omitempty"`
-	Platform    string            `json:"platform,omitempty"`
-	Workspace   string            `json:"workspace,omitempty"`
-	MinimumTier CellTier          `json:"minimum_tier"`
-	Network     CellNetworkPolicy `json:"network,omitempty"`
-	Limits      CellLimits        `json:"limits,omitempty"`
-	Caches      []CellCacheMount  `json:"caches,omitempty"`
-	Secrets     []CellSecretRef   `json:"secrets,omitempty"`
+	Image       string              `json:"image,omitempty"`
+	Toolchain   string              `json:"toolchain,omitempty"`
+	Platform    string              `json:"platform,omitempty"`
+	Workspace   string              `json:"workspace,omitempty"`
+	MinimumTier CellTier            `json:"minimum_tier"`
+	Network     CellNetworkPolicy   `json:"network,omitempty"`
+	Limits      CellLimits          `json:"limits,omitempty"`
+	Caches      []CellCacheMount    `json:"caches,omitempty"`
+	Artifacts   []CellArtifactMount `json:"artifacts,omitempty"`
+	Secrets     []CellSecretRef     `json:"secrets,omitempty"`
 }
 
 // CellResolved is a pinned toolchain and policy resolution produced by Resolve.

@@ -721,3 +721,74 @@ func TestDurableFaultTrapAndPatchedResume(t *testing.T) {
 		t.Fatalf("patched branch A calls = %+v, want a1=2, a2=1", calls)
 	}
 }
+
+func TestLocalManifestAndFilePairsScatterExecution(t *testing.T) {
+	ws := t.TempDir()
+	readsDir := filepath.Join(ws, "reads")
+	if err := os.MkdirAll(readsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"s1_R1.fastq.gz", "s1_R2.fastq.gz", "s2_R1.fastq.gz", "s2_R2.fastq.gz"} {
+		if err := os.WriteFile(filepath.Join(readsDir, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tsv := "id\tr1\tr2\ns1\treads/s1_R1.fastq.gz\treads/s1_R2.fastq.gz\ns2\treads/s2_R1.fastq.gz\treads/s2_R2.fastq.gz\n"
+	if err := os.WriteFile(filepath.Join(ws, "samples.tsv"), []byte(tsv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outLog := filepath.Join(ws, "pairs.log")
+	ir, diags, err := compile.Source("bio.eus", []byte(`
+pipeline "bio" {
+  for_each sample in manifest("samples.tsv") {
+    shell "log_manifest" {
+      command = "printf '%s:%s:%s\n' \"${sample.id}\" \"${sample.r1}\" \"${sample.r2}\" >> pairs.log"
+    }
+  }
+  for_each pair in file_pairs("reads/*_R{1,2}.fastq.gz") {
+    shell "log_pair" {
+      command = "printf 'pair:%s:%s\n' \"${pair.id}\" \"${pair.r2}\" >> pairs.log"
+    }
+  }
+}
+`), compile.Options{
+		Dialects:   []eusocia.Dialect{core.Dialect()},
+		TargetName: local.TargetID,
+	})
+	if err != nil || eusocia.HasErrors(diags) {
+		t.Fatalf("compile.Source: err=%v diags=%+v", err, diags)
+	}
+	plan, ldiags := local.NewTarget().Lower(ir, eusocia.LowerOptions{})
+	if eusocia.HasErrors(ldiags) {
+		t.Fatalf("Lower: %+v", ldiags)
+	}
+	exec := local.NewExecutor(local.LocalOptions{
+		CacheDigestMode:   "stat",
+		ZeroCopyArtifacts: true,
+	})
+	rt := eusocia.Runtime{
+		WorkDir:    ws,
+		HistoryDir: filepath.Join(ws, "history"),
+		RunsDir:    filepath.Join(ws, ".eusocia", "runs"),
+	}
+	rec, err := exec.Execute(context.Background(), plan, rt)
+	if err != nil || !rec.Succeeded {
+		t.Fatalf("Execute: rec=%+v err=%v", rec, err)
+	}
+	gotRaw, err := os.ReadFile(outLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotRaw)
+	for _, want := range []string{
+		"s1:reads/s1_R1.fastq.gz:reads/s1_R2.fastq.gz",
+		"s2:reads/s2_R1.fastq.gz:reads/s2_R2.fastq.gz",
+		"pair:s1:reads/s1_R2.fastq.gz",
+		"pair:s2:reads/s2_R2.fastq.gz",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("pairs.log missing %q:\n%s", want, got)
+		}
+	}
+}
