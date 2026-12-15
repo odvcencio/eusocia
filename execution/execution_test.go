@@ -2,6 +2,7 @@ package execution
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -91,5 +92,76 @@ func TestEnvironmentAndStepKey(t *testing.T) {
 	k3 := StepKey(StepKeyInput{Command: "go vet ./...", EnvironmentDigest: e2})
 	if k1 != k2 || k1 == k3 {
 		t.Fatalf("StepKey mismatch: k1=%q k2=%q k3=%q", k1, k2, k3)
+	}
+}
+
+func TestWorkspaceDigestModesAndScopedPaths(t *testing.T) {
+	// 1. Auto/none/stat on a non-git dir never reads file contents.
+	nonGit := t.TempDir()
+	secretFile := filepath.Join(nonGit, "huge.bin")
+	if err := os.WriteFile(secretFile, []byte("unreadable-payload"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(secretFile, 0o644) })
+
+	if d, err := WorkspaceDigestWithMode(nonGit, WorkspaceDigestNone); err != nil || d != "" {
+		t.Fatalf("WorkspaceDigestNone = (%q, %v), want empty", d, err)
+	}
+	if d, err := WorkspaceDigestWithMode(nonGit, WorkspaceDigestAuto); err != nil || d != "" {
+		t.Fatalf("WorkspaceDigestAuto non-git = (%q, %v), want empty (no walk)", d, err)
+	}
+	if d, err := WorkspaceDigestWithMode(nonGit, WorkspaceDigestStat); err != nil || d == "" {
+		t.Fatalf("WorkspaceDigestStat = (%q, %v), want metadata digest without opening files", d, err)
+	}
+
+	// 2. ScopedPathsDigest tracks only declared paths and ignores unrelated unreadable files.
+	inFile := filepath.Join(nonGit, "reads.fq")
+	if err := os.WriteFile(inFile, []byte("ACGT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sd1, err := ScopedPathsDigest(nonGit, []string{"reads.fq"}, "sha256")
+	if err != nil || sd1 == "" {
+		t.Fatalf("ScopedPathsDigest 1 = (%q, %v)", sd1, err)
+	}
+	if err := os.WriteFile(inFile, []byte("TGCA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sd2, err := ScopedPathsDigest(nonGit, []string{"reads.fq"}, "sha256")
+	if err != nil || sd2 == sd1 {
+		t.Fatalf("ScopedPathsDigest did not track declared file change: %q vs %q (err=%v)", sd1, sd2, err)
+	}
+
+	// 3. Git mode hashes HEAD + dirty entries only without opening clean tracked files.
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	tracked := filepath.Join(gitDir, "tracked.txt")
+	if err := os.WriteFile(tracked, []byte("clean-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-m", "init")
+
+	gd1, err := WorkspaceDigestWithMode(gitDir, WorkspaceDigestAuto)
+	if err != nil || gd1 == "" {
+		t.Fatalf("git auto digest 1 = (%q, %v)", gd1, err)
+	}
+	if err := os.WriteFile(tracked, []byte("dirty-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gd2, err := WorkspaceDigestWithMode(gitDir, WorkspaceDigestAuto)
+	if err != nil || gd2 == gd1 {
+		t.Fatalf("git dirty edit did not change digest: %q vs %q (err=%v)", gd1, gd2, err)
 	}
 }

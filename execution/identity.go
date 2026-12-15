@@ -4,6 +4,7 @@
 package execution
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,11 +12,28 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	eusocia "github.com/odvcencio/eusocia"
+)
+
+const (
+	// WorkspaceDigestAuto uses fast git HEAD+dirty tracking when inside a git
+	// worktree and avoids scanning non-git directories at run-end.
+	WorkspaceDigestAuto = "auto"
+	// WorkspaceDigestNone skips workspace fingerprinting completely.
+	WorkspaceDigestNone = "none"
+	// WorkspaceDigestGit hashes git HEAD plus dirty/untracked metadata only.
+	WorkspaceDigestGit = "git"
+	// WorkspaceDigestStat walks non-excluded paths hashing stat metadata only.
+	WorkspaceDigestStat = "stat"
+	// WorkspaceDigestFull performs a full content hash over all non-excluded files.
+	WorkspaceDigestFull = "full"
+
+	maxDirtyContentHashBytes = 64 * 1024
 )
 
 // BindingHash returns a deterministic SHA-256 digest of typed parameter bindings.
@@ -35,13 +53,22 @@ func BindingHash(params map[string]eusocia.Value) string {
 var defaultWorkspaceExcludes = map[string]bool{
 	".git":         true,
 	".eusocia":     true,
+	".tiller":      true,
+	".buckley":     true,
 	"node_modules": true,
 	".cache":       true,
+	"target":       true,
+	"dist":         true,
+	"build":        true,
+	"vendor":       true,
+	".venv":        true,
+	"venv":         true,
+	"__pycache__":  true,
+	".next":        true,
+	".turbo":       true,
 }
 
-// WorkspaceDigest hashes the regular files and symlinks inside workDir cleanly
-// in sorted path order, excluding transient control/cache directories.
-func WorkspaceDigest(workDir string) (string, error) {
+func resolveWorkspaceDir(workDir string) (string, error) {
 	clean := filepath.Clean(strings.TrimSpace(workDir))
 	if clean == "" || clean == "." {
 		wd, err := os.Getwd()
@@ -57,14 +84,35 @@ func WorkspaceDigest(workDir string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("execution: workspace digest: %q is not a directory", clean)
 	}
+	return clean, nil
+}
+
+// WorkspaceDigest hashes the regular files and symlinks inside workDir cleanly
+// in sorted path order, excluding transient control/cache directories.
+func WorkspaceDigest(workDir string) (string, error) {
+	return WorkspaceDigestBounded(workDir, -1)
+}
+
+// WorkspaceDigestBounded hashes workDir while excluding transient directories,
+// hashing file contents up to maxContentBytes (< 0 means unlimited, 0 means
+// stat-only metadata without opening regular files).
+func WorkspaceDigestBounded(workDir string, maxContentBytes int64) (string, error) {
+	clean, err := resolveWorkspaceDir(workDir)
+	if err != nil {
+		return "", err
+	}
 
 	h := sha256.New()
-	_, _ = io.WriteString(h, "eusocia.workspace/v1\n")
+	if maxContentBytes == 0 {
+		_, _ = io.WriteString(h, "eusocia.workspace.stat/v1\n")
+	} else {
+		_, _ = io.WriteString(h, "eusocia.workspace/v1\n")
+	}
 
 	type entry struct {
 		rel  string
 		path string
-		mode fs.FileMode
+		info fs.FileInfo
 	}
 	var entries []entry
 	err = filepath.WalkDir(clean, func(p string, d fs.DirEntry, walkErr error) error {
@@ -90,7 +138,7 @@ func WorkspaceDigest(workDir string) (string, error) {
 		if serr != nil {
 			return serr
 		}
-		entries = append(entries, entry{rel: rel, path: p, mode: fi.Mode()})
+		entries = append(entries, entry{rel: rel, path: p, info: fi})
 		return nil
 	})
 	if err != nil {
@@ -99,26 +147,215 @@ func WorkspaceDigest(workDir string) (string, error) {
 
 	sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
 	for _, e := range entries {
-		fmt.Fprintf(h, "%s\x00%o\x00", e.rel, e.mode&fs.ModePerm)
-		switch {
-		case e.mode&os.ModeSymlink != 0:
-			target, lerr := os.Readlink(e.path)
-			if lerr != nil {
-				return "", fmt.Errorf("execution: readlink %q: %w", e.path, lerr)
-			}
-			_, _ = io.WriteString(h, "L:"+target+"\n")
-		case e.mode.IsRegular():
-			f, oerr := os.Open(e.path)
-			if oerr != nil {
-				return "", fmt.Errorf("execution: open %q: %w", e.path, oerr)
-			}
-			fh := sha256.New()
-			if _, cerr := io.Copy(fh, f); cerr != nil {
-				_ = f.Close()
-				return "", fmt.Errorf("execution: read %q: %w", e.path, cerr)
-			}
+		if err := hashEntry(h, e.rel, e.path, e.info, maxContentBytes); err != nil {
+			return "", err
+		}
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func hashEntry(h io.Writer, rel, path string, info fs.FileInfo, maxContentBytes int64) error {
+	mode := info.Mode()
+	fmt.Fprintf(h, "%s\x00%o\x00", rel, mode&fs.ModePerm)
+	switch {
+	case mode&os.ModeSymlink != 0:
+		target, lerr := os.Readlink(path)
+		if lerr != nil {
+			return fmt.Errorf("execution: readlink %q: %w", path, lerr)
+		}
+		_, _ = io.WriteString(h, "L:"+target+"\n")
+	case mode.IsRegular():
+		if maxContentBytes == 0 || (maxContentBytes > 0 && info.Size() > maxContentBytes) {
+			fmt.Fprintf(h, "S:%d:%d\n", info.Size(), info.ModTime().UnixNano())
+			return nil
+		}
+		f, oerr := os.Open(path)
+		if oerr != nil {
+			return fmt.Errorf("execution: open %q: %w", path, oerr)
+		}
+		fh := sha256.New()
+		if _, cerr := io.Copy(fh, f); cerr != nil {
 			_ = f.Close()
-			_, _ = io.WriteString(h, "F:"+hex.EncodeToString(fh.Sum(nil))+"\n")
+			return fmt.Errorf("execution: read %q: %w", path, cerr)
+		}
+		_ = f.Close()
+		_, _ = io.WriteString(h, "F:"+hex.EncodeToString(fh.Sum(nil))+"\n")
+	}
+	return nil
+}
+
+// WorkspaceDigestWithMode fingerprints workDir according to mode:
+//   - "none"/"off": returns "", nil with zero I/O
+//   - "git"/"auto": uses git HEAD + dirty/untracked status without opening clean files ("" on non-git dirs)
+//   - "stat": walks non-excluded paths hashing stat metadata only (zero file reads)
+//   - "full": hashes all non-excluded file contents
+func WorkspaceDigestWithMode(workDir, mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case WorkspaceDigestNone, "off":
+		return "", nil
+	case WorkspaceDigestFull:
+		return WorkspaceDigest(workDir)
+	case WorkspaceDigestStat:
+		return WorkspaceDigestBounded(workDir, 0)
+	case "", WorkspaceDigestAuto, WorkspaceDigestGit:
+		clean, err := resolveWorkspaceDir(workDir)
+		if err != nil {
+			return "", err
+		}
+		return gitWorkspaceDigest(clean)
+	default:
+		return "", fmt.Errorf("execution: unsupported workspace digest mode %q", mode)
+	}
+}
+
+func gitWorkspaceDigest(clean string) (string, error) {
+	checkCmd := exec.Command("git", "-C", clean, "rev-parse", "--is-inside-work-tree")
+	out, err := checkCmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "true" {
+		return "", nil
+	}
+	// Resolve the worktree prefix so status -z paths map cleanly relative to toplevel.
+	topCmd := exec.Command("git", "-C", clean, "rev-parse", "--show-toplevel")
+	topOut, err := topCmd.Output()
+	if err != nil {
+		return "", nil
+	}
+	topDir := filepath.Clean(strings.TrimSpace(string(topOut)))
+
+	head := "UNBORN"
+	if headOut, herr := exec.Command("git", "-C", clean, "rev-parse", "HEAD").Output(); herr == nil {
+		if trimmed := strings.TrimSpace(string(headOut)); trimmed != "" {
+			head = trimmed
+		}
+	}
+
+	statusOut, err := exec.Command("git", "-C", clean, "status", "--porcelain=v1", "-z", "--untracked-files=normal").Output()
+	if err != nil {
+		return "", fmt.Errorf("execution: git status %q: %w", clean, err)
+	}
+
+	type dirtyEntry struct {
+		status string
+		rel    string
+	}
+	var dirty []dirtyEntry
+	tokens := bytes.Split(statusOut, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 {
+			continue
+		}
+		xy := string(tok[:2])
+		rel := filepath.ToSlash(string(tok[3:]))
+		dirty = append(dirty, dirtyEntry{status: xy, rel: rel})
+		if xy[0] == 'R' || xy[0] == 'C' {
+			i++ // skip rename/copy source path
+		}
+	}
+	sort.Slice(dirty, func(i, j int) bool {
+		if dirty[i].rel != dirty[j].rel {
+			return dirty[i].rel < dirty[j].rel
+		}
+		return dirty[i].status < dirty[j].status
+	})
+
+	h := sha256.New()
+	_, _ = io.WriteString(h, "eusocia.workspace.git/v1\n")
+	_, _ = io.WriteString(h, "HEAD:"+head+"\n")
+	for _, item := range dirty {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00", item.status, item.rel)
+		full := filepath.Join(topDir, filepath.FromSlash(item.rel))
+		info, lerr := os.Lstat(full)
+		if lerr != nil {
+			_, _ = io.WriteString(h, "GONE\n")
+			continue
+		}
+		if info.IsDir() {
+			_, _ = fmt.Fprintf(h, "DIR:%o\n", info.Mode()&fs.ModePerm)
+			continue
+		}
+		if err := hashEntry(h, item.rel, full, info, maxDirtyContentHashBytes); err != nil {
+			return "", err
+		}
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ScopedPathsDigest hashes only the caller-declared input paths relative to
+// workDir without walking unrelated repository files.
+func ScopedPathsDigest(workDir string, relPaths []string, digestMode string) (string, error) {
+	if len(relPaths) == 0 {
+		return "", nil
+	}
+	clean, err := resolveWorkspaceDir(workDir)
+	if err != nil {
+		return "", err
+	}
+	mode := strings.ToLower(strings.TrimSpace(digestMode))
+	var maxBytes int64 = 1 << 20
+	switch mode {
+	case WorkspaceDigestStat:
+		maxBytes = 0
+	case "sha256", "full":
+		maxBytes = -1
+	}
+
+	seen := make(map[string]bool, len(relPaths))
+	var ordered []string
+	for _, raw := range relPaths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		norm := filepath.ToSlash(filepath.Clean(trimmed))
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		ordered = append(ordered, norm)
+	}
+	sort.Strings(ordered)
+
+	h := sha256.New()
+	_, _ = io.WriteString(h, "eusocia.scoped/v1\n")
+	for _, rel := range ordered {
+		full := rel
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(clean, filepath.FromSlash(rel))
+		}
+		info, lerr := os.Lstat(full)
+		if lerr != nil {
+			_, _ = fmt.Fprintf(h, "%s\x00MISSING\n", rel)
+			continue
+		}
+		if !info.IsDir() {
+			if err := hashEntry(h, rel, full, info, maxBytes); err != nil {
+				return "", err
+			}
+			continue
+		}
+		err := filepath.WalkDir(full, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() && defaultWorkspaceExcludes[d.Name()] {
+				return filepath.SkipDir
+			}
+			if d.IsDir() {
+				return nil
+			}
+			subRel, rerr := filepath.Rel(clean, p)
+			if rerr != nil {
+				subRel = p
+			}
+			fi, serr := os.Lstat(p)
+			if serr != nil {
+				return serr
+			}
+			return hashEntry(h, filepath.ToSlash(subRel), p, fi, maxBytes)
+		})
+		if err != nil {
+			return "", fmt.Errorf("execution: scoped digest %q: %w", rel, err)
 		}
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil

@@ -222,6 +222,9 @@ type LocalOptions struct {
 	RefreshCache bool
 	// CacheDigestMode selects how cached artifacts are fingerprinted ("sha256", "stat", "merkle").
 	CacheDigestMode string
+	// WorkspaceDigestMode selects run-end workspace fingerprinting ("auto", "git", "stat", "full", "none").
+	// Empty defaults to "auto" (git HEAD+dirty only; zero file reads on non-git dirs).
+	WorkspaceDigestMode string
 	// ZeroCopyArtifacts prefers zero-copy hardlink staging when caching/restoring artifacts.
 	ZeroCopyArtifacts bool
 	// CacheDir overrides the action cache root (defaults to <workDir>/.eusocia/cache).
@@ -280,6 +283,9 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		}
 		if o.CacheDigestMode != "" {
 			out.CacheDigestMode = o.CacheDigestMode
+		}
+		if o.WorkspaceDigestMode != "" {
+			out.WorkspaceDigestMode = o.WorkspaceDigestMode
 		}
 		if o.ZeroCopyArtifacts {
 			out.ZeroCopyArtifacts = true

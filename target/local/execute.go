@@ -172,7 +172,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	finish := time.Now()
 
 	envSnap := buildEnvironment(rt, opts, lf)
-	workspaceDigest, _ := execution.WorkspaceDigest(rt.WorkDir)
+	workspaceDigest, _ := workspaceDigestForRun(rt.WorkDir, opts.WorkspaceDigestMode)
 	envSnap.WorkspaceDigest = workspaceDigest
 	var cellImageDigest string
 	if cellImg := st.firstCellImageDigest(); cellImg != "" {

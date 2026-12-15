@@ -792,3 +792,33 @@ pipeline "bio" {
 		}
 	}
 }
+
+func TestLocalRunEndDoesNotReadUnrelatedWorkspaceFiles(t *testing.T) {
+	ws := t.TempDir()
+	// Make an unreadable regular file in WorkDir. If local.Execute walked and
+	// opened all files in WorkDir at run end, reading it would either fail or
+	// waste I/O hashing unrelated files.
+	unreadable := filepath.Join(ws, "unreadable.bin")
+	if err := os.WriteFile(unreadable, []byte("secret-bytes"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+
+	plan := compileLocalTestPlan(t, `pipeline "no_full_scan" {
+  shell "ok" {
+    command = "echo hi"
+  }
+}`, nil)
+	rt := eusocia.Runtime{
+		WorkDir:    ws,
+		HistoryDir: filepath.Join(t.TempDir(), "history"),
+		RunsDir:    filepath.Join(t.TempDir(), "runs"),
+	}
+	rec, err := local.NewExecutor(local.LocalOptions{}).Execute(context.Background(), plan, rt)
+	if err != nil || !rec.Succeeded {
+		t.Fatalf("Execute: rec=%+v err=%v", rec, err)
+	}
+	if rec.Diagnostic.WorkspaceDigest != "" {
+		t.Fatalf("default auto WorkspaceDigest in non-git dir = %q, want empty (no full walk)", rec.Diagnostic.WorkspaceDigest)
+	}
+}

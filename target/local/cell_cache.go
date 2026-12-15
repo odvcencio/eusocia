@@ -168,7 +168,7 @@ func execCellNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec 
 
 	var wsDigest string
 	if ec.st.rt.WorkDir != "" {
-		wsDigest, _ = execution.WorkspaceDigest(ec.st.rt.WorkDir)
+		wsDigest = workspaceDigestForCell(ec.st.rt.WorkDir, ec.st.opts.WorkspaceDigestMode)
 	}
 	inst, err := ec.st.rt.Cells.Instantiate(attemptCtx, resolved, wsDigest)
 	if err != nil {
@@ -368,7 +368,13 @@ func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (str
 	}
 	var wsDigest string
 	if ec.st != nil && ec.st.rt.WorkDir != "" {
-		d, err := execution.WorkspaceDigest(ec.st.rt.WorkDir)
+		var d string
+		var err error
+		if scoped := nodeCacheInputPaths(ec, node); len(scoped) > 0 {
+			d, err = execution.ScopedPathsDigest(ec.st.rt.WorkDir, scoped, ec.st.opts.CacheDigestMode)
+		} else {
+			d, err = workspaceDigestForStepCache(ec.st.rt.WorkDir, ec.st.opts.WorkspaceDigestMode, ec.st.opts.CacheDigestMode)
+		}
 		if err != nil {
 			return "", "", "", false
 		}
@@ -449,6 +455,96 @@ func nodeCacheOutputPaths(ec evalCtx, node *eusocia.Node) []string {
 		for _, mv := range v.Map {
 			if s := valueToString(mv); s != "" {
 				paths = append(paths, s)
+			}
+		}
+	}
+	return paths
+}
+
+func workspaceDigestForRun(workDir, mode string) (string, error) {
+	if strings.TrimSpace(workDir) == "" {
+		return "", nil
+	}
+	if strings.TrimSpace(mode) == "" {
+		mode = execution.WorkspaceDigestAuto
+	}
+	return execution.WorkspaceDigestWithMode(workDir, mode)
+}
+
+func workspaceDigestForCell(workDir, mode string) string {
+	if strings.TrimSpace(workDir) == "" {
+		return ""
+	}
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case execution.WorkspaceDigestNone, "off":
+		return ""
+	case execution.WorkspaceDigestFull, execution.WorkspaceDigestStat, execution.WorkspaceDigestGit:
+		d, _ := execution.WorkspaceDigestWithMode(workDir, m)
+		return d
+	default:
+		if d, err := execution.WorkspaceDigestWithMode(workDir, execution.WorkspaceDigestGit); err == nil && d != "" {
+			return d
+		}
+		d, _ := execution.WorkspaceDigestWithMode(workDir, execution.WorkspaceDigestStat)
+		return d
+	}
+}
+
+func workspaceDigestForStepCache(workDir, wsMode, cacheMode string) (string, error) {
+	if strings.TrimSpace(workDir) == "" {
+		return "", nil
+	}
+	switch strings.ToLower(strings.TrimSpace(wsMode)) {
+	case execution.WorkspaceDigestNone, "off":
+		return "", nil
+	case execution.WorkspaceDigestFull:
+		return execution.WorkspaceDigest(workDir)
+	case execution.WorkspaceDigestStat:
+		return execution.WorkspaceDigestWithMode(workDir, execution.WorkspaceDigestStat)
+	case execution.WorkspaceDigestGit:
+		return execution.WorkspaceDigestWithMode(workDir, execution.WorkspaceDigestGit)
+	}
+	if d, err := execution.WorkspaceDigestWithMode(workDir, execution.WorkspaceDigestGit); err == nil && d != "" {
+		return d, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(cacheMode), execution.WorkspaceDigestStat) {
+		return execution.WorkspaceDigestWithMode(workDir, execution.WorkspaceDigestStat)
+	}
+	return execution.WorkspaceDigestBounded(workDir, 1<<20)
+}
+
+func nodeCacheInputPaths(ec evalCtx, node *eusocia.Node) []string {
+	var paths []string
+	if v, ok, err := ec.attr(node, "artifacts"); err == nil && ok {
+		for _, el := range v.List {
+			if s := strings.TrimSpace(valueToString(el)); s != "" {
+				paths = append(paths, s)
+			}
+		}
+	}
+	if v, ok, err := ec.attr(node, "inputs"); err == nil && ok && v.Kind == eusocia.ValueMap {
+		for _, val := range v.Map {
+			if val.Kind == eusocia.ValueArtifactRef || val.Kind == eusocia.ValuePath {
+				if s := strings.TrimSpace(valueToString(val)); s != "" {
+					paths = append(paths, s)
+				}
+			}
+		}
+	}
+	for _, b := range node.Inputs {
+		switch b.Value.Kind {
+		case eusocia.ExprLiteral:
+			if b.Value.Literal != nil && (b.Value.Literal.Kind == eusocia.ValueArtifactRef || b.Value.Literal.Kind == eusocia.ValuePath) {
+				if s := strings.TrimSpace(valueToString(*b.Value.Literal)); s != "" {
+					paths = append(paths, s)
+				}
+			}
+		case eusocia.ExprIdent, eusocia.ExprPort:
+			if resolved, err := ec.eval(b.Value); err == nil && (resolved.Kind == eusocia.ValueArtifactRef || resolved.Kind == eusocia.ValuePath) {
+				if s := strings.TrimSpace(valueToString(resolved)); s != "" {
+					paths = append(paths, s)
+				}
 			}
 		}
 	}
