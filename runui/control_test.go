@@ -283,6 +283,39 @@ func TestControlCenterHTTPAndStrictCSP(t *testing.T) {
 		t.Fatalf("unexpected api/check response (%d): %s", res.Code, res.Body.String())
 	}
 
+	schemaRes := req("GET", "api/schema", "", "")
+	if schemaRes.Code != http.StatusOK || !strings.Contains(schemaRes.Body.String(), `"dialect":"core"`) {
+		t.Fatalf("unexpected api/schema response (%d): %s", schemaRes.Code, schemaRes.Body.String())
+	}
+
+	dispatchRes := req("GET", "?tab=dispatch", "", "")
+	if !strings.Contains(dispatchRes.Body.String(), "Kind reference") || !strings.Contains(dispatchRes.Body.String(), "btn-insert-snippet") {
+		t.Fatalf("missing kind reference drawer on dispatch tab")
+	}
+
+	var streamSrv *httptest.Server
+	streamSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler(cc, streamSrv.Listener.Addr().String(), "/cc/").ServeHTTP(w, r)
+	}))
+	defer func() {
+		streamSrv.CloseClientConnections()
+		streamSrv.Close()
+	}()
+	resp, err := http.Get(streamSrv.URL + "/cc/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		_ = resp.Body.Close()
+		t.Fatalf("unexpected stream status/type: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	buf := make([]byte, 512)
+	n, _ := resp.Body.Read(buf)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(buf[:n]), "event: ready") {
+		t.Fatalf("expected SSE ready event, got %q", string(buf[:n]))
+	}
+
 	// Verify HideLabels blocks inline source dispatch and redacts events.
 	redacted, err := NewControlCenter(t.Context(), ControlOptions{
 		Dir:        dir,

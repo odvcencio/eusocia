@@ -11,6 +11,9 @@ let ledgerSearch = '';
 let ledgerPipeline = '';
 let ledgerStatus = 'all';
 let dispatchMode = 'workspace';
+let sseConnected = false;
+let checkTimer;
+let pollTick = 0;
 
 function showError(message) {
   errorBox.textContent = message;
@@ -39,7 +42,7 @@ function updateSyncState() {
   if (!button) return;
   const state = syncPaused ? 'paused' : button.dataset.state === 'offline' ? 'offline' : 'live';
   button.dataset.state = state;
-  if (label) label.textContent = state === 'paused' ? 'Paused' : state === 'offline' ? 'Reconnecting' : 'Live';
+  if (label) label.textContent = state === 'paused' ? 'Paused' : state === 'offline' ? 'Reconnecting' : (sseConnected ? 'Live · SSE' : 'Live');
 }
 
 function drawEdges() {
@@ -553,6 +556,80 @@ document.addEventListener('click', async ev => {
     ledgerStatus = ledgerTab.dataset.status;
     applyLedgerFilter();
   }
+function selectSchemaChip(chip) {
+  const detail = document.querySelector('#schema-detail');
+  if (!chip || !detail) return;
+  for (const item of document.querySelectorAll('.schema-chip')) {
+    item.classList.toggle('is-active', item === chip);
+  }
+  detail.textContent = '';
+  const head = document.createElement('div');
+  head.className = 'schema-detail-head';
+  const title = document.createElement('strong');
+  title.textContent = chip.dataset.kind || '';
+  const insert = document.createElement('button');
+  insert.type = 'button';
+  insert.id = 'btn-insert-snippet';
+  insert.className = 'btn-secondary';
+  insert.dataset.snippet = chip.dataset.snippet || '';
+  insert.textContent = 'Insert snippet';
+  head.append(title, insert);
+  detail.append(head);
+
+  if (chip.dataset.desc) {
+    const desc = document.createElement('p');
+    desc.className = 'field-hint';
+    desc.textContent = chip.dataset.desc;
+    detail.append(desc);
+  }
+  let attrs = [];
+  try {
+    const parsed = JSON.parse(chip.dataset.attrs || '[]');
+    if (Array.isArray(parsed)) attrs = parsed;
+  } catch {}
+  if (attrs.length) {
+    const ul = document.createElement('ul');
+    ul.className = 'schema-attr-list';
+    for (const a of attrs.slice(0, 8)) {
+      const li = document.createElement('li');
+      const code = document.createElement('code');
+      code.textContent = a.name || '';
+      const meta = document.createElement('span');
+      meta.className = 'schema-attr-meta';
+      meta.textContent = `${a.type || 'any'} · ${a.required ? 'required' : 'optional'}`;
+      li.append(code, meta);
+      ul.append(li);
+    }
+    detail.append(ul);
+  }
+}
+
+function insertSnippetIntoEditor(snippet) {
+  const editor = document.querySelector('#dispatch-source');
+  if (!editor || !snippet) return;
+  const start = typeof editor.selectionStart === 'number' ? editor.selectionStart : editor.value.length;
+  const end = typeof editor.selectionEnd === 'number' ? editor.selectionEnd : editor.value.length;
+  const before = editor.value.slice(0, start);
+  const after = editor.value.slice(end);
+  const sep = before.length && !before.endsWith('\n') ? '\n' : '';
+  editor.value = before + sep + snippet + after;
+  const cursor = (before + sep + snippet).length;
+  editor.focus();
+  try { editor.setSelectionRange(cursor, cursor); } catch {}
+  runCheckPlan().catch(() => {});
+}
+
+  const schemaChip = target.closest?.('.schema-chip[data-kind]');
+  if (schemaChip) {
+    selectSchemaChip(schemaChip);
+    return;
+  }
+  const insertBtn = target.closest?.('#btn-insert-snippet');
+  if (insertBtn) {
+    insertSnippetIntoEditor(insertBtn.dataset.snippet || '');
+    return;
+  }
+
   const modeTab = target.closest?.('.mode-tab[data-mode]');
   if (modeTab) {
     dispatchMode = modeTab.dataset.mode;
@@ -655,6 +732,22 @@ document.addEventListener('input', ev => {
     ledgerSearch = ev.target.value;
     applyLedgerFilter();
   }
+  if (ev.target?.id === 'schema-filter') {
+    const q = ev.target.value.trim().toLowerCase();
+    for (const chip of document.querySelectorAll('.schema-chip[data-kind]')) {
+      const name = (chip.dataset.kind || '').toLowerCase();
+      const desc = (chip.dataset.desc || '').toLowerCase();
+      chip.hidden = Boolean(q) && !name.includes(q) && !desc.includes(q);
+    }
+  }
+  if (ev.target?.id === 'dispatch-source') {
+    clearTimeout(checkTimer);
+    checkTimer = setTimeout(() => {
+      if (dispatchMode === 'source' && ev.target.value.trim() !== '') {
+        runCheckPlan().catch(() => {});
+      }
+    }, 450);
+  }
 });
 
 document.addEventListener('change', ev => {
@@ -694,7 +787,28 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(drawEdges, 100);
 });
-setInterval(() => refresh(),1500);
+function startStream() {
+  if (typeof EventSource !== 'function' || !document.querySelector('main[data-tab]')) return;
+  const es = new EventSource('api/stream');
+  es.addEventListener('ready', () => {
+    sseConnected = true;
+    updateSyncState();
+  });
+  es.addEventListener('update', () => {
+    sseConnected = true;
+    updateSyncState();
+    refresh(true);
+  });
+  es.addEventListener('error', () => {
+    sseConnected = false;
+    updateSyncState();
+  });
+}
+
+setInterval(() => {
+  if (!sseConnected || ++pollTick % 4 === 0) refresh();
+}, 1500);
+startStream();
 document.addEventListener('visibilitychange', () => refresh());
 document.addEventListener('keydown', ev => {
   if (ev.metaKey || ev.ctrlKey || ev.altKey || ['INPUT','TEXTAREA','SELECT'].includes(ev.target.tagName)) return;

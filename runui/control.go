@@ -74,6 +74,7 @@ type ControlCenter struct {
 	histMu     sync.Mutex
 	histCached time.Time
 	histResult *history.QueryResult
+	hub        *EventHub
 }
 
 var _ ControlBackend = (*ControlCenter)(nil)
@@ -152,6 +153,7 @@ func NewControlCenter(ctx context.Context, opts ControlOptions) (*ControlCenter,
 		active:         map[string]context.CancelFunc{},
 		activeEnv:      map[string]string{},
 		latest:         map[string]eusocia.Receipt{},
+		hub:            NewEventHub(32),
 	}
 	if err := c.Rescan(); err != nil {
 		return nil, err
@@ -159,8 +161,48 @@ func NewControlCenter(ctx context.Context, opts ControlOptions) (*ControlCenter,
 	return c, nil
 }
 
-func (c *ControlCenter) DefaultTab() string { return c.defaultTab }
-func (c *ControlCenter) LabelsHidden() bool { return c.visibility.HideLabels }
+func (c *ControlCenter) DefaultTab() string    { return c.defaultTab }
+func (c *ControlCenter) LabelsHidden() bool    { return c.visibility.HideLabels }
+func (c *ControlCenter) RunsDir() string       { return c.store.Root() }
+func (c *ControlCenter) EventsHub() *EventHub  { return c.hub }
+func (c *ControlCenter) Schema() SchemaCatalog { return CoreSchemaCatalog() }
+
+// RecordSignal delivers a named signal to an existing journal run.
+func (c *ControlCenter) RecordSignal(runID, signalName, payload string) error {
+	if _, err := c.store.RecordSignal(runID, signalName, payload); err != nil {
+		return err
+	}
+	c.invalidateHistoryCache()
+	c.hub.Publish("run.signal", "", runID, signalName)
+	return nil
+}
+
+// ResumeRun resumes an eligible paused or interrupted run through Dispatch.
+func (c *ControlCenter) ResumeRun(runID string) error {
+	c.mu.Lock()
+	_, isActive := c.active[runID]
+	c.mu.Unlock()
+	if isActive {
+		return nil
+	}
+	envs, err := c.Environments()
+	if err != nil {
+		return err
+	}
+	for _, env := range envs {
+		if r, ok := env.Find(runID); ok {
+			return c.Dispatch(Command{
+				Action:      "resume",
+				Environment: env.ID,
+				Plan:        env.Plan,
+				RunID:       r.ID,
+				Revision:    r.Revision,
+				Node:        r.Node,
+			})
+		}
+	}
+	return fmt.Errorf("run %s not found in workspace workflows", runID)
+}
 
 // Rescan discovers workspace `.eus` files (and any explicitly passed files or
 // still-present ad-hoc dispatched files) and compiles them safely.
@@ -189,6 +231,7 @@ func (c *ControlCenter) Rescan() error {
 	c.workflows = compiled
 	c.byID = byID
 	c.mu.Unlock()
+	c.hub.Publish("workspace.rescanned", "", "", "")
 	return nil
 }
 
@@ -512,6 +555,7 @@ func (c *ControlCenter) Dispatch(cmd Command) error {
 		c.mu.Lock()
 		c.drained[cmd.Environment] = cmd.Action == "drain"
 		c.mu.Unlock()
+		c.hub.Publish("workflow."+cmd.Action, cmd.Environment, "", "")
 		return nil
 	case "cancel":
 		c.mu.Lock()
@@ -521,6 +565,7 @@ func (c *ControlCenter) Dispatch(cmd Command) error {
 			return errors.New("run not owned by this session")
 		}
 		cancel()
+		c.hub.Publish("run.canceled", cmd.Environment, cmd.RunID, "canceling")
 		return nil
 	}
 
@@ -544,6 +589,7 @@ func (c *ControlCenter) Dispatch(cmd Command) error {
 			return errors.New("could not record decision")
 		}
 		c.invalidateHistoryCache()
+		c.hub.Publish("run."+cmd.Action, cmd.Environment, cmd.RunID, state.Status)
 		return nil
 	case "start", "resume":
 		runID := cmd.RunID
@@ -575,6 +621,7 @@ func (c *ControlCenter) startExecution(runID, envID, file, pipelineID string, pl
 	delete(c.notices, envID)
 	c.mu.Unlock()
 	c.invalidateHistoryCache()
+	c.hub.Publish("run.started", envID, runID, "running")
 
 	go func() {
 		opts := c.opts
@@ -590,6 +637,23 @@ func (c *ControlCenter) startExecution(runID, envID, file, pipelineID string, pl
 		}
 		if extraOpts != nil {
 			extraOpts(&opts)
+		}
+		prevOnEvent := opts.OnEvent
+		var evMu sync.Mutex
+		var lastPing time.Time
+		opts.OnEvent = func(ev eusocia.AdapterEvent) {
+			if prevOnEvent != nil {
+				prevOnEvent(ev)
+			}
+			evMu.Lock()
+			due := time.Since(lastPing) >= 250*time.Millisecond
+			if due {
+				lastPing = time.Now()
+			}
+			evMu.Unlock()
+			if due {
+				c.hub.Publish("run.updated", envID, runID, "running")
+			}
 		}
 		ex := local.NewExecutor(opts)
 		rt := eusocia.Runtime{
@@ -617,6 +681,7 @@ func (c *ControlCenter) startExecution(runID, envID, file, pipelineID string, pl
 		}
 		c.mu.Unlock()
 		c.invalidateHistoryCache()
+		c.hub.Publish("run.finished", envID, runID, rec.Status)
 	}()
 }
 

@@ -87,6 +87,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdCron(args[1:], stdout, stderr)
 	case "ui":
 		return cmdUI(args[1:], stdout, stderr)
+	case "serve":
+		return cmdServe(args[1:], stdout, stderr)
 	case "runs":
 		return cmdRuns(args[1:], stdout, stderr)
 	case "resume":
@@ -127,6 +129,7 @@ Commands:
   check [--allow-sunset] [--target NAME] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
   fmt [--check|-w] <file.eus>
   ui [--port PORT] [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--redact-labels] [file.eus]...  Open the Eusocia control center
+  serve [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--webhook-addr ADDR] [--webhook-secret SECRET] [--max-concurrent N] [--recover-interval DUR] [--recover-crashed] [--watch PATH=FILE]... [--ui] [--ui-port PORT] [--redact-labels] [file.eus]...  Run webhook, watch, recovery, and UI daemon
   explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--target-node NAME]... [--from-node NAME]... [--format text|json] <file.eus>
   emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--target-node NAME]... [--from-node NAME]... [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>

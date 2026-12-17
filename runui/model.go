@@ -103,6 +103,8 @@ type ControlBackend interface {
 	Launch(DispatchRequest) (LaunchResponse, error)
 	Rescan() error
 	RunEvents(runID string) ([]EventSummary, error)
+	EventsHub() *EventHub
+	Schema() SchemaCatalog
 }
 
 type DurationMetrics struct {

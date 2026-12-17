@@ -185,6 +185,15 @@ func (s Surface) catalog(b Backend) []webmcp.Tool[struct{}] {
 					return map[string]any{"run_id": args.RunID, "events": events}, nil
 				},
 			},
+			webmcp.Tool[struct{}]{
+				Name:        "get_schema",
+				Description: "Read the core Eusocia dialect schema catalog (kinds, attribute types, and starter snippets).",
+				Annotations: wire.Annotations{ReadOnlyHint: true, IdempotentHint: true},
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+				Execute: func(_ context.Context, _ struct{}, raw json.RawMessage) (any, error) {
+					return cb.Schema(), nil
+				},
+			},
 		)
 	}
 	return tools
@@ -317,6 +326,10 @@ func serveControlAPI(w http.ResponseWriter, r *http.Request, host, path string, 
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"workflows": wfs})
+	case path == "api/schema" && r.Method == "GET":
+		writeJSON(w, http.StatusOK, cb.Schema())
+	case path == "api/stream" && r.Method == "GET":
+		serveStream(w, r, cb.EventsHub())
 	case path == "api/events" && r.Method == "GET":
 		events, err := cb.RunEvents(r.URL.Query().Get("run"))
 		if err != nil {
@@ -368,5 +381,50 @@ func serveControlAPI(w http.ResponseWriter, r *http.Request, host, path string, 
 		writeJSON(w, http.StatusAccepted, res)
 	case strings.HasPrefix(path, "api/"):
 		http.NotFound(w, r)
+	}
+}
+
+func serveStream(w http.ResponseWriter, r *http.Request, hub *EventHub) {
+	if hub == nil {
+		http.Error(w, "stream unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	ch, unsubscribe, err := hub.Subscribe()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer unsubscribe()
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "event: ready\ndata: {\"status\":\"ok\"}\n\n")
+	_ = rc.Flush()
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", raw)
+			_ = rc.Flush()
+		case <-keepalive.C:
+			_, _ = io.WriteString(w, ": heartbeat\n\n")
+			_ = rc.Flush()
+		}
 	}
 }

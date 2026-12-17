@@ -72,7 +72,7 @@ func (s *Store) ScanRecoverable(now time.Time, aliveFn func(int) bool) ([]Recove
 			if reason == "" && st.WaitKind == "approve" && hasRecordedApproval(st) {
 				reason = ReasonApprovalDecide
 			}
-			if reason == "" && st.WaitKind == "signal" && strings.TrimSpace(st.WaitSignal) != "" {
+			if reason == "" && (st.WaitKind == "signal" || st.WaitKind == "pause" || st.WaitKind == "") && strings.TrimSpace(st.WaitSignal) != "" {
 				if _, ok := st.Signals[st.WaitSignal]; ok {
 					reason = ReasonSignalReceived
 				}

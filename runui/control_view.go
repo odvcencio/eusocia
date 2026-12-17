@@ -34,7 +34,7 @@ func renderControl(cb ControlBackend, envs []Environment, tab, env, runID, workf
 
 	case "dispatch":
 		wfs, _ := cb.Workflows()
-		body := renderDispatch(wfs, workflowSel, cb.LabelsHidden())
+		body := renderDispatch(wfs, workflowSel, cb.Schema(), cb.LabelsHidden())
 		main = m.El("main", attrs("class", "single-pane", "data-tab", "dispatch"), m.El("article", attrs("class", "wide-article"), body))
 
 	default:
@@ -396,7 +396,7 @@ func eventsPanel(events []EventSummary) m.Node {
 		body)
 }
 
-func renderDispatch(wfs []WorkflowEntry, selectedWorkflow string, labelsHidden bool) m.Node {
+func renderDispatch(wfs []WorkflowEntry, selectedWorkflow string, catalog SchemaCatalog, labelsHidden bool) m.Node {
 	header := box("heading",
 		box("identity",
 			text("h1", "Dispatch workflow"),
@@ -484,7 +484,8 @@ func renderDispatch(wfs []WorkflowEntry, selectedWorkflow string, labelsHidden b
 					m.El("input", attrs("type", "text", "id", "dispatch-save-as", "class", "text-input", "placeholder", "examples/custom.eus")))),
 			box("field",
 				m.El("label", attrs("class", "field-label", "for", "dispatch-source"), m.Text("Eusocia pipeline (.eus)")),
-				m.El("textarea", attrs("id", "dispatch-source", "class", "code-editor", "rows", "14", "spellcheck", "false", "placeholder", "pipeline \"custom\" {\n  exec \"hello\" {\n    argv = [\"echo\", \"ready\"]\n  }\n}"))))
+				m.El("textarea", attrs("id", "dispatch-source", "class", "code-editor", "rows", "14", "spellcheck", "false", "placeholder", "pipeline \"custom\" {\n  exec \"hello\" {\n    argv = [\"echo\", \"ready\"]\n  }\n}"))),
+			schemaDrawer(catalog))
 	}
 
 	sliceAndControls := box("slice-controls",
@@ -519,4 +520,62 @@ func renderDispatch(wfs []WorkflowEntry, selectedWorkflow string, labelsHidden b
 			text("p", "Click Check & Explain to inspect the compiled wave plan or compiler diagnostics.")))
 
 	return box("workspace dispatch-workspace", header, box("dispatch-grid", leftCard, rightCard))
+}
+
+func schemaDrawer(catalog SchemaCatalog) m.Node {
+	var chips []m.Node
+	var first *SchemaKind
+	for i := range catalog.Kinds {
+		k := &catalog.Kinds[i]
+		if first == nil {
+			first = k
+		}
+		attrsJSON, _ := json.Marshal(k.Attributes)
+		cls := "schema-chip"
+		if i == 0 {
+			cls += " is-active"
+		}
+		chips = append(chips, m.El("button", attrs(
+			"type", "button",
+			"class", cls,
+			"data-kind", k.Name,
+			"data-desc", k.Description,
+			"data-snippet", k.Snippet,
+			"data-attrs", string(attrsJSON),
+		), m.Text(k.Name)))
+	}
+
+	var detailChildren []m.Node
+	if first != nil {
+		var attrItems []m.Node
+		for _, a := range first.Attributes {
+			if len(attrItems) >= 8 {
+				break
+			}
+			reqTag := "optional"
+			if a.Required {
+				reqTag = "required"
+			}
+			attrItems = append(attrItems, m.El("li",
+				text("code", a.Name),
+				m.El("span", attrs("class", "schema-attr-meta"), m.Text(fmt.Sprintf("%s · %s", a.Type, reqTag)))))
+		}
+		detailChildren = append(detailChildren,
+			box("schema-detail-head",
+				text("strong", first.Name),
+				m.El("button", attrs("type", "button", "id", "btn-insert-snippet", "class", "btn-secondary", "data-snippet", first.Snippet), m.Text("Insert snippet"))),
+			m.El("p", attrs("class", "field-hint"), m.Text(first.Description)),
+			m.El("ul", attrs("class", "schema-attr-list"), m.Fragment(attrItems...)))
+	}
+
+	summaryTitle := "Kind reference"
+	if catalog.Dialect != "" {
+		summaryTitle = fmt.Sprintf("Kind reference · %s@%s", catalog.Dialect, catalog.Version)
+	}
+	return m.El("details", attrs("class", "schema-drawer", "data-key", "schema-ref"),
+		text("summary", summaryTitle),
+		box("schema-body",
+			m.El("input", attrs("type", "search", "id", "schema-filter", "class", "text-input", "placeholder", "Filter kinds (exec, approve, pause, cell…)", "aria-label", "Filter dialect kinds")),
+			box("schema-chips", chips...),
+			m.El("div", attrs("id", "schema-detail", "class", "schema-detail"), m.Fragment(detailChildren...))))
 }
