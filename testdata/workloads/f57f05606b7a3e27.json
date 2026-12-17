@@ -1,0 +1,7 @@
+{
+  "why": "Adds a compile-only example of manifest-driven orders where publishing is explicitly gated on approval.",
+  "recipe": "pipeline \"approval_gated_orders\" {\n  for_each order in manifest(\"examples/orders.csv\", required = [\"region\", \"order_id\"]) {\n    approve \"review\" {\n      message = \"Release this order?\"\n    }\n\n    exec \"publish\" {\n      after review\n      argv = [\"echo\", order.order_id]\n    }\n  }\n}\n",
+  "first": "builtin_manifest",
+  "second": "node_approve",
+  "hash": "33ee69c1adde7eb3bc008d3fdef2c5f2072cba18120d4006e955c7aae60c3321"
+}

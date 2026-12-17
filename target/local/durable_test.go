@@ -94,6 +94,85 @@ func TestDurableCrashRecoveryReplaysWithoutRerunningCompletedStep(t *testing.T) 
 	}
 }
 
+// Reproduce a failure in one of two parallel jobs before a human decision.
+// Check side effects on disk as well as the receipt and replayed steps.
+func TestFailedPrerequisiteBlocksApprovalChain(t *testing.T) {
+	const workflow = `pipeline "film" {
+  shell "frames" { command = "printf f >> frames" }
+  shell "score" { command = "test -f ready" }
+  approve "cut" {
+    after frames, score
+    message = "Export?"
+  }
+  shell "export" {
+    after cut
+    command = "printf e >> exported"
+  }
+  shell "publish" {
+    after export
+    command = "printf p >> published"
+  }
+}`
+	for _, decision := range []string{"approve", "reject"} {
+		t.Run(decision, func(t *testing.T) {
+			ws := t.TempDir()
+			rt := eusocia.Runtime{WorkDir: ws, RunsDir: filepath.Join(ws, "runs"), HistoryDir: filepath.Join(ws, "history")}
+			plan := compileLocalTestPlan(t, workflow, nil)
+			executor := local.NewExecutor(local.LocalOptions{RunID: "film"})
+			checkFiles := func(exported bool) {
+				t.Helper()
+				for path, want := range map[string]string{"frames": "f", "exported": "e", "published": "p"} {
+					data, err := os.ReadFile(filepath.Join(ws, path))
+					if path != "frames" && !exported {
+						if !os.IsNotExist(err) {
+							t.Fatalf("%s ran without approval: %q, %v", path, data, err)
+						}
+					} else if err != nil || string(data) != want {
+						t.Fatalf("%s = %q, %v, want %q", path, data, err, want)
+					}
+				}
+			}
+			r, err := executor.Execute(t.Context(), plan, rt)
+			if err != nil || r.Status != "domain_failed" {
+				t.Fatalf("initial run: %s, %v", r.Status, err)
+			}
+			checkFiles(false)
+			blocked := map[string]bool{}
+			for _, step := range r.Diagnostic.Steps {
+				if step.Status == "blocked" {
+					blocked[step.NodeID] = true
+				}
+			}
+			for _, name := range []string{"cut", "export", "publish"} {
+				if !blocked["root.film."+name] {
+					t.Fatalf("%s not blocked: %+v", name, r.Diagnostic.Steps)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(ws, "ready"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			r, err = executor.Resume(t.Context(), "film", plan, rt)
+			if err != nil || r.Status != "waiting" || r.WaitingNodeID != "root.film.cut" {
+				t.Fatalf("resume: %s, %s, %v", r.Status, r.WaitingNodeID, err)
+			}
+			checkFiles(false)
+			store, err := journal.NewStore(rt.RunsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			approve := decision == "approve"
+			if _, err := store.RecordApproval("film", r.WaitingNodeID, approve, "", "tester"); err != nil {
+				t.Fatal(err)
+			}
+			r, err = executor.Resume(t.Context(), "film", plan, rt)
+			if err != nil || r.Succeeded != approve || (!approve && r.Status != "domain_failed") {
+				t.Fatalf("after %s: %s, %v", decision, r.Status, err)
+			}
+			checkFiles(approve)
+		})
+	}
+}
+
 func TestDurableApproveSuspendApproveAndReject(t *testing.T) {
 	for _, approve := range []bool{true, false} {
 		name := "approve"

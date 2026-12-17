@@ -1,0 +1,21 @@
+#!/bin/sh
+# Build the local CLIs together. Leave installed tools untouched.
+set -eu
+umask 077
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--build-only" ]; }; then
+    echo 'usage: ./maintenance/run [--build-only]' >&2
+    exit 2
+fi
+cd "$(dirname "$0")/.."
+bin="$PWD/dist/maintenance-bin"
+mkdir -p "$bin"
+CGO_ENABLED=0 go -C ../buckley build -ldflags="-s -w" -o "$bin/buckley" ./cmd/buckley
+go -C ../reeve build -o "$bin/reeve" ./cmd/reeve
+go -C ../tiller build -o "$bin/tiller" ./cmd/tiller
+go build -o "$bin/eusocia" ./cmd/eusocia
+go build -o dist/maintain ./maintenance
+if [ "${1:-}" = "--build-only" ]; then
+    exit 0
+fi
+export PATH="$bin:$PATH"
+exec ./dist/maintain

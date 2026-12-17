@@ -258,6 +258,10 @@ func inferSyntaxHint(lineText, nearText, nodeType, parentType string, missing bo
 	switch {
 	case missing && nodeType == "}":
 		return "add a matching closing '}' to end the block"
+	case missing && nodeType == "]":
+		return "add a matching closing ']' to close the list"
+	case missing && nodeType == ")":
+		return "add a matching closing ')' to close the expression"
 	case missing:
 		return "check for an unclosed block '{', list '[', or string literal"
 	case strings.Contains(lineText, "<<"):

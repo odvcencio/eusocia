@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/odvcencio/eusocia/internal/parser"
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammargen"
 )
@@ -136,6 +137,8 @@ func TestFeatureSnippetsParse(t *testing.T) {
 		"defaults string kind":       `defaults "worker" { retries = 2 }`,
 		"defaults identifier kind":   `defaults worker { retries = 2 }`,
 		"after multiple top level":   `after a, b`,
+		"after bracketed single":     `after [build]`,
+		"after bracketed multiline":  "stage \"x\" {\n  after [\n    build,\n    test\n  ]\n}",
 		"after multiple in block":    "stage \"x\" {\n  after a, b\n}",
 		"retry bare":                 "stage \"x\" {\n  retry 2\n}",
 		"retry with backoff":         "stage \"x\" {\n  retry 2 backoff 5s\n}",
@@ -205,10 +208,7 @@ func TestHighlightsMatchGrammar(t *testing.T) {
 
 func TestEmbeddedGrammarMatchesSource(t *testing.T) {
 	lang, generated := mustCompile(t)
-	embedded, err := os.ReadFile("../internal/parser/eusocia.bin")
-	if err != nil {
-		t.Fatal(err)
-	}
+	embedded := parser.Blob()
 	if !bytes.Equal(embedded, generated) {
 		t.Fatal("stale embedded grammar: run go run ./cmd/eusocia-gen from the repository root")
 	}

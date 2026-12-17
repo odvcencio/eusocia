@@ -1,0 +1,19 @@
+pipeline "release" {
+  exec "validate" {
+    argv = ["test", "-s", "examples/console.eus"]
+  }
+
+  exec "measure" {
+    argv = ["wc", "-c", "examples/console.eus"]
+  }
+
+  approve "review" {
+    after validate, measure
+    message = "Generate the release checksum?"
+  }
+
+  exec "checksum" {
+    after review
+    argv = ["cksum", "examples/console.eus"]
+  }
+}

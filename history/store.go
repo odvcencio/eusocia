@@ -6,14 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	eusocia "github.com/odvcencio/eusocia"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-
-	eusocia "github.com/odvcencio/eusocia"
 )
 
 // DefaultRootDir is used when NewStore receives an empty root directory.
@@ -393,17 +392,6 @@ func (qa *queryAccumulator) stepFor(kind string) *stepAccumulator {
 		qa.steps[kind] = acc
 	}
 	return acc
-}
-
-func (qa *queryAccumulator) addEnvironment(env eusocia.EnvironmentSnapshot) {
-	fp := effectiveFingerprint(env)
-	if qa.seenEnv[fp] {
-		return
-	}
-	qa.seenEnv[fp] = true
-	env = cloneEnvironment(env)
-	env.Fingerprint = fp
-	qa.envs = append(qa.envs, env)
 }
 
 func (qa *queryAccumulator) addRun(diag eusocia.RunDiagnostic) {

@@ -3,6 +3,7 @@
 package cache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -41,8 +42,10 @@ const (
 
 // Options configures ActionCache behavior.
 type Options struct {
-	DigestMode DigestMode
-	ZeroCopy   bool
+	DigestMode  DigestMode
+	ZeroCopy    bool
+	Remote      RemoteStore
+	RemoteWrite bool
 }
 
 // OutputArtifact records one cached file output by workspace-relative path and blob digest.
@@ -73,9 +76,11 @@ type GCReport struct {
 
 // ActionCache is a local content-addressed step action cache.
 type ActionCache struct {
-	rootDir    string
-	digestMode DigestMode
-	zeroCopy   bool
+	rootDir     string
+	digestMode  DigestMode
+	zeroCopy    bool
+	remote      RemoteStore
+	remoteWrite bool
 }
 
 // NewActionCache opens (creating if needed) a step cache rooted at rootDir.
@@ -90,9 +95,11 @@ func NewActionCacheWithOptions(rootDir string, opts Options) (*ActionCache, erro
 	}
 	mode := normalizeDigestMode(opts.DigestMode)
 	c := &ActionCache{
-		rootDir:    rootDir,
-		digestMode: mode,
-		zeroCopy:   opts.ZeroCopy,
+		rootDir:     rootDir,
+		digestMode:  mode,
+		zeroCopy:    opts.ZeroCopy,
+		remote:      opts.Remote,
+		remoteWrite: opts.RemoteWrite,
 	}
 	for _, dir := range []string{c.rootDir, c.actionsDir(), c.blobsRoot()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -180,7 +187,18 @@ func (c *ActionCache) blobPath(digest string) string {
 }
 
 // Get fetches a cached result and verifies any referenced artifact blobs exist cleanly.
+// When a RemoteStore is configured, local misses hydrate verified artifacts from remote.
 func (c *ActionCache) Get(key string) (CachedResult, bool, error) {
+	if res, ok, err := c.getLocalOnly(key); ok || err != nil {
+		return res, ok, err
+	}
+	if c == nil || c.remote == nil || strings.TrimSpace(key) == "" {
+		return CachedResult{}, false, nil
+	}
+	return c.fetchFromRemote(key)
+}
+
+func (c *ActionCache) getLocalOnly(key string) (CachedResult, bool, error) {
 	if c == nil || strings.TrimSpace(key) == "" {
 		return CachedResult{}, false, nil
 	}
@@ -202,6 +220,38 @@ func (c *ActionCache) Get(key string) (CachedResult, bool, error) {
 		if !c.verifyBlob(art.Digest) {
 			return CachedResult{}, false, nil
 		}
+	}
+	return res, true, nil
+}
+
+func (c *ActionCache) fetchFromRemote(key string) (CachedResult, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
+	defer cancel()
+	res, ok, err := c.remote.GetAction(ctx, key)
+	if err != nil || !ok || res.Key != key {
+		return CachedResult{}, false, nil
+	}
+	for _, art := range res.Artifacts {
+		if c.verifyBlob(art.Digest) {
+			continue
+		}
+		blobPath, perr := c.blobPathChecked(art.Digest)
+		if perr != nil {
+			return CachedResult{}, false, nil
+		}
+		rc, gerr := c.remote.GetBlob(ctx, art.Digest)
+		if gerr != nil {
+			return CachedResult{}, false, nil
+		}
+		serr := storeVerifiedBlobReader(blobPath, art.Digest, rc, defaultMaxRemoteBlobBytes)
+		_ = rc.Close()
+		if serr != nil {
+			return CachedResult{}, false, nil
+		}
+	}
+	data, err := json.MarshalIndent(res, "", "  ")
+	if err == nil {
+		_ = writeAtomic(c.actionPath(key), data, 0o644)
 	}
 	return res, true, nil
 }
@@ -413,7 +463,43 @@ func (c *ActionCache) Put(key string, res CachedResult, workDir string, outputPa
 	if err != nil {
 		return fmt.Errorf("cache: marshal action %q: %w", key, err)
 	}
-	return writeAtomic(c.actionPath(key), data, 0o644)
+	if err := writeAtomic(c.actionPath(key), data, 0o644); err != nil {
+		return err
+	}
+	c.pushToRemoteBestEffort(res)
+	return nil
+}
+
+func (c *ActionCache) pushToRemoteBestEffort(res CachedResult) {
+	if c == nil || c.remote == nil || !c.remoteWrite {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
+	defer cancel()
+	for _, art := range res.Artifacts {
+		has, err := c.remote.HasBlob(ctx, art.Digest)
+		if err == nil && has {
+			continue
+		}
+		blobPath, perr := c.blobPathChecked(art.Digest)
+		if perr != nil {
+			return
+		}
+		fi, serr := os.Stat(blobPath)
+		if serr != nil {
+			return
+		}
+		f, oerr := os.Open(blobPath)
+		if oerr != nil {
+			return
+		}
+		perr = c.remote.PutBlob(ctx, art.Digest, f, fi.Size())
+		_ = f.Close()
+		if perr != nil {
+			return
+		}
+	}
+	_ = c.remote.PutAction(ctx, res)
 }
 
 // Restore materializes any cached artifact files safely inside workDir, using

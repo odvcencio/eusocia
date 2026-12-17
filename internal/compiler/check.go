@@ -354,13 +354,14 @@ func (v *validator) checkNode(n *eusocia.Node, ancestorTimeout *time.Duration) {
 		if typed && !v.caps.TypedArtifacts {
 			v.requireCap(false, "typed artifacts", "TypedArtifacts", span)
 		}
-		if !v.caps.SecretHandles && nodeContainsSecret(n) {
+		if !v.caps.SecretHandles && NodeContainsSecret(n) {
 			v.requireCap(false, "secret handles", "SecretHandles", span)
 		}
 	}
 }
 
-func nodeContainsSecret(n *eusocia.Node) bool {
+// NodeContainsSecret inspects expressions without resolving any secret.
+func NodeContainsSecret(n *eusocia.Node) bool {
 	for _, a := range n.Config {
 		if containsSecret(a.Value) {
 			return true
@@ -493,6 +494,11 @@ func containsSecret(e eusocia.Expr) bool {
 		return true
 	}
 	for _, a := range e.Args {
+		if containsSecret(a) {
+			return true
+		}
+	}
+	for _, a := range e.NamedArgs {
 		if containsSecret(a) {
 			return true
 		}

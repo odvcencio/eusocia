@@ -1,0 +1,18 @@
+[Unit]
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+Description=Eusocia maintenance watcher
+
+[Service]
+Type=simple
+WorkingDirectory=%h/work/eusocia
+UMask=0077
+# ENVIRONMENT
+ExecStart=%h/work/eusocia/dist/maintain watch
+Restart=on-failure
+RestartSec=20s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target

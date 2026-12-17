@@ -1,0 +1,117 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf '%s\n' "eusocia-watch installer: $*" >&2
+    exit 1
+}
+
+[ "$(uname -s)" = Linux ] || fail "Linux is required"
+[ "$(id -u)" -ne 0 ] || fail "run as the repository user, not root"
+[ -n "${HOME:-}" ] || fail "HOME is not set"
+
+repo_root=$(pwd -P)
+expected_root=$(cd "$HOME/work/eusocia" 2>/dev/null && pwd -P) ||
+    fail "repository must be at %h/work/eusocia"
+[ "$repo_root" = "$expected_root" ] ||
+    fail "run from the repository at %h/work/eusocia"
+
+[ -x dist/maintain ] || fail "dist/maintain is missing or not executable"
+
+template=maintenance/eusocia-watch.service
+improve_unit="$HOME/.config/systemd/user/eusocia-improve.service"
+[ -r "$template" ] || fail "cannot read $template"
+[ -r "$improve_unit" ] || fail "cannot read the existing eusocia-improve.service"
+grep -Fq '%h/work/eusocia' "$template" ||
+    fail "watch service template must use %h/work/eusocia"
+
+systemctl --user show-environment >/dev/null 2>&1 ||
+    fail "systemd user manager is unavailable"
+systemctl --user cat eusocia-improve.timer >/dev/null 2>&1 ||
+    fail "eusocia-improve.timer is unavailable"
+
+if systemctl --user is-active --quiet eusocia-improve.service; then
+    fail "eusocia-improve.service is active; wait for the oneshot to finish and retry"
+fi
+
+old_timer_enabled=0
+old_timer_active=0
+systemctl --user is-enabled --quiet eusocia-improve.timer && old_timer_enabled=1 || :
+systemctl --user is-active --quiet eusocia-improve.timer && old_timer_active=1 || :
+
+unit_dir="$HOME/.config/systemd/user"
+mkdir -p "$unit_dir"
+env_file=$(mktemp "$unit_dir/.eusocia-watch-env.XXXXXX")
+tmp_unit=$(mktemp "$unit_dir/.eusocia-watch.service.XXXXXX")
+cleanup() {
+    rm -f "$env_file" "$tmp_unit"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+awk '
+    /^[[:space:]]*Environment=/ {
+        value = $0
+        sub(/^[[:space:]]*Environment=[[:space:]]*/, "", value)
+        sub(/^"/, "", value)
+        split(value, fields, "=")
+        if (fields[1] == "PATH" || fields[1] == "TMPDIR" ||
+            fields[1] == "GOTMPDIR" || fields[1] == "GOCACHE" ||
+            fields[1] == "GOMODCACHE") {
+            print $0
+        }
+    }
+' "$improve_unit" >"$env_file"
+
+marker_count=$(grep -Fxc '# ENVIRONMENT' "$template" || :)
+[ "$marker_count" = 1 ] ||
+    fail "service template must contain exactly one literal # ENVIRONMENT marker"
+
+awk -v envfile="$env_file" '
+    FILENAME == envfile {
+        environment[++count] = $0
+        next
+    }
+    $0 == "# ENVIRONMENT" {
+        for (i = 1; i <= count; i++) print environment[i]
+        next
+    }
+    { print }
+' "$env_file" "$template" >"$tmp_unit"
+
+grep -q '^Environment="PATH=' "$tmp_unit" || fail "missing maintenance PATH"
+chmod 0600 "$tmp_unit"
+mv -f "$tmp_unit" "$unit_dir/eusocia-watch.service"
+systemctl --user daemon-reload ||
+    fail "systemd user daemon-reload failed"
+
+restore_old_timer() {
+    if [ "$old_timer_enabled" -eq 1 ]; then
+        systemctl --user enable eusocia-improve.timer >/dev/null 2>&1 || :
+    else
+        systemctl --user disable eusocia-improve.timer >/dev/null 2>&1 || :
+    fi
+    if [ "$old_timer_active" -eq 1 ]; then
+        systemctl --user start eusocia-improve.timer >/dev/null 2>&1 || :
+    else
+        systemctl --user stop eusocia-improve.timer >/dev/null 2>&1 || :
+    fi
+}
+
+if ! systemctl --user disable --now eusocia-improve.timer; then
+    restore_old_timer
+    fail "could not disable eusocia-improve.timer"
+fi
+
+if systemctl --user is-active --quiet eusocia-improve.service; then
+    restore_old_timer
+    fail "eusocia-improve.service became active; old timer state restored"
+fi
+
+if ! systemctl --user enable --now eusocia-watch.service; then
+    systemctl --user disable --now eusocia-watch.service >/dev/null 2>&1 || :
+    restore_old_timer
+    fail "could not start eusocia-watch.service; old timer state restored"
+fi
+
+printf '%s\n' "eusocia-watch.service is enabled and running; eusocia-improve.timer is disabled"

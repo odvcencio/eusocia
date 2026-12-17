@@ -229,6 +229,12 @@ type LocalOptions struct {
 	ZeroCopyArtifacts bool
 	// CacheDir overrides the action cache root (defaults to <workDir>/.eusocia/cache).
 	CacheDir string
+	// RemoteCacheURL configures an optional shared HTTP CAS cache endpoint.
+	RemoteCacheURL string
+	// RemoteCacheToken configures an optional Bearer token for RemoteCacheURL.
+	RemoteCacheToken string
+	// RemoteCacheReadOnly reads from RemoteCacheURL without uploading new entries.
+	RemoteCacheReadOnly bool
 	// HistoryBackend selects the history storage engine ("corkscrew" or "json").
 	HistoryBackend string
 	// RunsDir overrides the durable execution journal root (defaults to rt.RunsDir or <workDir>/.eusocia/runs).
@@ -292,6 +298,15 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		}
 		if o.CacheDir != "" {
 			out.CacheDir = o.CacheDir
+		}
+		if o.RemoteCacheURL != "" {
+			out.RemoteCacheURL = o.RemoteCacheURL
+		}
+		if o.RemoteCacheToken != "" {
+			out.RemoteCacheToken = o.RemoteCacheToken
+		}
+		if o.RemoteCacheReadOnly {
+			out.RemoteCacheReadOnly = true
 		}
 		if o.HistoryBackend != "" {
 			out.HistoryBackend = o.HistoryBackend

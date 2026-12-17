@@ -11,10 +11,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -75,6 +79,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdEmit(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "backfill":
+		return cmdBackfill(args[1:], stdout, stderr)
+	case "recover":
+		return cmdRecover(args[1:], stdout, stderr)
+	case "cron":
+		return cmdCron(args[1:], stdout, stderr)
+	case "ui":
+		return cmdUI(args[1:], stdout, stderr)
 	case "runs":
 		return cmdRuns(args[1:], stdout, stderr)
 	case "resume":
@@ -110,14 +122,18 @@ func printUsage(w io.Writer) {
 Commands:
   version                                   Print the release version
   init [file.eus]                           Create a starter (default pipeline.eus)
+  cron install|status|run|pause|resume|remove  Schedule a local recipe (Linux user timers)
   parse [--format sexpr|json] <file.eus>
   check [--allow-sunset] [--target NAME] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
   fmt [--check|-w] <file.eus>
-  explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
+  ui [--port PORT] [--redact-labels] <file.eus>  Open a private console for one trusted workflow
+  explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--target-node NAME]... [--from-node NAME]... [--format text|json] <file.eus>
   emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
-  run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
+  run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--target-node NAME]... [--from-node NAME]... [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
+  backfill --param KEY (--range START..END [--step STEP] | --values A,B) [--concurrency N] [--skip-completed] [--continue-on-error] [--dry-run] [--dir DIR] [--runs-dir DIR] [--cache-dir DIR] [--remote-cache URL] [--format text|json] <file.eus>
+  recover [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--pipeline NAME] [--resume] [--format text|json]
   runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
-  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> [file.eus]
+  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> [file.eus]
   approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
   signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
   pause [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-id>
@@ -132,6 +148,7 @@ Commands:
   history flush [--dir DIR] [--backend corkscrew|json]
   history recall [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--limit N] [--format text|json] <query>
   cache gc [--dir DIR] [--max-age DUR]
+  cache serve [--dir DIR] [--listen 127.0.0.1:7890] [--token-env VAR] [--read-only]
   sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
 `)
 }
@@ -621,7 +638,11 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 // --- explain --------------------------------------------------------------
 
 func cmdExplain(args []string, stdout, stderr io.Writer) int {
-	pf, err := parseFlags(args, commonCompileFlags)
+	specs := append(append([]flagSpec{}, commonCompileFlags...),
+		flagSpec{name: "target-node", aliases: []string{"target_node"}, hasValue: true},
+		flagSpec{name: "from-node", aliases: []string{"from_node"}, hasValue: true},
+	)
+	pf, err := parseFlags(args, specs)
 	if err != nil {
 		return usageError(stderr, "explain", err)
 	}
@@ -654,6 +675,10 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "eusocia explain: %s: compilation produced no IR\n", file)
 		printDiagnostics(stderr, diags)
 		return exitError
+	}
+	ir, err = applySubgraphSlice(ir, pf)
+	if err != nil {
+		return failError(stderr, "explain", err)
 	}
 
 	if format == "json" {
@@ -1325,7 +1350,7 @@ func cmdHistoryRecall(args []string, stdout, stderr io.Writer) int {
 
 func cmdCache(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprint(stderr, "eusocia cache: expected subcommand \"gc\"\n")
+		fmt.Fprint(stderr, "eusocia cache: expected subcommand \"gc\" or \"serve\"\n")
 		printUsage(stderr)
 		return exitUsage
 	}
@@ -1335,11 +1360,72 @@ func cmdCache(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	case "gc":
 		return cmdCacheGC(args[1:], stdout, stderr)
+	case "serve":
+		return cmdCacheServe(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "eusocia cache: unknown subcommand %q\n", args[0])
 		printUsage(stderr)
 		return exitUsage
 	}
+}
+
+func cmdCacheServe(args []string, stdout, stderr io.Writer) int {
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "dir", hasValue: true},
+		{name: "listen", hasValue: true},
+		{name: "token-env", aliases: []string{"token_env"}, hasValue: true},
+		{name: "read-only", aliases: []string{"read_only"}},
+	})
+	if err != nil {
+		return usageError(stderr, "cache serve", err)
+	}
+	if pf.helpRequested() {
+		printUsage(stdout)
+		return exitOK
+	}
+	if len(pf.positionals) != 0 {
+		return usageError(stderr, "cache serve", fmt.Errorf("unexpected argument %q", pf.positionals[0]))
+	}
+	listen := strings.TrimSpace(pf.get("listen"))
+	if listen == "" {
+		listen = "127.0.0.1:7890"
+	}
+	var token string
+	if envName := strings.TrimSpace(pf.get("token-env")); envName != "" {
+		token = os.Getenv(envName)
+		if strings.TrimSpace(token) == "" {
+			return failError(stderr, "cache serve", fmt.Errorf("environment variable %s is empty", envName))
+		}
+	}
+	c, err := cache.NewActionCache(pf.get("dir"))
+	if err != nil {
+		return failError(stderr, "cache serve", err)
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return failError(stderr, "cache serve", err)
+	}
+	defer ln.Close()
+
+	srv := &http.Server{
+		Handler:           cache.NewCASHandler(c, cache.CASServerOptions{Token: token, ReadOnly: pf.boolean("read-only")}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	fmt.Fprintf(stdout, "CAS listening on http://%s\n", ln.Addr().String())
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return failError(stderr, "cache serve", err)
+	}
+	return exitOK
 }
 
 func cmdCacheGC(args []string, stdout, stderr io.Writer) int {
@@ -1497,10 +1583,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		flagSpec{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		flagSpec{name: "backend", hasValue: true},
 		flagSpec{name: "cache-dir", aliases: []string{"cache_dir"}, hasValue: true},
+		flagSpec{name: "remote-cache", aliases: []string{"remote_cache"}, hasValue: true},
+		flagSpec{name: "remote-cache-readonly", aliases: []string{"remote_cache_readonly"}},
 		flagSpec{name: "no-cache", aliases: []string{"no_cache"}},
 		flagSpec{name: "refresh-cache", aliases: []string{"refresh_cache"}},
 		flagSpec{name: "lockfile", hasValue: true},
 		flagSpec{name: "pipeline", hasValue: true},
+		flagSpec{name: "target-node", aliases: []string{"target_node"}, hasValue: true},
+		flagSpec{name: "from-node", aliases: []string{"from_node"}, hasValue: true},
 	)
 	pf, err := parseFlags(args, specs)
 	if err != nil {
@@ -1536,6 +1626,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		printDiagnostics(stderr, diags)
 		return exitError
 	}
+	ir, err = applySubgraphSlice(ir, pf)
+	if err != nil {
+		return failError(stderr, "run", err)
+	}
 
 	tgt := local.NewTarget()
 	plan, lowerDiags := tgt.Lower(ir, eusocia.LowerOptions{Params: runtimeBindings(ir, copts.Params)})
@@ -1548,16 +1642,20 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if workDir == "" {
 		workDir = "."
 	}
+	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
 	exec := local.NewExecutor(local.LocalOptions{
-		PipelineID:     pf.get("pipeline"),
-		SourcePath:     file,
-		LockfilePath:   pf.get("lockfile"),
-		AllowSunset:    pf.boolean("allow-sunset"),
-		NoCache:        pf.boolean("no-cache"),
-		RefreshCache:   pf.boolean("refresh-cache"),
-		CacheDir:       pf.get("cache-dir"),
-		HistoryBackend: pf.get("backend"),
-		RunsDir:        pf.get("runs-dir"),
+		PipelineID:          pf.get("pipeline"),
+		SourcePath:          file,
+		LockfilePath:        pf.get("lockfile"),
+		AllowSunset:         pf.boolean("allow-sunset"),
+		NoCache:             pf.boolean("no-cache"),
+		RefreshCache:        pf.boolean("refresh-cache"),
+		CacheDir:            pf.get("cache-dir"),
+		RemoteCacheURL:      remoteURL,
+		RemoteCacheToken:    remoteToken,
+		RemoteCacheReadOnly: remoteRO,
+		HistoryBackend:      pf.get("backend"),
+		RunsDir:             pf.get("runs-dir"),
 	})
 	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
 		WorkDir:    workDir,
@@ -1566,4 +1664,38 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		Env:        os.Getenv,
 	})
 	return renderRunReceipt("run", receipt, execErr, format, stdout, stderr)
+}
+
+func splitCSVFlags(raws []string) []string {
+	var out []string
+	for _, r := range raws {
+		for _, part := range strings.Split(r, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func applySubgraphSlice(ir *eusocia.IR, pf parsedFlags) (*eusocia.IR, error) {
+	targets := splitCSVFlags(pf.getAll("target-node"))
+	froms := splitCSVFlags(pf.getAll("from-node"))
+	if len(targets) == 0 && len(froms) == 0 {
+		return ir, nil
+	}
+	return eusocia.SelectSubgraph(ir, eusocia.SelectOptions{
+		Targets: targets,
+		From:    froms,
+	})
+}
+
+func remoteCacheFromFlags(pf parsedFlags) (urlStr, token string, readOnly bool) {
+	urlStr = strings.TrimSpace(pf.get("remote-cache"))
+	if urlStr == "" {
+		urlStr = strings.TrimSpace(os.Getenv("EUSOCIA_REMOTE_CACHE"))
+	}
+	token = strings.TrimSpace(os.Getenv("EUSOCIA_CACHE_TOKEN"))
+	readOnly = pf.boolean("remote-cache-readonly")
+	return urlStr, token, readOnly
 }

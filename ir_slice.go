@@ -1,0 +1,427 @@
+package eusocia
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// SelectOptions narrows a compiled IR statically to the upstream/downstream
+// subgraph connecting From and Targets.
+type SelectOptions struct {
+	Targets []string
+	From    []string
+}
+
+// SelectSubgraph returns a deep-copied IR pruned to only the nodes, regions, and
+// edges required by opts (Targets and/or From), without modifying ir or
+// executing any user code.
+//
+// - Targets only: keeps Targets and all transitive upstream dependencies.
+// - From only: keeps From and all transitive downstream dependents.
+// - Both Targets and From: keeps the intersection (causal paths from From to Targets).
+// - Neither set: returns a deep copy of ir.
+func SelectSubgraph(ir *IR, opts SelectOptions) (*IR, error) {
+	if ir == nil {
+		return nil, fmt.Errorf("eusocia: select subgraph: nil IR")
+	}
+	if len(opts.Targets) == 0 && len(opts.From) == 0 {
+		out := cloneFullIR(ir)
+		return &out, nil
+	}
+
+	idx := indexIR(&ir.Root)
+	targetIDs, err := idx.resolveNames("target", opts.Targets)
+	if err != nil {
+		return nil, err
+	}
+	fromIDs, err := idx.resolveNames("from", opts.From)
+	if err != nil {
+		return nil, err
+	}
+
+	var upSet map[string]bool
+	if len(targetIDs) > 0 {
+		upSet = bfsNodes(targetIDs, idx.up)
+	}
+	var downSet map[string]bool
+	if len(fromIDs) > 0 {
+		downSet = bfsNodes(fromIDs, idx.down)
+	}
+
+	keep := make(map[string]bool)
+	switch {
+	case len(targetIDs) > 0 && len(fromIDs) > 0:
+		for id := range upSet {
+			if downSet[id] {
+				keep[id] = true
+			}
+		}
+		if len(keep) == 0 {
+			return nil, fmt.Errorf("eusocia: select subgraph: no dependency path connecting --from-node %v to --target-node %v", opts.From, opts.Targets)
+		}
+	case len(targetIDs) > 0:
+		keep = upSet
+	default:
+		keep = downSet
+	}
+
+	cloned := cloneFullIR(ir)
+	prunedRoot, nonEmpty := pruneRegion(cloned.Root, keep)
+	if !nonEmpty {
+		return nil, fmt.Errorf("eusocia: select subgraph: selection produced empty IR")
+	}
+	cloned.Root = prunedRoot
+	return &cloned, nil
+}
+
+type subgraphIndex struct {
+	byID       map[string]Node
+	idsByLabel map[string][]string
+	up         map[string][]string // node -> direct upstream deps
+	down       map[string][]string // node -> direct downstream dependents
+}
+
+func indexIR(root *Region) *subgraphIndex {
+	idx := &subgraphIndex{
+		byID:       make(map[string]Node),
+		idsByLabel: make(map[string][]string),
+		up:         make(map[string][]string),
+		down:       make(map[string][]string),
+	}
+	idx.collectNodes(root)
+	idx.collectDeps(root)
+	return idx
+}
+
+func (idx *subgraphIndex) collectNodes(r *Region) {
+	if r == nil {
+		return
+	}
+	for _, n := range r.Nodes {
+		idx.byID[n.ID] = n
+		if n.Label != "" {
+			idx.idsByLabel[n.Label] = append(idx.idsByLabel[n.Label], n.ID)
+		}
+	}
+	for i := range r.Children {
+		idx.collectNodes(&r.Children[i])
+	}
+}
+
+func (idx *subgraphIndex) resolveTokenToID(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if _, ok := idx.byID[ref]; ok {
+		return ref
+	}
+	if ids := idx.idsByLabel[ref]; len(ids) == 1 {
+		return ids[0]
+	}
+	return ""
+}
+
+func (idx *subgraphIndex) resolveNames(role string, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		name := strings.TrimSpace(tok)
+		if name == "" {
+			continue
+		}
+		var resolved string
+		if _, ok := idx.byID[name]; ok {
+			resolved = name
+		} else {
+			ids := idx.idsByLabel[name]
+			switch len(ids) {
+			case 0:
+				return nil, fmt.Errorf("eusocia: select subgraph: unknown %s node %q", role, name)
+			case 1:
+				resolved = ids[0]
+			default:
+				sorted := append([]string(nil), ids...)
+				sort.Strings(sorted)
+				return nil, fmt.Errorf("eusocia: select subgraph: %s label %q is ambiguous across node IDs %v (pass exact node ID)", role, name, sorted)
+			}
+		}
+		if !seen[resolved] {
+			seen[resolved] = true
+			out = append(out, resolved)
+		}
+	}
+	return out, nil
+}
+
+func (idx *subgraphIndex) addEdge(from, to string) {
+	if from == "" || to == "" || from == to {
+		return
+	}
+	idx.up[to] = append(idx.up[to], from)
+	idx.down[from] = append(idx.down[from], to)
+}
+
+func (idx *subgraphIndex) collectDeps(r *Region) []string {
+	if r == nil {
+		return nil
+	}
+	allInSubtree := make([]string, 0, len(r.Nodes))
+
+	for _, e := range r.Edges {
+		idx.addEdge(idx.resolveTokenToID(e.From.Node), idx.resolveTokenToID(e.To.Node))
+	}
+	for _, n := range r.Nodes {
+		allInSubtree = append(allInSubtree, n.ID)
+		idx.collectNodeExprDeps(n)
+	}
+
+	childGroups := make([][]string, len(r.Children))
+	for i := range r.Children {
+		childIDs := idx.collectDeps(&r.Children[i])
+		childGroups[i] = childIDs
+		allInSubtree = append(allInSubtree, childIDs...)
+	}
+
+	// Sequential / stage regions impose wave ordering between consecutive nodes and child stages.
+	if r.Kind == RegionSeq || r.Kind == RegionStage {
+		for i := 1; i < len(r.Nodes); i++ {
+			idx.addEdge(r.Nodes[i-1].ID, r.Nodes[i].ID)
+		}
+		for i := 1; i < len(childGroups); i++ {
+			for _, prevID := range childGroups[i-1] {
+				for _, nextID := range childGroups[i] {
+					idx.addEdge(prevID, nextID)
+				}
+			}
+		}
+	}
+	return allInSubtree
+}
+
+func (idx *subgraphIndex) collectNodeExprDeps(n Node) {
+	var walk func(ex *Expr)
+	walk = func(ex *Expr) {
+		if ex == nil {
+			return
+		}
+		switch ex.Kind {
+		case ExprPort, ExprIdent:
+			if ex.Ident != "" {
+				if depID := idx.resolveTokenToID(ex.Ident); depID != "" {
+					idx.addEdge(depID, n.ID)
+				}
+			}
+		}
+		for i := range ex.Args {
+			walk(&ex.Args[i])
+		}
+		for _, a := range ex.NamedArgs {
+			v := a
+			walk(&v)
+		}
+		walk(ex.Left)
+		walk(ex.Right)
+		for i := range ex.List {
+			walk(&ex.List[i])
+		}
+		for _, r := range ex.Record {
+			v := r
+			walk(&v)
+		}
+	}
+	for i := range n.Inputs {
+		v := n.Inputs[i].Value
+		walk(&v)
+	}
+	for i := range n.Config {
+		v := n.Config[i].Value
+		walk(&v)
+	}
+	walk(n.Controls.Condition)
+}
+
+func bfsNodes(seeds []string, adj map[string][]string) map[string]bool {
+	visited := make(map[string]bool, len(seeds))
+	queue := append([]string(nil), seeds...)
+	for _, s := range queue {
+		visited[s] = true
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range adj[cur] {
+			if !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	return visited
+}
+
+func pruneRegion(r Region, keep map[string]bool) (Region, bool) {
+	keptNodes := make([]Node, 0, len(r.Nodes))
+	for _, n := range r.Nodes {
+		if keep[n.ID] {
+			keptNodes = append(keptNodes, n)
+		}
+	}
+	r.Nodes = keptNodes
+
+	keptChildren := make([]Region, 0, len(r.Children))
+	for _, ch := range r.Children {
+		if prunedChild, ok := pruneRegion(ch, keep); ok {
+			keptChildren = append(keptChildren, prunedChild)
+		}
+	}
+	r.Children = keptChildren
+
+	// Collect all kept node IDs/labels within this subtree for edge/export filtering.
+	localKept := make(map[string]bool)
+	markSubtreeNodes(&r, localKept)
+
+	keptEdges := make([]Edge, 0, len(r.Edges))
+	for _, e := range r.Edges {
+		if localKept[e.From.Node] && localKept[e.To.Node] {
+			keptEdges = append(keptEdges, e)
+		}
+	}
+	r.Edges = keptEdges
+
+	if len(r.Exports) > 0 {
+		keptExports := make([]Output, 0, len(r.Exports))
+		for _, exp := range r.Exports {
+			if exp.Value == nil || !exprReferencesMissingNode(exp.Value, localKept) {
+				keptExports = append(keptExports, exp)
+			}
+		}
+		r.Exports = keptExports
+	}
+
+	return r, len(r.Nodes) > 0 || len(r.Children) > 0
+}
+
+func markSubtreeNodes(r *Region, out map[string]bool) {
+	for _, n := range r.Nodes {
+		out[n.ID] = true
+		if n.Label != "" {
+			out[n.Label] = true
+		}
+	}
+	for i := range r.Children {
+		markSubtreeNodes(&r.Children[i], out)
+	}
+}
+
+func exprReferencesMissingNode(ex *Expr, kept map[string]bool) bool {
+	if ex == nil {
+		return false
+	}
+	if ex.Kind == ExprPort && ex.Ident != "" && !kept[ex.Ident] {
+		return true
+	}
+	for i := range ex.Args {
+		if exprReferencesMissingNode(&ex.Args[i], kept) {
+			return true
+		}
+	}
+	for _, a := range ex.NamedArgs {
+		v := a
+		if exprReferencesMissingNode(&v, kept) {
+			return true
+		}
+	}
+	if exprReferencesMissingNode(ex.Left, kept) || exprReferencesMissingNode(ex.Right, kept) {
+		return true
+	}
+	for i := range ex.List {
+		if exprReferencesMissingNode(&ex.List[i], kept) {
+			return true
+		}
+	}
+	for _, r := range ex.Record {
+		v := r
+		if exprReferencesMissingNode(&v, kept) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneFullIR(ir *IR) IR {
+	out := IR{
+		Version:   ir.Version,
+		Dialects:  cloneDialects(ir.Dialects),
+		Root:      cloneFullRegion(ir.Root),
+		Lifecycle: cloneSemanticLifecycle(ir.Lifecycle),
+		Telemetry: cloneSemanticTelemetry(ir.Telemetry),
+		Metadata:  ir.Metadata,
+	}
+	if len(ir.Inputs) > 0 {
+		out.Inputs = make([]Parameter, len(ir.Inputs))
+		for i, p := range ir.Inputs {
+			out.Inputs[i] = cloneSemanticParameter(p)
+			out.Inputs[i].Origin = p.Origin
+		}
+	}
+	if len(ir.Metadata.Labels) > 0 {
+		out.Metadata.Labels = make(map[string]string, len(ir.Metadata.Labels))
+		for k, v := range ir.Metadata.Labels {
+			out.Metadata.Labels[k] = v
+		}
+	}
+	return out
+}
+
+func cloneFullRegion(r Region) Region {
+	out := Region{
+		ID:         r.ID,
+		Kind:       r.Kind,
+		Label:      r.Label,
+		BindVar:    r.BindVar,
+		Controls:   cloneSemanticControls(r.Controls),
+		Collection: cloneSemanticExprPtr(r.Collection),
+		MaxBound:   r.MaxBound,
+		Seed:       cloneSemanticExprPtr(r.Seed),
+		Yield:      cloneSemanticExprPtr(r.Yield),
+		ExitCond:   cloneSemanticExprPtr(r.ExitCond),
+	}
+	if len(r.Nodes) > 0 {
+		out.Nodes = make([]Node, len(r.Nodes))
+		for i, n := range r.Nodes {
+			out.Nodes[i] = cloneSemanticNode(n)
+			out.Nodes[i].Origin = n.Origin
+		}
+	}
+	if len(r.Edges) > 0 {
+		out.Edges = make([]Edge, len(r.Edges))
+		for i, e := range r.Edges {
+			out.Edges[i] = cloneSemanticEdge(e)
+			out.Edges[i].Origin = e.Origin
+		}
+	}
+	if len(r.Children) > 0 {
+		out.Children = make([]Region, len(r.Children))
+		for i, ch := range r.Children {
+			out.Children[i] = cloneFullRegion(ch)
+		}
+	}
+	if len(r.Exports) > 0 {
+		out.Exports = make([]Output, len(r.Exports))
+		for i, o := range r.Exports {
+			out.Exports[i] = cloneSemanticOutput(o)
+		}
+	}
+	if len(r.Config) > 0 {
+		out.Config = make([]Attribute, len(r.Config))
+		for i, a := range r.Config {
+			out.Config[i] = cloneSemanticAttribute(a)
+		}
+	}
+	return out
+}

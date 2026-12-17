@@ -32,7 +32,7 @@ const (
 var coreBodyKinds = []string{
 	"pipeline", "stage", "group", "parallel", "matrix", "scatter",
 	"race", "join", "route", "loop", "swarm", "worker", "agent",
-	"shell", "exec", "container", "cell", "verify", "gate", "approve", "pause",
+	"shell", "exec", "container", "cell", "verify", "gate", "approve", "pause", "subscribe",
 }
 
 // DialectRef returns the identifier of the universal core dialect.
@@ -319,7 +319,8 @@ func Schema() eusocia.Schema {
 							Optional("toolchain", stringType(), nil, "immutable toolchain bundle reference").
 							Optional("image", stringType(), nil, "container or cell image reference").
 							Optional("workspace", stringType(), nil, "workspace isolation mode (cow, readonly, host)").
-							Optional("isolation", stringType(), nil, "isolation tier (workspace, hardened, vm)").
+							Optional("isolation", stringType(), nil, "isolation tier (workspace, hardened, vm, multi_tenant)").
+							Optional("multi_tenant", boolType(), nil, "require hardware-VM multi-tenant isolation (Tier 2)").
 							Optional("network", stringType(), nil, "network policy (none, proxy, host)").
 							Optional("cpu", decimalType(), nil, "CPU quota limit").
 							Optional("memory", bytesType(), nil, "memory limit").
@@ -394,6 +395,20 @@ func Schema() eusocia.Schema {
 					Output("evidence", evidenceType()).
 					Effects(eusocia.Effect("approve")),
 				eusocia.ControlSet{Timeout: true, Condition: true}),
+
+			"subscribe": buildControls(
+				eusocia.NewKind("subscribe").
+					Describe("Wait for a source run or node to complete successfully.").
+					Require("run", stringType(), "source run ID").
+					Optional("node", stringType(), nil, "exact source node ID").
+					Optional("when", boolType(), nil, "subscribe only when this predicate is true").
+					Optional("condition", boolType(), nil, "alias for when").
+					Output("ok", boolType()).
+					Output("run_id", stringType()).
+					Output("node_id", stringType()).
+					Output("payload", stringType()).
+					Effects(eusocia.Effect("subscribe")),
+				eusocia.ControlSet{Condition: true}),
 
 			"pause": buildControls(
 				eusocia.NewKind("pause").

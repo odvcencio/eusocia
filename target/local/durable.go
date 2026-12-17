@@ -48,17 +48,18 @@ func (st *execState) nowTime() time.Time {
 	return time.Now().UTC()
 }
 
-func (st *execState) noteWait(nodeID, kind, message, signal, wakeAt string) {
+func (st *execState) noteWait(nodeID, kind, message, signal, wakeAt string) error {
 	if st == nil {
-		return
+		return nil
 	}
 	if kind == "manual_pause" {
 		if wn, _, _, _ := st.currentWait(); wn != "" && wn != nodeID {
-			return
+			return nil
 		}
 	}
+	var persistErr error
 	if st.runLog != nil {
-		_ = st.runLog.RecordNodeWaiting(nodeID, kind, message, signal, wakeAt)
+		persistErr = st.runLog.RecordNodeWaiting(nodeID, kind, message, signal, wakeAt)
 	}
 	st.mu.Lock()
 	if st.waitNodeID == "" {
@@ -68,6 +69,7 @@ func (st *execState) noteWait(nodeID, kind, message, signal, wakeAt string) {
 		st.waitUntil = wakeAt
 	}
 	st.mu.Unlock()
+	return persistErr
 }
 
 func (st *execState) currentWait() (nodeID, kind, signal, until string) {
@@ -266,6 +268,82 @@ func execApproveNode(node *eusocia.Node, ec evalCtx) nodeResult {
 		outputs: map[string]eusocia.Value{
 			"ok":       boolVal(false),
 			"approved": boolVal(false),
+		},
+	}
+}
+
+func execSubscribeNode(node *eusocia.Node, ec evalCtx) nodeResult {
+	st := ec.st
+	if st == nil || st.ir == nil {
+		return infraResult(fmt.Errorf("subscribe: execution state is required"))
+	}
+
+	source, present, err := ec.attrString(node, "run")
+	if err != nil {
+		return infraResult(fmt.Errorf("subscribe: read run: %w", err))
+	}
+	if !present {
+		return infraResult(fmt.Errorf("subscribe: run is required"))
+	}
+	if source == st.runID {
+		return infraResult(fmt.Errorf("subscribe: cannot subscribe to the current run"))
+	}
+
+	sourceNode, hasNode, err := ec.attrString(node, "node")
+	if err != nil {
+		return infraResult(fmt.Errorf("subscribe: read node: %w", err))
+	}
+	if hasNode && sourceNode == "" {
+		return infraResult(fmt.Errorf("subscribe: empty source node"))
+	}
+	if st.runLog == nil {
+		return infraResult(fmt.Errorf("subscribe: durable journal required"))
+	}
+	signal := journal.SubscriptionKey(source, sourceNode)
+	if prior, ok := st.replayState.Waits[node.ID]; ok {
+		if prior.Kind != "subscribe" || prior.Signal != signal {
+			return infraResult(fmt.Errorf("subscribe: prior wait for node %q does not match this subscription", node.ID))
+		}
+	}
+
+	runsDir := resolveRunsDir(st.rt, st.opts)
+	if strings.TrimSpace(runsDir) == "" {
+		return infraResult(fmt.Errorf("subscribe: local runs directory is required"))
+	}
+	store, err := journal.NewStore(runsDir)
+	if err != nil {
+		return infraResult(fmt.Errorf("subscribe: open runs store: %w", err))
+	}
+
+	ready, err := journal.SubscriptionReady(store, source, sourceNode)
+	if err != nil {
+		return infraResult(fmt.Errorf("subscribe: check source readiness: %w", err))
+	}
+	if ready {
+		return nodeResult{
+			status: statusOK,
+			outputs: map[string]eusocia.Value{
+				"ok":      boolVal(true),
+				"run_id":  strVal(source),
+				"node_id": strVal(sourceNode),
+				"payload": strVal(source),
+			},
+		}
+	}
+
+	if err := st.noteWait(node.ID, "subscribe", "", signal, ""); err != nil {
+		return infraResult(fmt.Errorf("subscribe: persist wait: %w", err))
+	}
+	if err := journal.RegisterSubscription(store, st.runLog.State(), source, sourceNode, st.ir.Metadata.SourceDigest); err != nil {
+		return infraResult(fmt.Errorf("subscribe: register service link: %w", err))
+	}
+	return nodeResult{
+		status: statusWaiting,
+		outputs: map[string]eusocia.Value{
+			"ok":      boolVal(false),
+			"run_id":  strVal(source),
+			"node_id": strVal(sourceNode),
+			"payload": strVal(source),
 		},
 	}
 }

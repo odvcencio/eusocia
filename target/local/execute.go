@@ -22,6 +22,7 @@ import (
 	"github.com/odvcencio/eusocia/dataset"
 	"github.com/odvcencio/eusocia/execution"
 	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/internal/barrier"
 	"github.com/odvcencio/eusocia/journal"
 )
 
@@ -34,6 +35,7 @@ const (
 	statusInfra    = "infra_error"
 	statusCanceled = "canceled"
 	statusSkipped  = "skipped"
+	statusBlocked  = "blocked"
 )
 
 // Execute executes a local-shell plan: it walks the IR region tree in
@@ -67,6 +69,17 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	if err := preflightIR(ctx, &ir.Root, rt); err != nil {
 		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, err
 	}
+	var remoteCache cache.RemoteStore
+	if !opts.NoCache && strings.TrimSpace(opts.RemoteCacheURL) != "" {
+		var rerr error
+		remoteCache, rerr = cache.NewHTTPRemote(opts.RemoteCacheURL, cache.HTTPRemoteOptions{
+			Token:    opts.RemoteCacheToken,
+			ReadOnly: opts.RemoteCacheReadOnly,
+		})
+		if rerr != nil {
+			return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: configure remote cache: %w", rerr)
+		}
+	}
 
 	lf, err := resolveLockfile(opts, rt.WorkDir)
 	if err != nil {
@@ -74,7 +87,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	}
 
 	start := time.Now()
-	st := newExecState(rt, opts, lf, ir, params)
+	st := newExecState(rt, opts, lf, ir, params, remoteCache)
 	defer st.destroyCells()
 
 	pipelineID := pipelineIDFor(ir, opts)
@@ -422,6 +435,9 @@ func combineStatus(a, b string) string {
 	if a == statusWaiting || b == statusWaiting {
 		return statusWaiting
 	}
+	if a == statusBlocked || b == statusBlocked {
+		return statusBlocked
+	}
 	return statusOK
 }
 
@@ -456,7 +472,7 @@ type execState struct {
 	waitUntil   string
 }
 
-func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockfile, ir *eusocia.IR, params map[string]eusocia.Value) *execState {
+func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockfile, ir *eusocia.IR, params map[string]eusocia.Value, remoteCache ...cache.RemoteStore) *execState {
 	base := make(map[string]eusocia.Value)
 	for _, p := range ir.Inputs {
 		if p.Default != nil {
@@ -488,9 +504,15 @@ func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockf
 			if digestMode == "" {
 				digestMode = cache.DigestMode(irDigestMode(ir))
 			}
+			var rem cache.RemoteStore
+			if len(remoteCache) > 0 {
+				rem = remoteCache[0]
+			}
 			if ac, err := cache.NewActionCacheWithOptions(cacheDir, cache.Options{
-				DigestMode: digestMode,
-				ZeroCopy:   zeroCopy,
+				DigestMode:  digestMode,
+				ZeroCopy:    zeroCopy,
+				Remote:      rem,
+				RemoteWrite: rem != nil && !opts.RemoteCacheReadOnly,
 			}); err == nil {
 				st.actionCache = ac
 			}
@@ -932,6 +954,7 @@ type unit struct {
 type predInfo struct {
 	from        int
 	barrier     bool
+	approval    bool
 	kinds       map[eusocia.EdgeKind]bool
 	guards      []*eusocia.Expr
 	fromNodeIDs []string
@@ -999,6 +1022,7 @@ func addPred(units []*unit, to, from int, kind eusocia.EdgeKind, guard *eusocia.
 	p := units[to].preds[from]
 	if p == nil {
 		p = &predInfo{from: from, kinds: make(map[eusocia.EdgeKind]bool), fromNodeIDs: units[from].nodeIDs}
+		p.approval = units[from].node != nil && kindName(units[from].node) == "approve"
 		units[to].preds[from] = p
 	}
 	if barrier {
@@ -1053,29 +1077,21 @@ func wireUnits(r *eusocia.Region, units []*unit) {
 		return nil
 	}
 
-	if r.Kind != eusocia.RegionParallel && r.Kind != eusocia.RegionRace {
-		var direct []int
-		for _, u := range units {
-			if u.node != nil {
-				direct = append(direct, u.idx)
+	var previous []int
+	for _, group := range barrier.Groups(r) {
+		var current []int
+		for _, id := range group {
+			current = append(current, endpointUnits(id)...)
+		}
+		if len(current) == 0 {
+			continue
+		}
+		for _, a := range previous {
+			for _, b := range current {
+				addPred(units, b, a, "", nil, true)
 			}
 		}
-		var groups [][]int
-		if len(direct) > 0 {
-			groups = append(groups, direct)
-		}
-		for _, u := range units {
-			if u.region != nil {
-				groups = append(groups, []int{u.idx})
-			}
-		}
-		for i := 0; i+1 < len(groups); i++ {
-			for _, a := range groups[i] {
-				for _, b := range groups[i+1] {
-					addPred(units, b, a, "", nil, true)
-				}
-			}
-		}
+		previous = current
 	}
 
 	for _, e := range r.Edges {
@@ -1173,6 +1189,11 @@ func execNormalUnits(ctx context.Context, r *eusocia.Region, st *execState, vars
 	for _, s := range statuses {
 		overall = combineStatus(overall, s)
 	}
+	// A deliberately omitted approval can leave a dependent blocked
+	// without a failed command. Don't report a successful region in that case.
+	if overall == statusBlocked {
+		return statusDomain
+	}
 	return overall
 }
 
@@ -1220,10 +1241,29 @@ func runUnit(ctx context.Context, u *unit, predStatuses []string, st *execState,
 	if predHasWaiting(u, predStatuses) {
 		return statusWaiting
 	}
+	// Blocked work must be reconsidered on resume. Never journal it as a
+	// completed skip, or the next attempt could replay a missing result.
+	if state := dependencyFailure(u, predStatuses); state != "" {
+		if u.node == nil {
+			markSubtreeStatus(st, u.region, state)
+		} else if state == statusDomain {
+			// Direct gate failures still produce negative evidence. Never
+			// evaluate a guard, cache entry or command instead of that failure.
+			ec := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: u.node.ID}
+			result := gateResult(true, true, gateRequireNames(ec, u.node), "", nil)
+			recordSimpleStep(st, u.node, u.regionID, 1, state, queueMS)
+			st.storeNodeOutputs(u.node.ID, result.outputs, state)
+			st.journalNodeCompletion(u.node, state, result.outputs, 0)
+		} else {
+			recordSimpleStep(st, u.node, u.regionID, 1, state, queueMS)
+			st.setNodeStatus(u.node.ID, state)
+		}
+		return state
+	}
 	if u.node != nil {
 		return runNodeUnit(ctx, u, predStatuses, st, vars, queueMS)
 	}
-	if shouldSkipUnit(u, predStatuses) || guardFalse(ctx, u, st, vars, "") {
+	if guardFalse(ctx, u, st, vars, "") {
 		markSubtreeStatus(st, u.region, statusSkipped)
 		return statusSkipped
 	}
@@ -1232,12 +1272,6 @@ func runUnit(ctx context.Context, u *unit, predStatuses []string, st *execState,
 
 func runNodeUnit(ctx context.Context, u *unit, predStatuses []string, st *execState, vars map[string]eusocia.Value, queueMS int64) string {
 	node := u.node
-	isGate := kindName(node) == "gate"
-	if !isGate && shouldSkipUnit(u, predStatuses) {
-		recordSimpleStep(st, node, u.regionID, 1, statusSkipped, queueMS)
-		st.setNodeStatus(node.ID, statusSkipped)
-		return statusSkipped
-	}
 	if guardFalse(ctx, u, st, vars, node.ID) {
 		recordSimpleStep(st, node, u.regionID, 1, statusSkipped, queueMS)
 		st.setNodeStatus(node.ID, statusSkipped)
@@ -1254,26 +1288,34 @@ func runNodeUnit(ctx context.Context, u *unit, predStatuses []string, st *execSt
 	return runNode(ctx, node, u.regionID, st, vars, preds, queueMS)
 }
 
-func shouldSkipUnit(u *unit, predStatuses []string) bool {
+func dependencyFailure(u *unit, predStatuses []string) string {
+	var state string
 	for from, p := range u.preds {
 		if from < 0 || from >= len(predStatuses) {
 			continue
 		}
-		ps := predStatuses[from]
-		conditionalOnly := len(p.kinds) == 1 && p.kinds[eusocia.EdgeConditional]
-		switch ps {
-		case statusDomain, statusInfra, statusCanceled:
-			if conditionalOnly {
+		switch predStatuses[from] {
+		case statusSkipped:
+			// An ordinary false condition is optional. A skipped approval
+			// cannot satisfy a downstream requirement for permission.
+			if p.approval {
+				return statusBlocked
+			}
+		case statusBlocked, statusCanceled:
+			return statusBlocked
+		case statusDomain, statusInfra:
+			if !p.barrier && len(p.kinds) == 1 && p.kinds[eusocia.EdgeConditional] {
 				continue
 			}
-			return true
+			// Keep looking for a blocked prerequisite before resolving a gate.
+			if u.node != nil && kindName(u.node) == "gate" {
+				state = statusDomain
+				continue
+			}
+			return statusBlocked
 		}
-		// A skipped predecessor (e.g. a when:false node) does not skip
-		// its dependents: skipping is treated as not-applicable rather
-		// than failure, so downstream nodes still run (gate nodes can
-		// still fail explicitly via require checks).
 	}
-	return false
+	return state
 }
 
 func guardFalse(ctx context.Context, u *unit, st *execState, vars map[string]eusocia.Value, nodeID string) bool {
@@ -1542,12 +1584,15 @@ func backoffDelay(backoff time.Duration, attempt int) time.Duration {
 	if backoff <= 0 || attempt <= 0 {
 		return backoff
 	}
+	if attempt == 1 {
+		return backoff
+	}
 	d := backoff
 	for i := 1; i < attempt; i++ {
-		d *= 2
-		if d >= 30*time.Second {
+		if d >= 15*time.Second {
 			return 30 * time.Second
 		}
+		d *= 2
 	}
 	return d
 }
@@ -1698,6 +1743,8 @@ func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 		return execRoute(node, ec)
 	case "approve":
 		return execApproveNode(node, ec)
+	case "subscribe":
+		return execSubscribeNode(node, ec)
 	case "pause":
 		return execPauseNode(node, ec)
 	case "container", "cell":
@@ -1727,7 +1774,7 @@ func adapterEntryFor(st *execState, name, dialect string) (eusocia.AdapterLockEn
 func isNativeKind(name string) bool {
 	switch name {
 	case "shell", "exec", "verify", "gate", "worker", "agent", "join", "route",
-		"approve", "pause", "container", "cell", "pipeline", "stage", "group", "parallel",
+		"approve", "pause", "subscribe", "container", "cell", "pipeline", "stage", "group", "parallel",
 		"matrix", "scatter", "race", "loop", "swarm":
 		return true
 	}
@@ -2012,6 +2059,10 @@ func execGate(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 		}
 	}
 
+	return gateResult(fail, predFailed, reqNames, stdout, evidence)
+}
+
+func gateResult(fail, predFailed bool, reqNames []string, stdout string, evidence []string) nodeResult {
 	status := statusOK
 	if fail {
 		status = statusDomain
@@ -2659,6 +2710,34 @@ func (ec evalCtx) evalCall(expr eusocia.Expr) (eusocia.Value, error) {
 			return strVal(valueToString(v)), nil
 		}
 		return strVal(""), nil
+	case "batches", "group_by":
+		if len(expr.Args) != 2 || len(expr.NamedArgs) != 0 {
+			return eusocia.Value{}, fmt.Errorf("%s expects two positional arguments", callee)
+		}
+		input, err := ec.eval(expr.Args[0])
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		if input.Kind != eusocia.ValueList {
+			return eusocia.Value{}, fmt.Errorf("%s expects a list", callee)
+		}
+		arg, err := ec.eval(expr.Args[1])
+		if err != nil {
+			return eusocia.Value{}, err
+		}
+		var parts []eusocia.Value
+		if callee == "batches" {
+			if arg.Kind != eusocia.ValueInt {
+				return eusocia.Value{}, fmt.Errorf("batches expects an integer size")
+			}
+			parts, err = dataset.Batches(input.List, arg.Int)
+		} else {
+			if arg.Kind != eusocia.ValueString {
+				return eusocia.Value{}, fmt.Errorf("group_by expects a column name")
+			}
+			parts, err = dataset.GroupBy(input.List, arg.String)
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: parts}, err
 	case "manifest":
 		workDir := ""
 		if ec.st != nil {

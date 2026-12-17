@@ -1,0 +1,210 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func setupFakeGitHub(t *testing.T) {
+	t.Helper()
+
+	root := t.TempDir()
+	t.Chdir(root)
+	fixtures := filepath.Join(root, "fixtures")
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(fixtures, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	hooks := filepath.Join(wakeDir, "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(hooks), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hooks, []byte(`{"sources":{"github":"wake"},"github":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(root, "gh.log")
+	if err := os.WriteFile(logPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$GH_MODE" in
+  failure) echo "simulated gh failure" >&2; exit 1 ;;
+  *) exec /bin/cat "$GH_FIXTURES/$GH_MODE.json" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GH_LOG", logPath)
+	t.Setenv("GH_FIXTURES", fixtures)
+	t.Setenv("GH_MODE", "baseline")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	writeFixture := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(fixtures, name+".json"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFixture("baseline", `[
+		{"number":1,"title":"old issue","body":"old issue body","updated_at":"2029-12-31T23:00:00Z"},
+		{"number":2,"title":"old pull request","body":"old pull request body","updated_at":"2029-12-31T23:30:00Z","pull_request":{"url":"https://api.github.com/repos/odvcencio/eusocia/pulls/2"}}
+	]`)
+	writeFixture("updates", `[
+		{"number":7,"title":"fresh issue marker","body":"fresh issue body marker","updated_at":"2030-01-01T00:10:00Z"},
+		{"number":8,"title":"fresh pull request marker","body":"fresh pull request body marker","updated_at":"2030-01-01T00:11:00Z","pull_request":{"url":"https://api.github.com/repos/odvcencio/eusocia/pulls/8"}}
+	]`)
+}
+
+func fakeGitHubCalls(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(os.Getenv("GH_LOG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line != "" {
+			calls = append(calls, line)
+		}
+	}
+	return calls
+}
+
+func TestPollGitHubBaselinesAndImportsLaterItems(t *testing.T) {
+	setupFakeGitHub(t)
+
+	ctx := context.Background()
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// The initial poll may establish its baseline without making a request.
+	next, err := pollGitHub(ctx, now)
+	if err != nil {
+		t.Fatalf("initial pollGitHub: %v", err)
+	}
+	events, err := pendingHooks()
+	if err != nil {
+		t.Fatalf("pendingHooks after baseline: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("baseline imported backlog: got %d events", len(events))
+	}
+
+	if next.Sub(now) < 5*time.Minute || len(fakeGitHubCalls(t)) != 1 {
+		t.Fatal("missing baseline request or throttle")
+	}
+	baselineAt := now
+	t.Setenv("GH_MODE", "updates")
+	before := len(fakeGitHubCalls(t))
+	if _, err := pollGitHub(ctx, baselineAt.Add(4*time.Minute)); err != nil {
+		t.Fatalf("pollGitHub before throttle deadline: %v", err)
+	}
+	if got := len(fakeGitHubCalls(t)); got != before {
+		t.Fatalf("pollGitHub made a request after only 4 minutes: calls %d -> %d", before, got)
+	}
+
+	if _, err := pollGitHub(ctx, baselineAt.Add(5*time.Minute)); err != nil {
+		t.Fatalf("pollGitHub after throttle deadline: %v", err)
+	}
+	calls := fakeGitHubCalls(t)
+	if len(calls) <= before {
+		t.Fatalf("pollGitHub did not request updates after 5 minutes")
+	}
+	for _, call := range calls {
+		if !strings.Contains(call, "--method GET") ||
+			!strings.Contains(call, "/repos/odvcencio/eusocia/issues") {
+			t.Errorf("unexpected gh request: %q", call)
+		}
+	}
+
+	events, err = pendingHooks()
+	if err != nil {
+		t.Fatalf("pendingHooks after updates: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d pending events, want issue and pull request: %#v", len(events), events)
+	}
+	foundIssue, foundPR := false, false
+	for _, event := range events {
+		if event.Source != "github" {
+			t.Errorf("event source = %q, want github", event.Source)
+		}
+		if strings.Contains(event.Body, "fresh issue marker") {
+			foundIssue = true
+		}
+		if strings.Contains(event.Body, "fresh pull request marker") {
+			foundPR = true
+		}
+		if strings.Contains(event.Body, "old issue") || strings.Contains(event.Body, "old pull request") {
+			t.Errorf("backlog item was imported: %q", event.Body)
+		}
+	}
+	if !foundIssue || !foundPR {
+		t.Errorf("missing fresh issue or pull request (issue=%t, pull request=%t)", foundIssue, foundPR)
+	}
+}
+
+func TestPollGitHubRetriesPersistentFailures(t *testing.T) {
+	setupFakeGitHub(t)
+	t.Setenv("GH_MODE", "failure")
+
+	ctx := context.Background()
+	now := time.Date(2030, 2, 1, 0, 0, 0, 0, time.UTC)
+
+	retryAt, err := pollGitHub(ctx, now)
+	if err == nil || retryAt.Sub(now) < 5*time.Minute {
+		t.Fatal("missing failure backoff")
+	}
+	firstCount := len(fakeGitHubCalls(t))
+	if firstCount == 0 {
+		t.Fatal("pollGitHub did not attempt the failing fake gh")
+	}
+
+	// The failed request must remain throttled, including when state is read
+	// again through another pollGitHub call.
+	lastRequestAt := now
+	if next, err := pollGitHub(ctx, lastRequestAt.Add(4*time.Minute)); err != nil || !next.Equal(retryAt) {
+		t.Fatal("failed poll did not retain retry deadline")
+	}
+	if got := len(fakeGitHubCalls(t)); got != firstCount {
+		t.Fatalf("failed request retried before 5 minutes: calls %d -> %d", firstCount, got)
+	}
+
+	retryNow := lastRequestAt.Add(5 * time.Minute)
+	if retryAt.After(retryNow) {
+		retryNow = retryAt
+	}
+	secondRetryAt, err := pollGitHub(ctx, retryNow)
+	if err == nil {
+		t.Fatal("pollGitHub did not report the repeated gh failure")
+	}
+	secondCount := len(fakeGitHubCalls(t))
+	if secondCount <= firstCount {
+		t.Fatalf("pollGitHub did not retry the persistent failure: calls %d -> %d", firstCount, secondCount)
+	}
+
+	t.Setenv("GH_MODE", "updates")
+	nextAttempt := retryNow.Add(5 * time.Minute)
+	if secondRetryAt.After(nextAttempt) {
+		nextAttempt = secondRetryAt
+	}
+	if _, err := pollGitHub(ctx, nextAttempt); err != nil {
+		t.Fatalf("pollGitHub did not recover after persistent failures: %v", err)
+	}
+	if got := len(fakeGitHubCalls(t)); got <= secondCount {
+		t.Fatalf("pollGitHub did not make a recovery request: calls %d -> %d", secondCount, got)
+	}
+}

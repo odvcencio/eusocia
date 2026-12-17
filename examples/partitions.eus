@@ -1,0 +1,11 @@
+param source: string = "examples/orders.csv"
+
+pipeline "orders" {
+  for_each market in group_by(manifest(source, required = ["region", "order_id"]), "region") {
+    for_each batch in batches(market.rows, 2) {
+      exec "report" {
+        argv = ["printf", "%s batch %s: %s orders\n", market.key, batch.index, batch.count]
+      }
+    }
+  }
+}

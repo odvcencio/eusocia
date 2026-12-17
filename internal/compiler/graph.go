@@ -146,8 +146,12 @@ func exprSpan(e ast.Expr) eusocia.Span {
 }
 
 func sanitizeSegment(s string) string {
-	r := strings.NewReplacer(" ", "_", "/", "_", "\\", "_")
-	return r.Replace(s)
+	if !strings.ContainsAny(s, " /\\") {
+		return s
+	}
+	s = strings.ReplaceAll(s, " ", "_")
+	s = strings.ReplaceAll(s, "/", "_")
+	return strings.ReplaceAll(s, "\\", "_")
 }
 
 // lower builds the IR from the bound file.
@@ -1778,6 +1782,9 @@ func (c *compiler) lowerExprDepth(e ast.Expr, env map[string]ast.Expr, depth int
 
 func (c *compiler) lowerCall(v *ast.CallExpr, env map[string]ast.Expr, depth int) eusocia.Expr {
 	callee := v.Callee
+	if p, ok := predicates[callee]; ok {
+		return c.lowerPredicate(p, v, env, depth)
+	}
 	switch callee {
 	case "secret":
 		name := c.staticRefArg(v, env)
@@ -1798,21 +1805,7 @@ func (c *compiler) lowerCall(v *ast.CallExpr, env map[string]ast.Expr, depth int
 				return eusocia.Expr{Kind: eusocia.ExprCall, Callee: callee}
 			}
 		}
-		env2 := maps.Clone(env)
-		if env2 == nil {
-			env2 = make(map[string]ast.Expr)
-		}
-		pos := 0
-		for _, a := range v.Args {
-			if a.Name == "" {
-				if pos < len(decl.Params) {
-					env2[decl.Params[pos].Name] = a.Value
-				}
-				pos++
-			} else {
-				env2[a.Name] = a.Value
-			}
-		}
+		env2 := cloneCallEnv(env, decl, v)
 		c.stack = append(c.stack, callee)
 		result := c.lowerExprDepth(decl.Body, env2, depth+1)
 		c.stack = c.stack[:len(c.stack)-1]
@@ -1964,6 +1957,9 @@ func (c *compiler) evalStaticDepth(e ast.Expr, env map[string]ast.Expr, depth in
 		}
 		return eusocia.Value{}, false
 	case *ast.CallExpr:
+		if p, ok := predicates[v.Callee]; ok {
+			return c.evalStaticDepth(p.expand(v), env, depth+1, fnSeen)
+		}
 		switch v.Callee {
 		case "secret":
 			return eusocia.Value{Kind: eusocia.ValueSecretRef, SecretRef: c.staticRefArgE(v, env, depth, fnSeen)}, true
@@ -1976,21 +1972,7 @@ func (c *compiler) evalStaticDepth(e ast.Expr, env map[string]ast.Expr, depth in
 			if fnSeen[v.Callee] {
 				return eusocia.Value{}, false
 			}
-			env2 := maps.Clone(env)
-			if env2 == nil {
-				env2 = make(map[string]ast.Expr)
-			}
-			pos := 0
-			for _, a := range v.Args {
-				if a.Name == "" {
-					if pos < len(decl.Params) {
-						env2[decl.Params[pos].Name] = a.Value
-					}
-					pos++
-				} else {
-					env2[a.Name] = a.Value
-				}
-			}
+			env2 := cloneCallEnv(env, decl, v)
 			seen2 := maps.Clone(fnSeen)
 			seen2[v.Callee] = true
 			return c.evalStaticDepth(decl.Body, env2, depth+1, seen2)
@@ -2367,4 +2349,23 @@ func typeFromAST(te ast.TypeExpr) eusocia.Type {
 		return eusocia.Type{Kind: eusocia.TypeSnapshot}
 	}
 	return eusocia.Type{Kind: eusocia.TypeNominal, Name: name, Elem: argType(0)}
+}
+
+func cloneCallEnv(env map[string]ast.Expr, decl *ast.FnDecl, v *ast.CallExpr) map[string]ast.Expr {
+	env2 := maps.Clone(env)
+	if env2 == nil {
+		env2 = make(map[string]ast.Expr)
+	}
+	pos := 0
+	for _, a := range v.Args {
+		if a.Name == "" {
+			if pos < len(decl.Params) {
+				env2[decl.Params[pos].Name] = a.Value
+			}
+			pos++
+		} else {
+			env2[a.Name] = a.Value
+		}
+	}
+	return env2
 }

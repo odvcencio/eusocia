@@ -2,14 +2,13 @@ package history
 
 import (
 	"fmt"
+	eusocia "github.com/odvcencio/eusocia"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	eusocia "github.com/odvcencio/eusocia"
 )
 
 // CompactReport describes one Compact operation. BytesBefore/BytesAfter
@@ -364,119 +363,6 @@ func (acc *bucketAccumulator) stepFor(kind string) *stepAccumulator {
 		acc.steps[kind] = s
 	}
 	return s
-}
-
-func (acc *bucketAccumulator) foldRun(diag eusocia.RunDiagnostic, sourcePath string) {
-	if acc.summary.PipelineID == "" {
-		acc.summary.PipelineID = diag.PipelineID
-	}
-	if acc.summary.SemanticPlanHash == "" {
-		acc.summary.SemanticPlanHash = diag.SemanticPlanHash
-	}
-	if acc.summary.ConfigVersion == "" {
-		acc.summary.ConfigVersion = diag.ConfigVersion
-	}
-	if isEmptyEnvironment(acc.summary.Environment) && !isEmptyEnvironment(diag.Environment) {
-		acc.summary.Environment = cloneEnvironment(diag.Environment)
-	}
-	acc.summary.RunCount++
-	switch classifyRunStatus(diag.Status) {
-	case statusSuccess:
-		acc.summary.SuccessCount++
-	case statusDomainFail:
-		acc.summary.DomainFailCount++
-	case statusInfraFail:
-		acc.summary.InfraFailCount++
-	case statusCanceled:
-		acc.summary.CanceledCount++
-	}
-	acc.summary.TotalCostMicrosUSD += diag.TotalCostMicrosUSD
-	start := runStartString(diag)
-	acc.summary.FirstRunAt = earlierTimeString(acc.summary.FirstRunAt, start)
-	acc.summary.LastRunAt = laterTimeString(acc.summary.LastRunAt, start)
-	acc.total.addSample(diag.TotalDurationMS)
-	for _, step := range diag.Steps {
-		kind := stepKindKey(step)
-		s := acc.stepFor(kind)
-		s.rollup.Count++
-		switch classifyStepStatus(step.Status) {
-		case stepPass:
-			s.rollup.PassCount++
-		case stepFail:
-			s.rollup.FailCount++
-		}
-		s.rollup.CostMicrosUSD += step.CostMicrosUSD
-		s.duration.addSample(step.DurationMS)
-	}
-	id := diag.RunID
-	if id == "" {
-		id = fmt.Sprintf("run-%08d", diag.RunNumber)
-		if sourcePath != "" {
-			base := filepath.Base(sourcePath)
-			base = strings.TrimSuffix(base, ".json")
-			if base != "" {
-				id = base
-			}
-		}
-	}
-	acc.newRunIDs = append(acc.newRunIDs, id)
-	acc.touched = true
-}
-
-// foldExisting merges a previously stored rollup into the accumulator.
-// When acc is freshly created from existing, this seeds its counts and
-// samples/statistics.
-func (acc *bucketAccumulator) foldExisting(entry rollupEntry) {
-	s := entry.summary
-	if acc.summary.PipelineID == "" {
-		acc.summary.PipelineID = s.PipelineID
-	}
-	if acc.summary.SemanticPlanHash == "" {
-		acc.summary.SemanticPlanHash = s.SemanticPlanHash
-	}
-	if acc.summary.ConfigVersion == "" {
-		acc.summary.ConfigVersion = s.ConfigVersion
-	}
-	if isEmptyEnvironment(acc.summary.Environment) {
-		acc.summary.Environment = cloneEnvironment(s.Environment)
-	}
-	acc.summary.RunCount += s.RunCount
-	acc.summary.SuccessCount += s.SuccessCount
-	acc.summary.DomainFailCount += s.DomainFailCount
-	acc.summary.InfraFailCount += s.InfraFailCount
-	acc.summary.CanceledCount += s.CanceledCount
-	acc.summary.TotalCostMicrosUSD += s.TotalCostMicrosUSD
-	acc.summary.FirstRunAt = earlierTimeString(acc.summary.FirstRunAt, s.FirstRunAt)
-	acc.summary.LastRunAt = laterTimeString(acc.summary.LastRunAt, s.LastRunAt)
-	addSamplesOrStats(&acc.total, entry.totalSamples, s.TotalDuration, s.RunCount)
-	for _, kind := range sortedStepKeys(s.Steps) {
-		sr := s.Steps[kind]
-		key := kind
-		if key == "" {
-			key = sr.Kind
-		}
-		if key == "" {
-			key = "unknown"
-		}
-		a := acc.stepFor(key)
-		a.rollup.Count += sr.Count
-		a.rollup.PassCount += sr.PassCount
-		a.rollup.FailCount += sr.FailCount
-		a.rollup.CostMicrosUSD += sr.CostMicrosUSD
-		samples := entry.stepSamples[kind]
-		if len(samples) == 0 && sr.Kind != "" && sr.Kind != kind {
-			samples = entry.stepSamples[sr.Kind]
-		}
-		addSamplesOrStats(&a.duration, samples, sr.Duration, sr.Count)
-	}
-	if acc.prevDigest == "" {
-		acc.prevDigest = s.FoldedRunIDsDigest
-	} else if s.FoldedRunIDsDigest != "" && s.FoldedRunIDsDigest != acc.prevDigest {
-		acc.prevDigest = sha256Hex(acc.prevDigest + "\n" + s.FoldedRunIDsDigest)
-	}
-	if entry.path != "" {
-		acc.sourcePaths = append(acc.sourcePaths, entry.path)
-	}
 }
 
 // finalize computes duration stats and, for touched buckets, the updated

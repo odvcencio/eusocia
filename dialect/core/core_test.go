@@ -14,7 +14,7 @@ var expectedKinds = []string{
 	"pipeline", "stage", "group", "parallel", "matrix", "scatter",
 	"race", "join", "route", "loop", "swarm", "worker", "agent",
 	"shell", "exec", "container", "cell",
-	"verify", "gate", "approve", "pause",
+	"verify", "gate", "approve", "pause", "subscribe",
 	"telemetry", "lifecycle", "retention",
 }
 
@@ -304,7 +304,9 @@ func TestVerifyGateApprovePause(t *testing.T) {
 	assertAttr(t, schema, "gate", "timeout", eusocia.TypeDuration, false)
 	assertAttr(t, schema, "gate", "when", eusocia.TypeBool, false)
 
-	// approve and pause
+	// approvals, pauses and cross-run waits
+	assertAttr(t, schema, "subscribe", "run", eusocia.TypeString, true)
+	assertAttr(t, schema, "subscribe", "node", eusocia.TypeString, false)
 	assertAttr(t, schema, "approve", "message", eusocia.TypeString, false)
 	assertAttr(t, schema, "approve", "evidence", eusocia.TypeEvidence, false)
 	assertAttr(t, schema, "approve", "policy", eusocia.TypeString, false)

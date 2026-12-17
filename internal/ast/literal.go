@@ -3,6 +3,8 @@ package ast
 import (
 	"errors"
 	"fmt"
+	"github.com/odvcencio/eusocia"
+	"github.com/odvcencio/gotreesitter"
 	"math"
 	"math/big"
 	"strconv"
@@ -685,4 +687,82 @@ func commonPrefix(a, b string) string {
 		n++
 	}
 	return a[:n]
+}
+
+// decodedString returns the decoded value of a string / multiline_string
+// node used as a label, target, kind or record key, validating it with
+// the exact decoders (EUS1003 on failure, raw text stripped of quotes as
+// a fallback).
+func (d *decoder) decodedString(n *gotreesitter.Node) string {
+	if n == nil {
+		return ""
+	}
+	raw := d.text(n)
+	switch d.typ(n) {
+	case "string":
+		if v, err := DecodeQuotedString(raw); err == nil {
+			return v
+		} else {
+			d.literalDiag(d.span(n), LitString.String(), raw, err)
+		}
+		return strings.Trim(raw, "\"")
+	case "multiline_string":
+		if v, err := DecodeMultilineString(raw); err == nil {
+			return v
+		} else {
+			d.literalDiag(d.span(n), LitMultilineString.String(), raw, err)
+		}
+		return strings.Trim(raw, "\"")
+	case "raw_multiline_string":
+		if v, err := DecodeRawMultilineString(raw); err == nil {
+			return v
+		} else {
+			d.literalDiag(d.span(n), LitRawMultilineString.String(), raw, err)
+		}
+		return strings.TrimPrefix(strings.Trim(raw, "\""), "r")
+	case "raw_heredoc":
+		if v, err := DecodeHeredoc(raw); err == nil {
+			return v
+		} else {
+			d.literalDiag(d.span(n), LitHeredoc.String(), raw, err)
+		}
+		return raw
+	default:
+		return raw
+	}
+}
+
+// validateLiteral runs the exact decoder for kind over raw and emits an
+// EUS1003 diagnostic on failure. It returns the validation error (nil
+// when the literal is valid).
+func (d *decoder) validateLiteral(kind LiteralKind, raw string, sp eusocia.Span) error {
+	var err error
+	switch kind {
+	case LitInt:
+		_, err = DecodeInt(raw)
+	case LitDecimal:
+		_, err = DecodeDecimal(raw)
+	case LitDuration:
+		_, err = DecodeDuration(raw)
+	case LitByteSize:
+		_, err = DecodeByteSize(raw)
+	case LitMoney:
+		_, err = DecodeMoneyUSD(raw)
+	case LitString:
+		_, err = DecodeQuotedString(raw)
+	case LitMultilineString:
+		_, err = DecodeMultilineString(raw)
+	case LitRawMultilineString:
+		_, err = DecodeRawMultilineString(raw)
+	case LitHeredoc:
+		_, err = DecodeHeredoc(raw)
+	case LitRawCommand:
+		_, err = DecodeRawCommand(raw)
+	default:
+		return nil
+	}
+	if err != nil {
+		d.literalDiag(sp, kind.String(), raw, err)
+	}
+	return err
 }

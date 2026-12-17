@@ -33,23 +33,27 @@ const (
 
 // CellCapabilities describes what a CellRuntime honestly enforces on the host.
 type CellCapabilities struct {
-	HostOS           string `json:"host_os"`
-	ExecutionOS      string `json:"execution_os"`
-	ExecutionArch    string `json:"execution_arch"`
-	PrivateWorkspace bool   `json:"private_workspace"`
-	CopyOnWrite      bool   `json:"copy_on_write"`
-	ReadOnlyRoot     bool   `json:"read_only_root"`
-	ProcessIsolation bool   `json:"process_isolation"`
-	NetworkIsolation bool   `json:"network_isolation"`
-	Seccomp          bool   `json:"seccomp"`
-	Landlock         bool   `json:"landlock"`
-	MemoryLimit      bool   `json:"memory_limit"`
-	CPUQuota         bool   `json:"cpu_quota"`
-	PIDLimit         bool   `json:"pid_limit"`
-	GuestKernel      bool   `json:"guest_kernel"`
-	DedicatedGuest   bool   `json:"dedicated_guest"`
-	Backend          string `json:"backend"`
-	MaxTier          uint8  `json:"max_tier"`
+	HostOS            string `json:"host_os"`
+	ExecutionOS       string `json:"execution_os"`
+	ExecutionArch     string `json:"execution_arch"`
+	PrivateWorkspace  bool   `json:"private_workspace"`
+	CopyOnWrite       bool   `json:"copy_on_write"`
+	ReadOnlyRoot      bool   `json:"read_only_root"`
+	ProcessIsolation  bool   `json:"process_isolation"`
+	NetworkIsolation  bool   `json:"network_isolation"`
+	Seccomp           bool   `json:"seccomp"`
+	Landlock          bool   `json:"landlock"`
+	MemoryLimit       bool   `json:"memory_limit"`
+	CPUQuota          bool   `json:"cpu_quota"`
+	PIDLimit          bool   `json:"pid_limit"`
+	GuestKernel       bool   `json:"guest_kernel"`
+	DedicatedGuest    bool   `json:"dedicated_guest"`
+	Backend           string `json:"backend"`
+	MaxTier           uint8  `json:"max_tier"`
+	TrustBoundary     string `json:"trust_boundary,omitempty"`
+	MultiTenantSafe   bool   `json:"multi_tenant_safe"`
+	Hypervisor        string `json:"hypervisor,omitempty"`
+	UnavailableReason string `json:"unavailable_reason,omitempty"`
 }
 
 // CellLimits bounds Cell CPU, memory, process count, and wall clock.

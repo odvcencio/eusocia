@@ -68,7 +68,32 @@ func (Target) Validate(ir *eusocia.IR, opts eusocia.CheckOptions) []eusocia.Diag
 			Hint:     "Pass --allow-sunset to emit or run a sunset configuration",
 		}}
 	}
-	return nil
+	return subscriptionDiagnostics(ir)
+}
+
+func subscriptionDiagnostics(ir *eusocia.IR) []eusocia.Diagnostic {
+	if ir == nil {
+		return nil
+	}
+
+	var diagnostics []eusocia.Diagnostic
+	var walk func(*eusocia.Region)
+	walk = func(region *eusocia.Region) {
+		for _, node := range region.Nodes {
+			if node.Kind.Name == "subscribe" && (node.Kind.Dialect == "core" || node.Kind.Dialect == "") {
+				diagnostics = append(diagnostics, eusocia.Diagnostic{
+					Code:     "EUS4201",
+					Severity: eusocia.SeverityError,
+					Message:  fmt.Sprintf("Slurm does not support subscribe node %q", node.ID),
+				})
+			}
+		}
+		for i := range region.Children {
+			walk(&region.Children[i])
+		}
+	}
+	walk(&ir.Root)
+	return diagnostics
 }
 
 // Job represents one lowered Slurm sbatch submission unit.
@@ -133,6 +158,9 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 			Severity: eusocia.SeverityError,
 			Message:  "nil IR",
 		}}
+	}
+	if d := subscriptionDiagnostics(ir); len(d) > 0 {
+		return nil, d
 	}
 	hash, err := ir.SemanticHash()
 	if err != nil {

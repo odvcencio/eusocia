@@ -1,0 +1,34 @@
+param brief: string = "No repair requested"
+
+swarm "improvement_candidates" {
+  model = "openai/gpt-6-luna"
+  max_concurrency = 2
+  execution_mode = "inproc"
+  isolation = "none"
+  auto_commit = false
+  commit_push = false
+  auto_repair = false
+  max_retries = 0
+  hydrate = false
+  timeout = 3m
+
+  worker "birch" {
+    model = "openai/gpt-6-luna"
+    allowed_tools = []
+    max_model_requests = 1
+    initial_task = """
+      ${brief}
+      Prioritize boundary conditions and the smallest complete answer.
+    """
+  }
+
+  worker "cedar" {
+    model = "openai/gpt-6-luna"
+    allowed_tools = []
+    max_model_requests = 1
+    initial_task = """
+      ${brief}
+      Independently check edge cases and common user inputs before answering.
+    """
+  }
+}

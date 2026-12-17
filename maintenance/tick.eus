@@ -1,0 +1,12 @@
+pipeline "scheduled_maintenance" {
+  exec "pass" {
+    argv = ["local-heavy", "./dist/maintain"]
+    env = { EUSOCIA_MAINTENANCE_BRANCH = "main", GOMAXPROCS = "4" }
+    timeout = 2h
+  }
+  exec "sync-buckley" {
+    after pass
+    argv = ["local-heavy", "./dist/maintain", "sync-buckley"]
+    timeout = 2h
+  }
+}

@@ -575,6 +575,50 @@ func TestWhenFalseSkipsNode(t *testing.T) {
 	}
 }
 
+func TestBlockedDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first eusocia.Node
+	}{
+		{"failure", shellNode("first", "exit 1")},
+		{"skipped approval", mkNode("first", "approve", []eusocia.Attribute{mkAttr("when", litBool(false))}, eusocia.Controls{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			plan := lowerOrFail(t, baseIR(eusocia.Region{
+				ID: "root", Kind: eusocia.RegionGraph,
+				Nodes: []eusocia.Node{
+					tc.first,
+					shellNode("independent", "echo independent"),
+					shellNode("middle", "touch forbidden"),
+					mkNode("check", "gate", []eusocia.Attribute{mkAttr("command", litCmd("touch forbidden"))}, eusocia.Controls{}),
+				},
+				Edges: []eusocia.Edge{requiresEdge("first", "middle"), requiresEdge("middle", "check")},
+				Children: []eusocia.Region{
+					{ID: "review", Kind: eusocia.RegionStage, Nodes: []eusocia.Node{shellNode("second", "touch forbidden")}},
+					{ID: "release", Kind: eusocia.RegionStage, Nodes: []eusocia.Node{shellNode("last", "touch forbidden")}},
+				},
+			}))
+			r, err := NewExecutor().Execute(t.Context(), plan, testRuntime(dir, t.TempDir(), nil))
+			if err != nil || r.Status != statusDomain {
+				t.Fatalf("run: %v, %v", r.Status, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "forbidden")); !os.IsNotExist(err) {
+				t.Fatalf("unexpected side effect: %v", err)
+			}
+			steps := stepsByNode(r.Diagnostic)
+			for id, want := range map[string]string{
+				"independent": statusOK, "middle": statusBlocked, "check": statusBlocked,
+				"second": statusBlocked, "last": statusBlocked,
+			} {
+				if len(steps[id]) != 1 || steps[id][0].Status != want {
+					t.Errorf("%s = %+v, want %s", id, steps[id], want)
+				}
+			}
+		})
+	}
+}
+
 func TestNodeTimeout(t *testing.T) {
 	workDir := t.TempDir()
 	historyDir := filepath.Join(t.TempDir(), "history")

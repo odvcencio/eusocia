@@ -1,0 +1,127 @@
+arbiter maintainer {
+ poll 5s
+ source eusocia://maintenance
+}
+
+expert rule AdmitDesign priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "admit" and e.seen == false and e.design == true and ((e.workload == true and e.elapsed >= 10800) or e.elapsed >= 86400) and e.total_left >= 5 and e.design_left >= 5
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "recon",
+ }
+}
+
+expert rule AdmitOrdinary priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "admit" and e.seen == false and e.design == false and e.elapsed >= 86400 and e.total_left >= 2
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "repair",
+ }
+}
+
+expert rule HoldAdmission priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "admit" and (e.seen == true or e.total_left < 2 or
+    (e.design == false and e.elapsed < 86400) or
+    (e.design == true and (e.total_left < 5 or e.design_left < 5 or e.elapsed < 10800 or
+     (e.workload == false and e.elapsed < 86400))))
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "hold",
+ }
+}
+
+expert rule ReconToPlan priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "recon" and e.findings > 0 and e.total_left >= 3 and e.design_left >= 3
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "plan",
+ }
+}
+
+expert rule StopRecon priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "recon" and (e.findings <= 0 or e.total_left < 3 or e.design_left < 3)
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "stop",
+ }
+}
+
+expert rule PlanToImplement priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "plan" and e.valid == true and e.total_left >= 2 and e.design_left >= 2
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "implement",
+ }
+}
+
+expert rule StopPlan priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "plan" and (e.valid == false or e.total_left < 2 or e.design_left < 2)
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "stop",
+ }
+}
+
+expert rule FinishVerification priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "verify" and e.passed == true
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "finish",
+ }
+}
+
+expert rule RetryVerification priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "verify" and e.passed == false and e.retryable == true and e.round == 1 and e.total_left >= 2
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "retry",
+ }
+}
+
+expert rule StopVerification priority 10 per_fact {
+ when {
+  any e in facts.Event {
+   e.phase == "verify" and e.passed == false and (e.retryable == false or e.round != 1 or e.total_left < 2)
+  }
+ }
+ then emit Decision {
+  key: e.ref,
+  action: "stop",
+ }
+}

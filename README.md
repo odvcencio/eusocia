@@ -1,10 +1,12 @@
 # Eusocia (`.eus`)
 
-Define a workflow in a text file, check it without executing commands, then run it locally. The language, CLI, local cache, and run history are MIT licensed. No account is required.
+Write a **recipe** in a `.eus` file. Give each step a name and say which results it needs. Eusocia works out what can run together and records what finished so you can pick up after a pause. The language, CLI, local cache and run history are MIT licensed. No account is required.
 
-[Docs](https://eusocia.m31labs.dev/docs) · [Community](https://eusocia.m31labs.dev/community) · [Cloud pilot](https://eusocia.m31labs.dev/cloud)
+**Language references** · [Language specification](docs/language.md) · [Eusocia grammar](grammar/eusocia.ebnf)
 
-## Run your first workflow
+[First steps](https://eusocia.m31labs.dev/docs) · [Visual guide](https://eusocia.m31labs.dev/docs/concepts#patterns) · [Recipes](https://eusocia.m31labs.dev/examples) · [Community](https://eusocia.m31labs.dev/community) · [Cloud pilot](https://eusocia.m31labs.dev/cloud)
+
+## Run your first recipe
 
 Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With Go 1.26.11 or later, you can also install from source.
 
@@ -13,7 +15,8 @@ go install github.com/odvcencio/eusocia/cmd/eusocia@v0.8.0
 eusocia version
 eusocia init
 eusocia check pipeline.eus
-eusocia run pipeline.eus
+eusocia explain pipeline.eus
+eusocia run --format json pipeline.eus
 ```
 
 `init` creates [pipeline.eus](examples/pipeline.eus) in the current directory and refuses to overwrite a file. The example runs `echo` from your path. On Windows, use a shell environment with an `echo` executable or change `argv` to a command on your path.
@@ -27,16 +30,117 @@ exec "hello" {
 }
 ```
 
+The recipe has one step, `hello`. The **plan** from `explain` shows when it can start without executing the command. A **run** executes the plan and gets its own ID. Look for the text that `echo` printed in the JSON **receipt**, the result of this run.
+
 Try `eusocia explain --param limit=2m0.5s pipeline.eus`. The compiler resolves overrides using the declared units, so a string like `"1h"` stays a string. Durations accept compound and fractional units, byte sizes accept `Mi` and `MB`, and money uses exact millionths of a US dollar. Try the [Go build](examples/release.eus), [retry](examples/retry.eus), and [approval](examples/approval.eus) examples in a trusted Go module.
+
+### Skip a step when a command returns nothing
+
+This feature is available in builds from the current checkout and is not in the v0.8.0 release. `std.has_output` accepts a quoted string or a reference. It returns false for the empty string and the exact text `"null"`. Whitespace counts as output. Eusocia compiles the predicate to ordinary comparisons, so it adds no command or model call.
+
+```eus
+exec "pick" {
+  argv = ["printf", "ready"]
+}
+exec "report" {
+  when = std.has_output(pick.stdout)
+  argv = ["echo", "A result is available"]
+}
+```
+
+### Group and batch data
+
+In a build from this checkout, the [partitions example](examples/partitions.eus) reads a CSV with `region` and `order_id` columns. `manifest(source, required = ["region", "order_id"])` checks those required columns. `group_by(..., "region")` makes one group per region, preserving the order in which regions first appear. Each group provides its `key`, `rows`, and `count`. `batches(market.rows, 2)` splits each region's rows into batches of two, with the final batch allowed to be smaller. Each batch provides its zero-based `index` and its row `count`.
+
+```eus
+param source: string = "examples/orders.csv"
+
+pipeline "orders" {
+  for_each market in group_by(manifest(source, required = ["region", "order_id"]), "region") {
+    for_each batch in batches(market.rows, 2) {
+      exec "report" {
+        argv = ["printf", "%s batch %s: %s orders\n", market.key, batch.index, batch.count]
+      }
+    }
+  }
+}
+```
+
+Run `go run ./cmd/eusocia run examples/partitions.eus` from the repository root.
+
+In this checkout, `after [prepare, validate]` is equivalent to `after prepare, validate`.
+
+```eus
+exec "prepare" { argv = ["echo", "ready"] }
+exec "validate" { argv = ["echo", "valid"] }
+exec "report" {
+  after [prepare, validate]
+  argv = ["echo", "Ready"]
+}
+```
+
+## Inspect a trusted run in your browser
+
+Build the current checkout to use the new console. The v0.8.0 archive predates this command.
+
+```sh
+go build -o dist/eusocia ./cmd/eusocia
+dist/eusocia ui examples/console.eus
+```
+
+Open the private loopback URL printed in your terminal. Select **Run workflow**. Two checks run together, then **Approve** or **Reject** records a decision. **Resume** applies the decision. On rejection, the checksum stays blocked. A failed prerequisite also blocks dependent steps until a successful retry. The example needs the Unix commands `test`, `wc` and `cksum`.
+
+- The console pins the selected file. It runs commands in the current directory with your operating system permissions. Review the workflow and its dependencies first. Reopen the console after editing the file.
+- **Drain** prevents new starts. **Enable** accepts them again. For a named pause, **Send signal** records the expected signal without a payload. **Cancel run** applies to work started by this console.
+- The console reads the latest 40 matching runs from `.eusocia/runs`. Expand a step to see its source line, wave, retry limit and available timing data. **Download report** saves the same JSON that the `get_run` tool returns. Step time sums individual step durations, including parallel work.
+- Commands, paths, environment values, secret names and values, messages, and step outputs are excluded from the console data. Use `dist/eusocia ui --redact-labels examples/console.eus` to replace workflow and step names before display or export. Run IDs, environment IDs, source and plan digests, step kinds and timings remain visible. Protect the raw local journal and history separately. An ordinary `secret()` reference needs a configured runner provider. The local console has no credential input or reveal action.
+
+### Use WebMCP or a headless client
+
+Anyone with the session URL can run the selected workflow and decide its approvals. Keep it private. The URL expires when the process stops. Use one operator process per workspace.
+
+Open **WebMCP** to inspect the session's `webmcp.json` manifest. Supporting browsers can register the tools directly. A client can also send JSON-RPC to `mcp` relative to the same session URL with `Content-Type: application/json`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_workflow","arguments":{"environment":"local"}}}
+```
+
+| Tools | Inputs |
+| --- | --- |
+| `list_environments` | Empty object |
+| `inspect_workflow` | `environment` |
+| `inspect_step` | `environment`, `node` |
+| `get_run` | `environment`, `run_id` |
+| `start`, `drain`, `enable` | `environment`, `plan` |
+| `approve`, `reject`, `resume`, `signal`, `cancel` | `environment`, `plan`, `run_id`, `revision`, `node` |
+
+Use the current plan and run fields verbatim, including an empty `node` when the run has no waiting step. Refresh after each mutation. A stale decision fails. The application never accepts commands, paths, or secret values as tool arguments.
+
+## Schedule a local recipe on Linux
+
+Build this checkout and use a systemd user timer to start a fresh run every hour.
+
+```sh
+go build -o dist/eusocia ./cmd/eusocia
+dist/eusocia cron install --name hourly-check --calendar hourly --now pipeline.eus
+dist/eusocia cron status hourly-check
+dist/eusocia cron pause hourly-check
+dist/eusocia cron resume hourly-check
+dist/eusocia cron remove hourly-check
+```
+
+Use `--every 30m` for an interval measured from the end of the last run, or `--calendar 'Mon..Fri 09:00'` for a local calendar schedule. The optional `--now` starts the first run immediately. Use `cron run NAME` to start one on demand. The timer skips overlaps. Pausing the timer lets an active run finish.
+
+Jobs run with your user permissions in the installation directory, using the installed CLI path and the recipe on disk. Each launch uses `run --no-cache`. Keep the checkout and executable in place. The terminal's credentials are not copied into the unit. See [how Eusocia schedules its own maintenance](maintenance/README.md) for a working example.
 
 ## Editor integration
 
-Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotreesitter's `LoadLanguage` and pass the language and query to `NewHighlighter`. In Go, `compile.GrammarBlob()` and `grammar.Highlights()` provide the same pair. After changing the grammar, regenerate the embedded blob with `go run ./cmd/eusocia-gen`. The grammar tests check for conflicts and stale output.
+Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotreesitter's `LoadLanguage` and pass the language and query to `NewHighlighter`. In Go, `compile.GrammarBlob()` and `grammar.Highlights()` provide the same pair. After changing the grammar, regenerate the embedded blob and [EBNF](grammar/eusocia.ebnf) with `go run ./cmd/eusocia-gen`. The grammar tests check for conflicts and stale output.
 
 ## Five Invariants
 
 1. **One grammar (`GLR=0`)** — Installing providers or language runtimes never alters the syntax.
-2. **One execution algebra** — Pipes (`|>`), fan-out/join (`|> [...] |> join`), `after`, `stage`, `parallel`, `group`, `matrix`, bounded dynamic `scatter`, speculative `race`, bounded `loop ... until`, `verify`/`gate`, and `approve`/`pause` compile to one typed `eusocia.IR`.
+2. **One execution algebra** — Pipes (`|>`), fan-out/join (`|> [...] |> join`), `after`, `stage`, `parallel`, `group`, `matrix`, bounded dynamic `scatter`, speculative `race`, bounded `loop ... until`, `verify`/`gate`, and `approve`/`pause`/[subscribe](docs/language.md#subscribe-to-another-run) compile to one typed `eusocia.IR`.
 3. **Typed boundaries** — Explicit `Artifact<T>`, `Evidence<T>`, `Secret<T>`, `Env<T>`, durations (`ns`..`d`), byte sizes (`Ki`..`TB`), exact decimal `Money<USD>`, raw `` `...` `` shell commands, and shell-free `argv = [...]`.
 4. **Pure compilation** — `parse`, `check`, `fmt`, `explain`, and `emit` never execute user code or adapters.
 5. **Honest portability** — Unsupported capabilities fail statically (`EUS4201`) instead of silently degrading semantics.

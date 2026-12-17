@@ -17,6 +17,7 @@ import (
 	"time"
 
 	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/barrier"
 )
 
 // Cost kinds reported in CostSummary.Kind.
@@ -580,13 +581,6 @@ func (c *collector) expandEndpoint(name string) []string {
 
 // --- waves ------------------------------------------------------
 
-// isSequentialContainer reports whether sibling child regions of a
-// region of this kind form a pipeline separated by stage barriers.
-// Parallel and race regions run their children concurrently instead.
-func isSequentialContainer(kind eusocia.RegionKind) bool {
-	return kind != eusocia.RegionParallel && kind != eusocia.RegionRace
-}
-
 func (c *collector) waves() ([]Wave, error) {
 	succ := map[string]map[string]bool{}
 	graphNodes := map[string]bool{}
@@ -619,21 +613,16 @@ func (c *collector) waves() ([]Wave, error) {
 	barrierSeq := 0
 	var wire func(r *eusocia.Region)
 	wire = func(r *eusocia.Region) {
-		if isSequentialContainer(r.Kind) {
-			var groups [][]string
-			if len(r.Nodes) > 0 {
-				ids := make([]string, 0, len(r.Nodes))
-				for _, n := range r.Nodes {
-					ids = append(ids, n.ID)
-				}
-				groups = append(groups, ids)
+		var previous []string
+		for _, group := range barrier.Groups(r) {
+			var current []string
+			for _, id := range group {
+				current = append(current, c.expandEndpoint(id)...)
 			}
-			for i := range r.Children {
-				if ids := c.subtreeByRegion[&r.Children[i]]; len(ids) > 0 {
-					groups = append(groups, ids)
-				}
+			if len(current) == 0 {
+				continue
 			}
-			for i := 0; i+1 < len(groups); i++ {
+			if len(previous) > 0 {
 				var barrier string
 				for {
 					barrier = fmt.Sprintf("__explain_barrier_%d", barrierSeq)
@@ -643,13 +632,14 @@ func (c *collector) waves() ([]Wave, error) {
 					}
 				}
 				graphNodes[barrier] = true
-				for _, id := range groups[i] {
+				for _, id := range previous {
 					addEdge(id, barrier)
 				}
-				for _, id := range groups[i+1] {
+				for _, id := range current {
 					addEdge(barrier, id)
 				}
 			}
+			previous = current
 		}
 		for i := range r.Children {
 			wire(&r.Children[i])

@@ -14,7 +14,7 @@ rule template_decl = seq("template", field("name", identifier), "(", optional(pa
 rule param_list = seq(typed_param, repeat(seq(",", typed_param)), optional(","))
 rule fn_decl = seq("fn", field("name", identifier), "(", optional(param_list), ")", "->", field("return_type", type_expr), "=", field("value", pipe_or_expr))
 rule for_decl = seq(choice("for", "for_each"), field("item", identifier), "in", field("source", value_expr), block_body)
-rule after_clause = seq("after", field("dependencies", seq(identifier, repeat(seq(",", identifier)))))
+rule after_clause = seq("after", choice(field("dependencies", seq(identifier, repeat(seq(",", identifier)))), seq("[", field("dependencies", seq(identifier, repeat(seq(",", identifier)))), "]")))
 rule retry_clause = seq("retry", field("attempts", integer), optional(seq("backoff", field("backoff", duration), optional(seq("fallback", field("fallback", call_or_ref))))))
 rule call_or_ref = seq(field("name", qualified_name), optional(field("arguments", args_parens)))
 rule ident_or_attr_stmt = seq(field("head", qualified_name), choice(attribute_tail, invocation_pipe_tail))

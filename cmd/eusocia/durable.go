@@ -400,6 +400,8 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		flagSpec{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		flagSpec{name: "backend", hasValue: true},
 		flagSpec{name: "cache-dir", aliases: []string{"cache_dir"}, hasValue: true},
+		flagSpec{name: "remote-cache", aliases: []string{"remote_cache"}, hasValue: true},
+		flagSpec{name: "remote-cache-readonly", aliases: []string{"remote_cache_readonly"}},
 		flagSpec{name: "no-cache", aliases: []string{"no_cache"}},
 		flagSpec{name: "refresh-cache", aliases: []string{"refresh_cache"}},
 		flagSpec{name: "lockfile", hasValue: true},
@@ -421,37 +423,86 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return usageError(stderr, "resume", fmt.Errorf("expected <run-id> [file.eus]"))
 	}
 	runID := pf.positionals[0]
+	fileOverride := ""
+	if len(pf.positionals) == 2 {
+		fileOverride = pf.positionals[1]
+	}
+
+	copts, err := compileOptions(pf, local.TargetID)
+	if err != nil {
+		return usageError(stderr, "resume", err)
+	}
 	workDir := pf.get("dir")
 	if workDir == "" {
 		workDir = "."
 	}
-	store, err := journal.NewStore(resolveRunsDirFlag(pf))
-	if err != nil {
-		return failError(stderr, "resume", err)
+	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
+	receipt, diags, exitCode, execErr := resumeStoredRun(context.Background(), resumeRunRequest{
+		RunID:               runID,
+		FileOverride:        fileOverride,
+		WorkDir:             workDir,
+		RunsDir:             resolveRunsDirFlag(pf),
+		HistoryDir:          pf.get("history-dir"),
+		HistoryBackend:      pf.get("backend"),
+		CacheDir:            pf.get("cache-dir"),
+		RemoteCacheURL:      remoteURL,
+		RemoteCacheToken:    remoteToken,
+		RemoteCacheReadOnly: remoteRO,
+		NoCache:             pf.boolean("no-cache"),
+		RefreshCache:        pf.boolean("refresh-cache"),
+		LockfilePath:        pf.get("lockfile"),
+		PipelineID:          pf.get("pipeline"),
+		CompileOpts:         copts,
+	})
+	if len(diags) > 0 && exitCode == exitError {
+		printDiagnostics(stderr, diags)
+		return exitError
 	}
-	st, loadErr := store.LoadState(runID)
-	file := ""
-	if len(pf.positionals) == 2 {
-		file = pf.positionals[1]
-	} else {
+	return renderRunReceipt("resume", receipt, execErr, format, stdout, stderr)
+}
+
+type resumeRunRequest struct {
+	RunID               string
+	FileOverride        string
+	WorkDir             string
+	RunsDir             string
+	HistoryDir          string
+	HistoryBackend      string
+	CacheDir            string
+	RemoteCacheURL      string
+	RemoteCacheToken    string
+	RemoteCacheReadOnly bool
+	NoCache             bool
+	RefreshCache        bool
+	LockfilePath        string
+	PipelineID          string
+	CompileOpts         compile.Options
+}
+
+func resumeStoredRun(ctx context.Context, req resumeRunRequest) (eusocia.Receipt, []eusocia.Diagnostic, int, error) {
+	store, err := journal.NewStore(req.RunsDir)
+	if err != nil {
+		return eusocia.Receipt{RunID: req.RunID}, nil, exitError, err
+	}
+	st, loadErr := store.LoadState(req.RunID)
+	file := strings.TrimSpace(req.FileOverride)
+	if file == "" {
 		if loadErr != nil {
-			return failError(stderr, "resume", loadErr)
+			return eusocia.Receipt{RunID: req.RunID}, nil, exitError, loadErr
 		}
 		file = strings.TrimSpace(st.SourcePath)
 		if file == "" {
-			return failError(stderr, "resume", fmt.Errorf("run %s has no source path; provide <file.eus>", runID))
+			return eusocia.Receipt{RunID: req.RunID}, nil, exitError, fmt.Errorf("run %s has no source path; provide <file.eus>", req.RunID)
 		}
 		if !filepath.IsAbs(file) {
-			candidate := filepath.Join(workDir, file)
+			candidate := filepath.Join(req.WorkDir, file)
 			if _, statErr := os.Stat(candidate); statErr == nil {
 				file = candidate
 			}
 		}
 	}
-	copts, err := compileOptions(pf, local.TargetID)
-	if err != nil {
-		return usageError(stderr, "resume", err)
-	}
+
+	copts := req.CompileOpts
 	if len(st.Params) > 0 || len(copts.Params) > 0 {
 		merged := make(map[string]eusocia.Value, len(st.Params)+len(copts.Params))
 		for k, v := range st.Params {
@@ -462,44 +513,44 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		}
 		copts.Params = merged
 	}
+
 	ir, diags, err := compile.File(file, copts)
 	if err != nil {
-		return failError(stderr, "resume", err)
+		return eusocia.Receipt{RunID: req.RunID}, nil, exitError, err
 	}
 	if eusocia.HasErrors(diags) {
-		printDiagnostics(stderr, diags)
-		return exitError
+		return eusocia.Receipt{RunID: req.RunID}, diags, exitError, nil
 	}
 	if ir == nil {
-		fmt.Fprintf(stderr, "eusocia resume: %s: compilation produced no IR\n", file)
-		printDiagnostics(stderr, diags)
-		return exitError
+		return eusocia.Receipt{RunID: req.RunID}, diags, exitError, fmt.Errorf("%s: compilation produced no IR", file)
 	}
 
 	plan, lowerDiags := local.NewTarget().Lower(ir, eusocia.LowerOptions{Params: runtimeBindings(ir, copts.Params)})
 	if eusocia.HasErrors(lowerDiags) {
-		printDiagnostics(stderr, lowerDiags)
-		return exitError
+		return eusocia.Receipt{RunID: req.RunID}, lowerDiags, exitError, nil
 	}
 
 	exec := local.NewExecutor(local.LocalOptions{
-		PipelineID:     pf.get("pipeline"),
-		SourcePath:     file,
-		LockfilePath:   pf.get("lockfile"),
-		AllowSunset:    pf.boolean("allow-sunset"),
-		NoCache:        pf.boolean("no-cache"),
-		RefreshCache:   pf.boolean("refresh-cache"),
-		CacheDir:       pf.get("cache-dir"),
-		HistoryBackend: pf.get("backend"),
-		RunsDir:        pf.get("runs-dir"),
+		PipelineID:          req.PipelineID,
+		SourcePath:          file,
+		LockfilePath:        req.LockfilePath,
+		AllowSunset:         copts.AllowSunset,
+		NoCache:             req.NoCache,
+		RefreshCache:        req.RefreshCache,
+		CacheDir:            req.CacheDir,
+		RemoteCacheURL:      req.RemoteCacheURL,
+		RemoteCacheToken:    req.RemoteCacheToken,
+		RemoteCacheReadOnly: req.RemoteCacheReadOnly,
+		HistoryBackend:      req.HistoryBackend,
+		RunsDir:             req.RunsDir,
 	})
-	receipt, execErr := exec.Resume(context.Background(), runID, plan, eusocia.Runtime{
-		WorkDir:    workDir,
-		HistoryDir: pf.get("history-dir"),
-		RunsDir:    pf.get("runs-dir"),
+	receipt, execErr := exec.Resume(ctx, req.RunID, plan, eusocia.Runtime{
+		WorkDir:    req.WorkDir,
+		HistoryDir: req.HistoryDir,
+		RunsDir:    req.RunsDir,
 		Env:        os.Getenv,
 	})
-	return renderRunReceipt("resume", receipt, execErr, format, stdout, stderr)
+	return receipt, nil, exitOK, execErr
 }
 
 func renderRunReceipt(command string, receipt eusocia.Receipt, execErr error, format string, stdout, stderr io.Writer) int {

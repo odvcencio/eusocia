@@ -1,0 +1,11 @@
+pipeline "scheduled_maintenance" {
+  pause "arm" {
+    signal = "start_pass"
+  }
+  exec "pass" {
+    after arm
+    argv = ["local-heavy", "./dist/maintain"]
+    env = { EUSOCIA_MAINTENANCE_BRANCH = "main", GOMAXPROCS = "4" }
+    timeout = 2h
+  }
+}

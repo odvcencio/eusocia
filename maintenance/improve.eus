@@ -1,0 +1,48 @@
+param project: string = "hypha://github.com/odvcencio/eusocia"
+
+pipeline "maintain" {
+  loop "improve"(max = 2) {
+    exec "probe" {
+      argv = ["./dist/maintain", "probe"]
+      timeout = 5m
+    }
+    exec "arbiter_admit" {
+      after probe
+      argv = ["./dist/maintain", "admit"]
+    }
+    exec "pick" {
+      after arbiter_admit
+      argv = ["reeve", "select", "--space", project, "--signals", arbiter_admit.stdout]
+    }
+    exec "route" {
+      after pick
+      when = std.has_output(pick.stdout)
+      argv = ["tiller", "policy", "route", "--role", "worker", "--count", "2", "--brief-bytes", "16384"]
+    }
+    exec "brief" {
+      after route
+      when = std.has_output(pick.stdout)
+      argv = ["./dist/maintain", "brief", pick.stdout, route.stdout]
+      timeout = 8m
+    }
+    exec "propose" {
+      after brief
+      when = std.has_output(brief.stdout)
+      argv = ["buckley", "agent", "swarm", "--no-handoff", "--no-scratch", "--no-auto-commit", "--no-hydrate", "--param", brief.stdout, "maintenance/candidates.eus"]
+      timeout = 4m
+    }
+    exec "evaluate" {
+      after propose
+      when = std.has_output(propose.stdout)
+      argv = ["./dist/maintain", "evaluate", propose.stdout]
+      timeout = 12m
+    }
+  } until !std.has_output(pick.stdout) || !std.has_output(brief.stdout) || evaluate.stdout == "ready"
+
+  stage "verify" {
+    exec "check" {
+      argv = ["./dist/maintain", "finish"]
+      timeout = 10m
+    }
+  }
+}

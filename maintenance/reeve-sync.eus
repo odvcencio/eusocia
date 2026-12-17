@@ -1,0 +1,13 @@
+param source: string
+
+pipeline "maintenance_sync" {
+  subscribe "verified" {
+    run = source
+    node = "root.scheduled_maintenance.pass"
+  }
+  exec "sync-buckley" {
+    after verified
+    argv = ["local-heavy", "./dist/maintain", "sync-buckley"]
+    timeout = 2h
+  }
+}

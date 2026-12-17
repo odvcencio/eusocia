@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" fill="none" stroke="#ff672f" stroke-linejoin="round" stroke-width="2.8">
+  <defs>
+    <path id="cell" d="M0-7.5 6.495-3.75V3.75L0 7.5-6.495 3.75V-3.75Z"/>
+  </defs>
+  <use href="#cell" x="15.505" y="10.75"/>
+  <use href="#cell" x="28.495" y="10.75"/>
+  <use href="#cell" x="34.99" y="22"/>
+  <use href="#cell" x="28.495" y="33.25"/>
+  <use href="#cell" x="15.505" y="33.25"/>
+  <use href="#cell" x="9.01" y="22"/>
+  <use href="#cell" x="22" y="22" fill="#ff672f"/>
+</svg>

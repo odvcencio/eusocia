@@ -252,7 +252,7 @@ var genericAttrSet = func() map[string]bool {
 // resolved as dialect kinds.
 var builtinExprFuncs = map[string]bool{
 	"secret": true, "artifact": true, "env": true, "getenv": true,
-	"manifest": true, "file_pairs": true, "glob": true,
+	"manifest": true, "file_pairs": true, "glob": true, "group_by": true, "batches": true,
 }
 
 // resolvedKind is the result of dialect/kind resolution.
@@ -942,41 +942,54 @@ func suggestName(name string, candidates []string) (string, bool) {
 }
 
 func levenshtein(a, b string) int {
-	ra := []rune(a)
-	rb := []rune(b)
-	if len(ra) == 0 {
-		return len(rb)
+	na, nb := 0, 0
+	for range a {
+		na++
 	}
-	if len(rb) == 0 {
-		return len(ra)
+	for range b {
+		nb++
 	}
-	prev := make([]int, len(rb)+1)
-	cur := make([]int, len(rb)+1)
-	for j := 0; j <= len(rb); j++ {
-		prev[j] = j
+	if na == 0 {
+		return nb
 	}
-	for i := 1; i <= len(ra); i++ {
-		cur[0] = i
-		for j := 1; j <= len(rb); j++ {
+	if nb == 0 {
+		return na
+	}
+	if nb > na {
+		a, b = b, a
+		na, nb = nb, na
+	}
+	row := make([]int, nb+1)
+	for j := range row {
+		row[j] = j
+	}
+	i := 0
+	for _, ca := range a {
+		i++
+		diagonal := row[0]
+		row[0] = i
+		j := 0
+		for _, cb := range b {
+			j++
+			above := row[j]
 			cost := 1
-			if ra[i-1] == rb[j-1] {
+			if ca == cb {
 				cost = 0
 			}
-			del := prev[j] + 1
-			ins := cur[j-1] + 1
-			sub := prev[j-1] + cost
-			m := del
-			if ins < m {
-				m = ins
+			deletion := above + 1
+			insertion := row[j-1] + 1
+			substitution := diagonal + cost
+			if insertion < deletion {
+				deletion = insertion
 			}
-			if sub < m {
-				m = sub
+			if substitution < deletion {
+				deletion = substitution
 			}
-			cur[j] = m
+			row[j] = deletion
+			diagonal = above
 		}
-		prev, cur = cur, prev
 	}
-	return prev[len(rb)]
+	return row[nb]
 }
 
 // checkRecursiveDecls statically detects recursive template/fn call

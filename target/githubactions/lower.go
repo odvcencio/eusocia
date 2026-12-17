@@ -151,6 +151,10 @@ func (*GHATarget) Validate(ir *eusocia.IR, _ eusocia.CheckOptions) []eusocia.Dia
 					Hint:    "choose a target with Approval",
 					Primary: spanFromOrigin(n.Origin),
 				})
+			case "subscribe":
+				if n.Kind.Dialect == "core" || n.Kind.Dialect == "" {
+					diags = append(diags, eusocia.Diagnostic{Code: "EUS4201", Severity: eusocia.SeverityError, Message: fmt.Sprintf("target %q cannot subscribe to a local journal (%s)", TargetID, describeNode(n)), Primary: spanFromOrigin(n.Origin)})
+				}
 			case "pause":
 				diags = append(diags, eusocia.Diagnostic{
 					Code:     "EUS4201",
