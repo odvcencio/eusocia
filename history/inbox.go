@@ -49,6 +49,8 @@ func (s *Store) enqueueInboxOp(op inboxOp) (string, error) {
 	}
 	if op.OpID == "" {
 		op.OpID = newInboxOpID()
+	} else if !isSafeInboxOpID(op.OpID) {
+		return "", fmt.Errorf("history: invalid inbox op id %q", op.OpID)
 	}
 	if op.CreatedAt == "" {
 		op.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -104,5 +106,26 @@ func writeBytesAtomic(path string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, derr := os.Open(dir); derr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func isSafeInboxOpID(id string) bool {
+	if id == "" || strings.HasPrefix(id, ".") || strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !isValid {
+			return false
+		}
+	}
+	return true
 }

@@ -18,6 +18,8 @@ import (
 	eusocia "github.com/odvcencio/eusocia"
 )
 
+var maxManifestBytes int64 = 32 << 20
+var maxManifestRows = 250000
 func resolveSafePath(workDir, relPath string) (string, string, error) {
 	cleaned := strings.TrimSpace(relPath)
 	if cleaned == "" {
@@ -36,6 +38,8 @@ func resolveSafePath(workDir, relPath string) (string, string, error) {
 	}
 	if r, rerr := filepath.EvalSymlinks(rootAbs); rerr == nil {
 		rootAbs = r
+	} else if _, statErr := os.Lstat(rootAbs); statErr == nil {
+		return "", "", fmt.Errorf("dataset: resolve workdir symlinks %q: %w", workDir, rerr)
 	}
 	target := cleaned
 	if !filepath.IsAbs(target) {
@@ -47,6 +51,17 @@ func resolveSafePath(workDir, relPath string) (string, string, error) {
 	}
 	if r, rerr := filepath.EvalSymlinks(targetAbs); rerr == nil {
 		targetAbs = r
+	} else {
+		// Permit a missing ordinary target, but never treat a dangling symlink
+		// (including one in a parent component) as an unresolved safe path.
+		for p := targetAbs; ; p = filepath.Dir(p) {
+			if _, lerr := os.Lstat(p); lerr == nil {
+				if info, _ := os.Lstat(p); info != nil && info.Mode()&os.ModeSymlink != 0 {
+					return "", "", fmt.Errorf("dataset: resolve path symlinks %q: %w", relPath, rerr)
+				}
+			}
+			if p == rootAbs || filepath.Dir(p) == p { break }
+		}
 	}
 	if targetAbs != rootAbs && !strings.HasPrefix(targetAbs, rootAbs+string(os.PathSeparator)) {
 		return "", "", fmt.Errorf("dataset: path %q escapes workdir %q", relPath, workDir)
@@ -79,7 +94,8 @@ func LoadManifest(workDir, relPath string, delimiter rune, requiredCols []string
 	}
 	defer f.Close()
 
-	cr := csv.NewReader(f)
+	limited := &io.LimitedReader{R: f, N: maxManifestBytes + 1}
+	cr := csv.NewReader(limited)
 	cr.Comma = delimiter
 	cr.Comment = '#'
 	cr.TrimLeadingSpace = true
@@ -112,6 +128,7 @@ func LoadManifest(workDir, relPath string, delimiter rune, requiredCols []string
 	for rowNum := 2; ; rowNum++ {
 		rec, rerr := cr.Read()
 		if rerr == io.EOF {
+			if limited.N == 0 { return nil, fmt.Errorf("dataset: manifest %q exceeds %d bytes", relPath, maxManifestBytes) }
 			break
 		}
 		if rerr != nil {
@@ -119,6 +136,9 @@ func LoadManifest(workDir, relPath string, delimiter rune, requiredCols []string
 		}
 		if len(rec) != len(headers) {
 			return nil, fmt.Errorf("dataset: manifest %q row %d has %d columns, want %d", relPath, rowNum, len(rec), len(headers))
+		}
+		if len(rows) >= maxManifestRows {
+			return nil, fmt.Errorf("dataset: manifest %q exceeds %d rows", relPath, maxManifestRows)
 		}
 		m := make(map[string]eusocia.Value, len(headers)+1)
 		for i, h := range headers {
@@ -143,11 +163,12 @@ func loadJSONLManifest(rootAbs, absPath string, requiredCols []string) ([]eusoci
 	defer f.Close()
 
 	var rows []eusocia.Value
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(io.LimitReader(f, maxManifestBytes+1))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
+		if len(rows) >= maxManifestRows { return nil, fmt.Errorf("dataset: jsonl %q exceeds %d rows", absPath, maxManifestRows) }
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -183,6 +204,9 @@ func loadJSONLManifest(rootAbs, absPath string, requiredCols []string) ([]eusoci
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("dataset: read jsonl %q: %w", absPath, err)
 	}
+	if st, err := f.Stat(); err == nil && st.Size() > maxManifestBytes {
+		return nil, fmt.Errorf("dataset: jsonl %q exceeds %d bytes", absPath, maxManifestBytes)
+	}
 	return rows, nil
 }
 
@@ -196,7 +220,9 @@ func classifyCellValue(rootAbs, key, val string) eusocia.Value {
 		if val != "" {
 			if !filepath.IsAbs(val) && rootAbs != "" {
 				candidate := filepath.Join(rootAbs, val)
-				if _, err := os.Stat(candidate); err == nil {
+				clean, err := filepath.Abs(candidate)
+				if err != nil || !withinRoot(rootAbs, clean) { return eusocia.Value{Kind: eusocia.ValueArtifactRef, ArtifactRef: val} }
+				if resolved, err := filepath.EvalSymlinks(clean); err == nil && withinRoot(rootAbs, resolved) {
 					return eusocia.Value{Kind: eusocia.ValueArtifactRef, ArtifactRef: filepath.ToSlash(val)}
 				}
 			}
@@ -369,7 +395,17 @@ func LoadGlob(workDir, pattern string) ([]eusocia.Value, error) {
 	return out, nil
 }
 
+func withinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
 func globWithin(rootAbs, pattern string) ([]string, error) {
+	var err error
+	rootAbs, err = filepath.Abs(rootAbs)
+	if err != nil { return nil, err }
+	rootAbs, err = filepath.EvalSymlinks(rootAbs)
+	if err != nil { return nil, fmt.Errorf("dataset: resolve workdir %q: %w", rootAbs, err) }
 	pat := filepath.Clean(pattern)
 	if filepath.IsAbs(pat) || pat == ".." || strings.HasPrefix(pat, ".."+string(os.PathSeparator)) {
 		return nil, fmt.Errorf("dataset: pattern %q must stay inside workdir", pattern)
@@ -380,6 +416,8 @@ func globWithin(rootAbs, pattern string) ([]string, error) {
 	}
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
+		resolved, err := filepath.EvalSymlinks(m)
+		if err != nil || !withinRoot(rootAbs, resolved) { continue }
 		rel, rerr := filepath.Rel(rootAbs, m)
 		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 			continue

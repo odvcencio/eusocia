@@ -869,7 +869,10 @@ func (c *ControlCenter) Launch(req DispatchRequest) (LaunchResponse, error) {
 			if err := os.MkdirAll(filepath.Dir(savedPath), 0o755); err != nil {
 				return LaunchResponse{}, fmt.Errorf("create workflow directory: %w", err)
 			}
-			if err := os.WriteFile(savedPath, []byte(req.Source), 0o600); err != nil {
+			if err := verifySaveTarget(filepath.Dir(c.dir), savedPath); err != nil {
+				return LaunchResponse{}, err
+			}
+			if err := writeWorkflowAtomically(savedPath, []byte(req.Source)); err != nil {
 				return LaunchResponse{}, fmt.Errorf("save workflow: %w", err)
 			}
 			filePath = savedPath
@@ -936,10 +939,51 @@ func (c *ControlCenter) Launch(req DispatchRequest) (LaunchResponse, error) {
 	}, nil
 }
 
+func writeWorkflowAtomically(path string, data []byte) (err error) {
+	if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("save target cannot be a symlink")
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		return statErr
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-eus-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = os.Remove(tmp.Name())
+	}()
+	if err = tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("save target cannot be a symlink")
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		return statErr
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 func (c *ControlCenter) resolveSavePath(saveAs string) (string, string, error) {
 	trimmed := strings.TrimSpace(saveAs)
 	if trimmed == "" {
 		return "", "", errors.New("save path is required")
+	}
+	for _, r := range trimmed {
+		if r < ' ' || r == 0x7f {
+			return "", "", errors.New("save path contains control characters")
+		}
 	}
 	if filepath.IsAbs(trimmed) {
 		return "", "", errors.New("save path must be workspace-relative")
@@ -951,16 +995,85 @@ func (c *ControlCenter) resolveSavePath(saveAs string) (string, string, error) {
 	if !strings.HasSuffix(slash, ".eus") {
 		slash += ".eus"
 	}
-	first := strings.Split(slash, "/")[0]
-	if first == ".git" || first == ".eusocia" || first == ".buckley" || strings.HasPrefix(first, ".") {
-		return "", "", errors.New("cannot save inside hidden workspace metadata")
+	for _, segment := range strings.Split(slash, "/") {
+		if strings.HasPrefix(segment, ".") {
+			return "", "", errors.New("cannot save inside hidden workspace metadata")
+		}
 	}
-	target := filepath.Join(c.dir, filepath.FromSlash(slash))
-	rel, err := filepath.Rel(c.dir, target)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	root, err := filepath.EvalSymlinks(c.dir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve workspace: %w", err)
+	}
+	target := filepath.Join(root, filepath.FromSlash(slash))
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", "", errors.New("save path must stay inside workspace")
 	}
+	if err := verifySaveTarget(root, target); err != nil {
+		return "", "", err
+	}
 	return target, filepath.ToSlash(rel), nil
+}
+
+// verifySaveTarget resolves each existing component without following it blindly,
+// rejecting symlinked parents that leave the workspace and all symlink targets.
+func verifySaveTarget(root, target string) error {
+	current := root
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return errors.New("save path must stay inside workspace")
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect save path: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if current == target {
+			return errors.New("save target cannot be a symlink")
+		}
+		resolved, err := resolveSymlinkChain(current)
+		if err != nil {
+			return fmt.Errorf("resolve save path symlink: %w", err)
+		}
+		rel, err := filepath.Rel(root, resolved)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return errors.New("save path symlink escapes workspace")
+		}
+		current = resolved
+	}
+	return nil
+}
+
+func resolveSymlinkChain(path string) (string, error) {
+	current := path
+	for hops := 0; hops < 40; hops++ {
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return filepath.EvalSymlinks(current)
+		}
+		dest, err := os.Readlink(current)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(dest) {
+			dest = filepath.Join(filepath.Dir(current), dest)
+		}
+		current = filepath.Clean(dest)
+	}
+	return "", errors.New("too many symlink hops")
 }
 
 func (c *ControlCenter) RunEvents(runID string) ([]EventSummary, error) {

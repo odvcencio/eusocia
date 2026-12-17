@@ -386,6 +386,17 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+func (s *Server) newHTTPServer() *http.Server {
+	return &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
 func (s *Server) Run(ctx context.Context, out io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -423,7 +434,7 @@ func (s *Server) Run(ctx context.Context, out io.Writer) error {
 	}
 	var httpServer *http.Server
 	if listener != nil {
-		httpServer = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
+		httpServer = s.newHTTPServer()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

@@ -313,3 +313,17 @@ func TestWebhookSecurityHeadersAndReplayDedup(t *testing.T) {
 		t.Fatalf("expected uppercase hex replayed webhook 401, got %d", rec3.Code)
 	}
 }
+
+func TestHTTPServerTimeoutsAndMaxHeaders(t *testing.T) {
+	srv, _ := setupServeFixture(t, nil)
+	httpSrv := srv.newHTTPServer()
+	if httpSrv.ReadHeaderTimeout != 5*time.Second || httpSrv.ReadTimeout != 10*time.Second || httpSrv.WriteTimeout != 30*time.Second {
+		t.Fatalf("unexpected server read/write timeouts: %+v", httpSrv)
+	}
+	if httpSrv.IdleTimeout != 60*time.Second {
+		t.Fatalf("IdleTimeout = %v, want 60s", httpSrv.IdleTimeout)
+	}
+	if httpSrv.MaxHeaderBytes != 1<<20 {
+		t.Fatalf("MaxHeaderBytes = %d, want %d", httpSrv.MaxHeaderBytes, 1<<20)
+	}
+}
