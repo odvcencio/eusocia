@@ -162,7 +162,7 @@ func ManifestDialect(m eusocia.AdapterManifest) eusocia.Dialect {
 		if len(k.Attributes) > 0 {
 			spec.Attributes = make(map[string]eusocia.AttrSpec, len(k.Attributes))
 			for attrName, a := range k.Attributes {
-				spec.Attributes[attrName] = eusocia.AttrSpec{
+				spec.Attributes[strings.TrimSpace(attrName)] = eusocia.AttrSpec{
 					Type:        manifestType(a.Type),
 					Required:    a.Required,
 					Description: a.Description,
@@ -505,6 +505,9 @@ func parseRecordFields(input, inside string) (eusocia.Type, error) {
 		name := strings.TrimSpace(part[:sep])
 		if name == "" {
 			return eusocia.Type{}, fmt.Errorf("eusocia stdio: parse type %q: empty record field name", input)
+		}
+		if _, exists := fields[name]; exists {
+			return eusocia.Type{}, fmt.Errorf("eusocia stdio: parse type %q: duplicate record field name %q", input, name)
 		}
 		ft, err := ParseType(strings.TrimSpace(part[sep+1:]))
 		if err != nil {

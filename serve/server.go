@@ -64,6 +64,8 @@ type Server struct {
 	recovered      atomic.Int64
 	watchTriggered atomic.Int64
 	watchState     map[string]watchMeta
+	replayMu       sync.Mutex
+	replaySeen     map[string]time.Time
 	handlerOnce    sync.Once
 	handler        http.Handler
 }
@@ -90,7 +92,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{center: center, store: store, opts: opts, maxConcurrent: opts.MaxConcurrent, watchState: make(map[string]watchMeta)}, nil
+	return &Server{center: center, store: store, opts: opts, maxConcurrent: opts.MaxConcurrent, watchState: make(map[string]watchMeta), replaySeen: make(map[string]time.Time)}, nil
 }
 
 func (s *Server) ControlCenter() *runui.ControlCenter { return s.center }
@@ -196,7 +198,12 @@ func (s *Server) Handler() http.Handler {
 		})
 		mux.HandleFunc("POST /hooks/{workflow...}", s.handleHook)
 		mux.HandleFunc("POST /signals/{run_id}/{signal_name}", s.handleSignal)
-		s.handler = mux
+		s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			mux.ServeHTTP(w, r)
+		})
 	})
 	return s.handler
 }
@@ -326,7 +333,51 @@ func (s *Server) verifySignature(r *http.Request, body []byte) bool {
 	}
 	_, _ = mac.Write([]byte(r.Method + "\n" + r.URL.Path + "\n"))
 	_, _ = mac.Write(body)
-	return subtle.ConstantTimeCompare(supplied, mac.Sum(nil)) == 1
+	if subtle.ConstantTimeCompare(supplied, mac.Sum(nil)) != 1 {
+		return false
+	}
+	if timestamp != "" {
+		return s.recordSignedRequest(timestamp + "\x00" + r.Method + "\x00" + r.URL.Path + "\x00" + hex.EncodeToString(supplied))
+	}
+	return true
+}
+
+const (
+	webhookReplayWindow     = 5 * time.Minute
+	webhookReplayCacheLimit = 4096
+)
+
+func (s *Server) recordSignedRequest(key string) bool {
+	now := time.Now().UTC()
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+	if s.replaySeen == nil {
+		s.replaySeen = make(map[string]time.Time)
+	}
+	for k, exp := range s.replaySeen {
+		if !exp.After(now) {
+			delete(s.replaySeen, k)
+		}
+	}
+	if exp, exists := s.replaySeen[key]; exists && exp.After(now) {
+		return false
+	}
+	for len(s.replaySeen) >= webhookReplayCacheLimit {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range s.replaySeen {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.replaySeen, oldestKey)
+	}
+	s.replaySeen[key] = now.Add(webhookReplayWindow)
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

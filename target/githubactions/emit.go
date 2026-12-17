@@ -147,6 +147,7 @@ func writeJob(b *strings.Builder, job *Job, index int) {
 
 func writeStep(b *strings.Builder, step *Step) {
 	first := true
+	hasAction := false
 	line := func(key, value string) {
 		prefix := "        "
 		if first {
@@ -171,11 +172,13 @@ func writeStep(b *strings.Builder, step *Step) {
 	run := firstNonEmpty(step.Run, step.Command)
 	switch {
 	case step.Uses != "":
+		hasAction = true
 		line("uses", yamlScalar(step.Uses))
 		if len(step.With) > 0 {
 			block("with", step.With)
 		}
 	case run != "":
+		hasAction = true
 		line("run", yamlScalar(run))
 	}
 	if step.WorkingDirectory != "" {
@@ -190,9 +193,8 @@ func writeStep(b *strings.Builder, step *Step) {
 	if cond := firstNonEmpty(step.If, step.Condition); cond != "" {
 		line("if", yamlScalar(cond))
 	}
-	if first {
-		// A step with no fields at all: emit a harmless command so
-		// the step is valid GitHub Actions syntax.
+	if !hasAction {
+		// Ensure every step defines `uses` or `run` for valid GitHub Actions syntax.
 		line("run", yamlScalar("true"))
 	}
 }

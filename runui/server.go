@@ -293,6 +293,11 @@ func (s Surface) Handler(b Backend, host, prefix string) http.Handler {
 }
 
 func sameOrigin(r *http.Request, host string) bool {
+	if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			return false
+		}
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
@@ -358,6 +363,11 @@ func serveControlAPI(w http.ResponseWriter, r *http.Request, host, path string, 
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 			return
 		}

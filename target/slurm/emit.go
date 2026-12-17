@@ -31,8 +31,16 @@ func (*Emitter) Emit(plan eusocia.Plan, out io.Writer) error {
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n")
-	b.WriteString(fmt.Sprintf("# Pipeline: %s\n", p.Pipeline))
+	b.WriteString(fmt.Sprintf("# Pipeline: %s\n", sanitizeSlurmComment(p.Pipeline)))
 	b.WriteString(fmt.Sprintf("# SemanticHash: %s\n\n", p.SemanticHash()))
+
+	for _, j := range p.Jobs {
+		for k := range j.Env {
+			if !isValidEnvVarName(k) {
+				return fmt.Errorf("slurm: emit: job %q has invalid env var name %q", j.ID, k)
+			}
+		}
+	}
 
 	if len(p.Jobs) == 0 {
 		b.WriteString("# no jobs\n")
@@ -69,10 +77,12 @@ func renderSubmitBlock(j Job, varNames map[string]string) string {
 			fmt.Fprintf(&b, "%s_ARGS+=(--dependency=\"afterok:%s\")\n", varName, strings.Join(depExprs, ":"))
 		}
 	}
-	fmt.Fprintf(&b, "%s=$(sbatch \"${%s_ARGS[@]}\" <<'EUSOCIA_SBATCH'\n", varName, varName)
-	b.WriteString(RenderBatchScript(j))
-	b.WriteString("EUSOCIA_SBATCH\n)\n")
-	fmt.Fprintf(&b, "echo \"submitted %s (${%s})\"\n", j.ID, varName)
+	body := RenderBatchScript(j)
+	delim := uniqueHeredocDelimiter(body, "EUSOCIA_SBATCH")
+	fmt.Fprintf(&b, "%s=$(sbatch \"${%s_ARGS[@]}\" <<'%s'\n", varName, varName, delim)
+	b.WriteString(body)
+	fmt.Fprintf(&b, "%s\n)\n", delim)
+	fmt.Fprintf(&b, "printf 'submitted %%s (%%s)\\n' %s \"${%s}\"\n", shellQuote(j.ID), varName)
 	return b.String()
 }
 
@@ -85,10 +95,10 @@ func RenderBatchScript(j Job) string {
 		fmt.Fprintf(&b, "#SBATCH --job-name=%s\n", sanitizeSlurmToken(j.Name))
 	}
 	if j.Partition != "" {
-		fmt.Fprintf(&b, "#SBATCH --partition=%s\n", j.Partition)
+		fmt.Fprintf(&b, "#SBATCH --partition=%s\n", sanitizeSlurmToken(j.Partition))
 	}
 	if j.Account != "" {
-		fmt.Fprintf(&b, "#SBATCH --account=%s\n", j.Account)
+		fmt.Fprintf(&b, "#SBATCH --account=%s\n", sanitizeSlurmToken(j.Account))
 	}
 	if j.CPUs > 0 {
 		fmt.Fprintf(&b, "#SBATCH --cpus-per-task=%d\n", j.CPUs)
@@ -97,13 +107,13 @@ func RenderBatchScript(j Job) string {
 		fmt.Fprintf(&b, "#SBATCH --mem=%dM\n", j.MemoryMB)
 	}
 	if j.GPU != "" {
-		fmt.Fprintf(&b, "#SBATCH --gres=gpu:%s\n", j.GPU)
+		fmt.Fprintf(&b, "#SBATCH --gres=gpu:%s\n", sanitizeSlurmToken(j.GPU))
 	}
 	if j.TimeLimit != "" {
-		fmt.Fprintf(&b, "#SBATCH --time=%s\n", j.TimeLimit)
+		fmt.Fprintf(&b, "#SBATCH --time=%s\n", sanitizeSlurmToken(j.TimeLimit))
 	}
 	if j.ArraySpec != "" {
-		fmt.Fprintf(&b, "#SBATCH --array=%s\n", j.ArraySpec)
+		fmt.Fprintf(&b, "#SBATCH --array=%s\n", sanitizeSlurmToken(j.ArraySpec))
 	}
 	b.WriteByte('\n')
 
@@ -113,7 +123,9 @@ func RenderBatchScript(j Job) string {
 	if len(j.Env) > 0 {
 		keys := make([]string, 0, len(j.Env))
 		for k := range j.Env {
-			keys = append(keys, k)
+			if isValidEnvVarName(k) {
+				keys = append(keys, k)
+			}
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
@@ -139,8 +151,56 @@ func RenderBatchScript(j Job) string {
 }
 
 func sanitizeSlurmToken(s string) string {
-	r := strings.NewReplacer(" ", "_", "\t", "_", "\n", "_", "/", "_")
-	return r.Replace(strings.TrimSpace(s))
+	trimmed := strings.TrimSpace(s)
+	return strings.Map(func(r rune) rune {
+		if r <= ' ' || r == 0x7f || r == '/' {
+			return '_'
+		}
+		return r
+	}, trimmed)
+}
+
+func sanitizeSlurmComment(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func isValidEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			continue
+		}
+		if i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func uniqueHeredocDelimiter(body, base string) string {
+	delim := base
+	for idx := 1; hasExactLine(body, delim); idx++ {
+		delim = fmt.Sprintf("%s_%d", base, idx)
+	}
+	return delim
+}
+
+func hasExactLine(body, target string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSuffix(line, "\r") == target {
+			return true
+		}
+	}
+	return false
 }
 
 func shellQuote(s string) string {

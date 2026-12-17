@@ -376,7 +376,12 @@ func (r *Runner) run(ctx context.Context, req eusocia.AdapterInvokeRequest, onEv
 		}
 		typ := envelopeType(env)
 		if typ == eusocia.AdapterMessageEvent {
-			if ev, eerr := extractEvent(env); eerr == nil && onEvent != nil {
+			ev, eerr := extractEvent(env)
+			if eerr != nil {
+				terminate()
+				return infra(fmt.Errorf("eusocia stdio: run adapter %q: malformed event message: %w", adapterName, eerr))
+			}
+			if onEvent != nil {
 				onEvent(ev)
 			}
 			continue

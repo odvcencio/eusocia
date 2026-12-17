@@ -1488,10 +1488,6 @@ func (l *lowerer) appendNodeSteps(idx int, n *eusocia.Node) {
 			}
 		}
 	}
-	if workingDir := workingDirectory(n); workingDir != "" {
-		// Recorded on the step below via a local; see run step.
-		_ = workingDir
-	}
 
 	// Downloads from declared inputs.
 	for _, spec := range nodeInputArtifacts(n) {

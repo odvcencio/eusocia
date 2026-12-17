@@ -258,3 +258,58 @@ func TestServerSignalAndWatchTrigger(t *testing.T) {
 		t.Fatalf("expected downstream signaled step output: %v", err)
 	}
 }
+
+func TestWebhookSecurityHeadersAndReplayDedup(t *testing.T) {
+	srv, _ := setupServeFixture(t, nil)
+	h := srv.Handler()
+
+	recHealth := httptest.NewRecorder()
+	h.ServeHTTP(recHealth, httptest.NewRequest("GET", "/healthz", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("expected /healthz 200, got %d", recHealth.Code)
+	}
+	for hdr, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          "no-store",
+		"Referrer-Policy":        "no-referrer",
+	} {
+		if got := recHealth.Header().Get(hdr); got != want {
+			t.Fatalf("header %s = %q, want %q", hdr, got, want)
+		}
+	}
+
+	ts := time.Now().UTC().Format(time.RFC3339)
+	body := []byte(`{"params":{"msg":"once"}}`)
+	sig := signPayload("topsecret", "POST", "/hooks/fast.eus", ts, body)
+
+	req1 := httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
+	req1.Header.Set("X-Eusocia-Timestamp", ts)
+	req1.Header.Set("X-Eusocia-Signature", sig)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("expected first signed webhook 202, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	req2 := httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
+	req2.Header.Set("X-Eusocia-Timestamp", ts)
+	req2.Header.Set("X-Eusocia-Signature", sig)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected replayed timestamped webhook 401, got %d", rec2.Code)
+	}
+	if rec2.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected nosniff security header on rejected response")
+	}
+
+	upperSig := "sha256=" + strings.ToUpper(strings.TrimPrefix(sig, "sha256="))
+	req3 := httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
+	req3.Header.Set("X-Eusocia-Timestamp", ts)
+	req3.Header.Set("X-Eusocia-Signature", upperSig)
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusUnauthorized {
+		t.Fatalf("expected uppercase hex replayed webhook 401, got %d", rec3.Code)
+	}
+}
