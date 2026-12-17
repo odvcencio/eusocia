@@ -11,7 +11,7 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With Go 1.26.11 or later, you can also install from source.
 
 ```sh
-go install github.com/odvcencio/eusocia/cmd/eusocia@v0.8.0
+go install github.com/odvcencio/eusocia/cmd/eusocia@v0.9.0
 eusocia version
 eusocia init
 eusocia check pipeline.eus
@@ -36,7 +36,7 @@ Try `eusocia explain --param limit=2m0.5s pipeline.eus`. The compiler resolves o
 
 ### Skip a step when a command returns nothing
 
-This feature is available in builds from the current checkout and is not in the v0.8.0 release. `std.has_output` accepts a quoted string or a reference. It returns false for the empty string and the exact text `"null"`. Whitespace counts as output. Eusocia compiles the predicate to ordinary comparisons, so it adds no command or model call.
+`std.has_output` accepts a quoted string or a reference. It returns false for the empty string and the exact text `"null"`. Whitespace counts as output. Eusocia compiles the predicate to ordinary comparisons, so it adds no command or model call.
 
 ```eus
 exec "pick" {
@@ -50,7 +50,7 @@ exec "report" {
 
 ### Group and batch data
 
-In a build from this checkout, the [partitions example](examples/partitions.eus) reads a CSV with `region` and `order_id` columns. `manifest(source, required = ["region", "order_id"])` checks those required columns. `group_by(..., "region")` makes one group per region, preserving the order in which regions first appear. Each group provides its `key`, `rows`, and `count`. `batches(market.rows, 2)` splits each region's rows into batches of two, with the final batch allowed to be smaller. Each batch provides its zero-based `index` and its row `count`.
+The [partitions example](examples/partitions.eus) reads a CSV with `region` and `order_id` columns. `manifest(source, required = ["region", "order_id"])` checks those required columns. `group_by(..., "region")` makes one group per region, preserving the order in which regions first appear. Each group provides its `key`, `rows`, and `count`. `batches(market.rows, 2)` splits each region's rows into batches of two, with the final batch allowed to be smaller. Each batch provides its zero-based `index` and its row `count`.
 
 ```eus
 param source: string = "examples/orders.csv"
@@ -68,7 +68,7 @@ pipeline "orders" {
 
 Run `go run ./cmd/eusocia run examples/partitions.eus` from the repository root.
 
-In this checkout, `after [prepare, validate]` is equivalent to `after prepare, validate`.
+`after [prepare, validate]` is equivalent to `after prepare, validate`.
 
 ```eus
 exec "prepare" { argv = ["echo", "ready"] }
@@ -81,11 +81,11 @@ exec "report" {
 
 ## Inspect a trusted run in your browser
 
-Build the current checkout to use the new console. The v0.8.0 archive predates this command.
+Open the full workspace Control Center (`eusocia ui`) to discover workflows, compose/check new `.eus` pipelines, monitor fleet rollups and run timelines, or launch one workflow directly:
 
 ```sh
-go build -o dist/eusocia ./cmd/eusocia
-dist/eusocia ui examples/console.eus
+eusocia ui
+eusocia ui examples/console.eus
 ```
 
 Open the private loopback URL printed in your terminal. Select **Run workflow**. Two checks run together, then **Approve** or **Reject** records a decision. **Resume** applies the decision. On rejection, the checksum stays blocked. A failed prerequisite also blocks dependent steps until a successful retry. The example needs the Unix commands `test`, `wc` and `cksum`.
