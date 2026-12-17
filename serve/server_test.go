@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,8 +17,12 @@ import (
 	"github.com/odvcencio/eusocia/runui"
 )
 
-func signPayload(secret string, body []byte) string {
+func signPayload(secret, method, path, timestamp string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
+	if timestamp != "" {
+		_, _ = mac.Write([]byte(timestamp + "\n"))
+	}
+	_, _ = mac.Write([]byte(method + "\n" + path + "\n"))
 	_, _ = mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
@@ -103,6 +108,43 @@ func TestServerFailClosedWithoutSecret(t *testing.T) {
 	}
 }
 
+func TestServerHMACReplayAndTimestamp(t *testing.T) {
+	srv, _ := setupServeFixture(t, nil)
+	h := srv.Handler()
+	body := []byte(`{}`)
+	req := httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
+	req.Header.Set("X-Eusocia-Signature", signPayload("topsecret", "POST", "/hooks/slow.eus", "", body))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("cross-path replay status = %d, want 401", rec.Code)
+	}
+	stale := time.Now().Add(-6 * time.Minute).UTC().Format(time.RFC3339)
+	req = httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
+	req.Header.Set("X-Eusocia-Timestamp", stale)
+	req.Header.Set("X-Eusocia-Signature", signPayload("topsecret", "POST", "/hooks/fast.eus", stale, body))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale timestamp status = %d, want 401", rec.Code)
+	}
+}
+
+func TestServerBindFailureDoesNotStartUI(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	srv, _ := setupServeFixture(t, func(o *Options) {
+		o.WebhookAddr = listener.Addr().String()
+		o.UIEnabled = true
+	})
+	if err := srv.Run(t.Context(), nil); err == nil {
+		t.Fatal("Run succeeded despite occupied webhook address")
+	}
+}
+
 func TestServerWebhookHMACHealthAndConcurrency(t *testing.T) {
 	srv, _ := setupServeFixture(t, func(o *Options) {
 		o.MaxConcurrent = 1
@@ -120,7 +162,7 @@ func TestServerWebhookHMACHealthAndConcurrency(t *testing.T) {
 	// Wrong signature rejected with 401.
 	body := []byte(`{"params":{"msg":"webhook"}}`)
 	reqWrong := httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
-	reqWrong.Header.Set("X-Eusocia-Signature", signPayload("wrong", body))
+	reqWrong.Header.Set("X-Eusocia-Signature", signPayload("wrong", "POST", "/hooks/fast.eus", "", body))
 	recWrong := httptest.NewRecorder()
 	h.ServeHTTP(recWrong, reqWrong)
 	if recWrong.Code != http.StatusUnauthorized {
@@ -129,7 +171,7 @@ func TestServerWebhookHMACHealthAndConcurrency(t *testing.T) {
 
 	// Signed launch of slow.eus fills MaxConcurrent=1.
 	reqSlow := httptest.NewRequest("POST", "/hooks/slow.eus", strings.NewReader(`{}`))
-	reqSlow.Header.Set("X-Eusocia-Signature", signPayload("topsecret", []byte(`{}`)))
+	reqSlow.Header.Set("X-Eusocia-Signature", signPayload("topsecret", "POST", "/hooks/slow.eus", "", []byte(`{}`)))
 	recSlow := httptest.NewRecorder()
 	h.ServeHTTP(recSlow, reqSlow)
 	if recSlow.Code != http.StatusAccepted {
@@ -138,7 +180,7 @@ func TestServerWebhookHMACHealthAndConcurrency(t *testing.T) {
 
 	// Concurrent second hook rejected with 429 Retry-After: 5.
 	reqBusy := httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
-	reqBusy.Header.Set("X-Eusocia-Signature", signPayload("topsecret", body))
+	reqBusy.Header.Set("X-Eusocia-Signature", signPayload("topsecret", "POST", "/hooks/fast.eus", "", body))
 	recBusy := httptest.NewRecorder()
 	h.ServeHTTP(recBusy, reqBusy)
 	if recBusy.Code != http.StatusTooManyRequests || recBusy.Header().Get("Retry-After") != "5" {
@@ -151,7 +193,7 @@ func TestServerWebhookHMACHealthAndConcurrency(t *testing.T) {
 
 	// After completion, signed hook succeeds.
 	reqOK := httptest.NewRequest("POST", "/hooks/fast.eus", strings.NewReader(string(body)))
-	reqOK.Header.Set("X-Eusocia-Signature", signPayload("topsecret", body))
+	reqOK.Header.Set("X-Eusocia-Signature", signPayload("topsecret", "POST", "/hooks/fast.eus", "", body))
 	recOK := httptest.NewRecorder()
 	h.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusAccepted {
@@ -193,7 +235,7 @@ func TestServerSignalAndWatchTrigger(t *testing.T) {
 	// Launch signal-paused workflow and wake it via signed POST /signals/{run_id}/{signal}.
 	h := srv.Handler()
 	reqSig := httptest.NewRequest("POST", "/hooks/signal.eus", strings.NewReader(`{}`))
-	reqSig.Header.Set("X-Eusocia-Signature", signPayload("topsecret", []byte(`{}`)))
+	reqSig.Header.Set("X-Eusocia-Signature", signPayload("topsecret", "POST", "/hooks/signal.eus", "", []byte(`{}`)))
 	recSig := httptest.NewRecorder()
 	h.ServeHTTP(recSig, reqSig)
 	if recSig.Code != http.StatusAccepted {
@@ -205,7 +247,7 @@ func TestServerSignalAndWatchTrigger(t *testing.T) {
 
 	sigBody := []byte(`{"payload":"approved"}`)
 	reqWake := httptest.NewRequest("POST", "/signals/"+launched.RunID+"/go", strings.NewReader(string(sigBody)))
-	reqWake.Header.Set("X-Eusocia-Signature", signPayload("topsecret", sigBody))
+	reqWake.Header.Set("X-Eusocia-Signature", signPayload("topsecret", "POST", "/signals/"+launched.RunID+"/go", "", sigBody))
 	recWake := httptest.NewRecorder()
 	h.ServeHTTP(recWake, reqWake)
 	if recWake.Code != http.StatusAccepted {

@@ -627,8 +627,14 @@ func (c *ActionCache) GC(maxAge time.Duration) (GCReport, error) {
 		}
 	}
 
-	_ = filepath.WalkDir(c.blobsRoot(), func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
+	walkErr := filepath.WalkDir(c.blobsRoot(), func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) && p == c.blobsRoot() {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() {
 			return nil
 		}
 		if !liveBlobs[d.Name()] {
@@ -641,6 +647,9 @@ func (c *ActionCache) GC(maxAge time.Duration) (GCReport, error) {
 		}
 		return nil
 	})
+	if walkErr != nil {
+		return rep, fmt.Errorf("cache: gc walk blobs: %w", walkErr)
+	}
 	return rep, nil
 }
 

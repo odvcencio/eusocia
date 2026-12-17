@@ -12,3 +12,7 @@ var Starter string
 //
 //go:embed *.eus
 var Workflows embed.FS
+
+// Data contains bundled input data used by the examples.
+//go:embed orders.csv
+var Data embed.FS

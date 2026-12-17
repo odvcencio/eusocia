@@ -7,10 +7,13 @@ export CGO_ENABLED=0
 tag="v$(sed -n 's/^const Version = "\(.*\)"/\1/p' version.go)"
 test "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")"
 test -z "$(git status --porcelain)"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+stage="$tmp/$tag"
+mkdir -p "$stage"
 out="$PWD/dist/$tag"
-mkdir -p "$out"
-cp internal/parser/eusocia.bin "$out/grammar.bin"
-cp grammar/highlights.scm "$out/"
+cp internal/parser/eusocia.bin "$stage/grammar.bin"
+cp grammar/highlights.scm "$stage/"
 assets=(grammar.bin highlights.scm)
 for target in linux_amd64 linux_arm64 darwin_arm64 darwin_amd64 windows_amd64; do
   os=${target%_*}
@@ -18,15 +21,18 @@ for target in linux_amd64 linux_arm64 darwin_arm64 darwin_amd64 windows_amd64; d
   name=eusocia_${tag}_${target}
   binary=eusocia
   if [[ "$os" == windows ]]; then binary+=.exe; fi
-  mkdir -p "dist/$name"
-  GOOS="$os" GOARCH="$arch" go build -buildvcs=true -trimpath -ldflags="-s -w" -o "dist/$name/$binary" ./cmd/eusocia
-  cp LICENSE README.md examples/pipeline.eus "dist/$name/"
+  mkdir -p "$tmp/$name/examples"
+  GOOS="$os" GOARCH="$arch" go build -buildvcs=true -trimpath -ldflags="-s -w" -o "$tmp/$name/$binary" ./cmd/eusocia
+  cp LICENSE README.md "$tmp/$name/"
+  cp examples/pipeline.eus "$tmp/$name/examples/"
   if [[ "$os" == windows ]]; then
-    (cd dist && python3 -m zipfile -c "$out/$name.zip" "$name")
+    (cd "$tmp" && python3 -m zipfile -c "$stage/$name.zip" "$name")
     assets+=("$name.zip")
   else
-    tar -C dist -czf "$out/$name.tar.gz" "$name"
+    tar -C "$tmp" -czf "$stage/$name.tar.gz" "$name"
     assets+=("$name.tar.gz")
   fi
 done
-(cd "$out" && sha256sum "${assets[@]}" > SHA256SUMS && sha256sum -c SHA256SUMS)
+(cd "$stage" && sha256sum "${assets[@]}" > SHA256SUMS && sha256sum -c SHA256SUMS)
+rm -rf "$out"
+mv "$stage" "$out"

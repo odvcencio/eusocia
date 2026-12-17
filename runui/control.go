@@ -75,6 +75,15 @@ type ControlCenter struct {
 	histCached time.Time
 	histResult *history.QueryResult
 	hub        *EventHub
+
+	stateCacheMu sync.Mutex
+	stateCache   map[string]cachedRunState
+}
+
+type cachedRunState struct {
+	modTime int64
+	size    int64
+	state   journal.RunState
 }
 
 var _ ControlBackend = (*ControlCenter)(nil)
@@ -257,10 +266,12 @@ func (c *ControlCenter) discoverFiles() ([]string, error) {
 		"dist":         true,
 		"testdata":     true,
 	}
-	var walkErr error
-	_ = filepath.WalkDir(c.dir, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(c.dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			if os.IsNotExist(err) && path == c.dir {
+				return nil
+			}
+			return err
 		}
 		name := d.Name()
 		if d.IsDir() {
@@ -423,21 +434,49 @@ func (c *ControlCenter) readAllStates() ([]journal.RunState, error) {
 		}
 		return nil, errors.New("cannot read journal directory")
 	}
+	c.stateCacheMu.Lock()
+	if c.stateCache == nil {
+		c.stateCache = make(map[string]cachedRunState)
+	}
+	seen := make(map[string]struct{}, len(entries))
 	out := make([]journal.RunState, 0, len(entries))
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "run-") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(c.store.Root(), entry.Name(), "state.json"))
-		if err != nil {
+		runName := entry.Name()
+		seen[runName] = struct{}{}
+		statePath := filepath.Join(c.store.Root(), runName, "state.json")
+		info, serr := os.Stat(statePath)
+		if serr != nil {
+			delete(c.stateCache, runName)
+			continue
+		}
+		modNano := info.ModTime().UnixNano()
+		size := info.Size()
+		if cached, ok := c.stateCache[runName]; ok && cached.modTime == modNano && cached.size == size {
+			out = append(out, cached.state)
+			continue
+		}
+		raw, rerr := os.ReadFile(statePath)
+		if rerr != nil {
+			delete(c.stateCache, runName)
 			continue
 		}
 		var st journal.RunState
-		if json.Unmarshal(raw, &st) != nil || st.RunID != entry.Name() {
+		if json.Unmarshal(raw, &st) != nil || st.RunID != runName {
+			delete(c.stateCache, runName)
 			continue
 		}
+		c.stateCache[runName] = cachedRunState{modTime: modNano, size: size, state: st}
 		out = append(out, st)
 	}
+	for key := range c.stateCache {
+		if _, ok := seen[key]; !ok {
+			delete(c.stateCache, key)
+		}
+	}
+	c.stateCacheMu.Unlock()
 	return out, nil
 }
 

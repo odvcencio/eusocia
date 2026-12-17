@@ -458,9 +458,11 @@ type execState struct {
 	steps       []eusocia.StepDiagnostic
 	cost        int64
 	firstErr    error
-	activeCells map[string]eusocia.CellInstance
-	cellImages  []string
-	actionCache *cache.ActionCache
+	activeCells     map[string]eusocia.CellInstance
+	cellImages      []string
+	cellCaps        *eusocia.CellCapabilities
+	cellTeardownErr error
+	actionCache     *cache.ActionCache
 
 	runLog      *journal.RunLog
 	runID       string

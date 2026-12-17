@@ -64,6 +64,8 @@ type Server struct {
 	recovered      atomic.Int64
 	watchTriggered atomic.Int64
 	watchState     map[string]watchMeta
+	handlerOnce    sync.Once
+	handler        http.Handler
 }
 
 func New(ctx context.Context, opts Options) (*Server, error) {
@@ -178,8 +180,9 @@ type signalRequest struct {
 }
 
 func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	s.handlerOnce.Do(func() {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ov, err := s.center.Overview()
 		if err != nil {
 			http.Error(w, "cannot read control center", http.StatusServiceUnavailable)
@@ -190,10 +193,12 @@ func (s *Server) Handler() http.Handler {
 			"dispatched_total": s.dispatched.Load(), "recovered_total": s.recovered.Load(),
 			"watch_triggered_total": s.watchTriggered.Load(),
 		})
+		})
+		mux.HandleFunc("POST /hooks/{workflow...}", s.handleHook)
+		mux.HandleFunc("POST /signals/{run_id}/{signal_name}", s.handleSignal)
+		s.handler = mux
 	})
-	mux.HandleFunc("POST /hooks/{workflow...}", s.handleHook)
-	mux.HandleFunc("POST /signals/{run_id}/{signal_name}", s.handleSignal)
-	return mux
+	return s.handler
 }
 
 func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
@@ -308,7 +313,18 @@ func (s *Server) verifySignature(r *http.Request, body []byte) bool {
 	if err != nil || len(supplied) != sha256.Size {
 		return false
 	}
+	timestamp := r.Header.Get("X-Eusocia-Timestamp")
+	if timestamp != "" {
+		parsed, err := time.Parse(time.RFC3339, timestamp)
+		if err != nil || time.Since(parsed) > 5*time.Minute || time.Until(parsed) > 5*time.Minute {
+			return false
+		}
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
+	if timestamp != "" {
+		_, _ = mac.Write([]byte(timestamp + "\n"))
+	}
+	_, _ = mac.Write([]byte(r.Method + "\n" + r.URL.Path + "\n"))
 	_, _ = mac.Write(body)
 	return subtle.ConstantTimeCompare(supplied, mac.Sum(nil)) == 1
 }
@@ -335,26 +351,32 @@ func (s *Server) Run(ctx context.Context, out io.Writer) error {
 		watches = time.NewTicker(time.Second)
 		defer watches.Stop()
 	}
+	var listener net.Listener
+	var err error
+	if s.opts.WebhookAddr != "" {
+		listener, err = net.Listen("tcp", s.opts.WebhookAddr)
+		if err != nil {
+			return err
+		}
+	}
+	uiCtx, cancelUI := context.WithCancel(ctx)
+	defer cancelUI()
 	if s.opts.UIEnabled {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := runui.Listen(ctx, s.center, s.opts.UIPort, out); err != nil && ctx.Err() == nil {
+			if err := runui.Listen(uiCtx, s.center, s.opts.UIPort, out); err != nil && uiCtx.Err() == nil {
 				errCh <- err
 			}
 		}()
 	}
 	var httpServer *http.Server
-	if s.opts.WebhookAddr != "" {
-		ln, err := net.Listen("tcp", s.opts.WebhookAddr)
-		if err != nil {
-			return err
-		}
-		httpServer = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	if listener != nil {
+		httpServer = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
 		}()
@@ -379,6 +401,7 @@ loop:
 		_ = httpServer.Shutdown(shutdownCtx)
 		cancel()
 	}
+	cancelUI()
 	wg.Wait()
 	if ctx.Err() != nil && runErr == nil {
 		return nil
@@ -396,5 +419,3 @@ func watchChannel(t *time.Ticker) <-chan time.Time {
 var _ http.Handler = (*Server)(nil)
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.Handler().ServeHTTP(w, r) }
-
-var _ = filepath.Separator

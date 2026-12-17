@@ -66,8 +66,16 @@ func SelectSubgraph(ir *IR, opts SelectOptions) (*IR, error) {
 		keep = downSet
 	}
 
-	cloned := cloneFullIR(ir)
-	prunedRoot, nonEmpty := pruneRegion(cloned.Root, keep)
+	cloned := IR{Version: ir.Version, Metadata: ir.Metadata, Dialects: cloneDialects(ir.Dialects), Lifecycle: cloneSemanticLifecycle(ir.Lifecycle), Telemetry: cloneSemanticTelemetry(ir.Telemetry)}
+	if len(ir.Metadata.Labels) > 0 {
+		cloned.Metadata.Labels = make(map[string]string, len(ir.Metadata.Labels))
+		for k, v := range ir.Metadata.Labels { cloned.Metadata.Labels[k] = v }
+	}
+	if len(ir.Inputs) > 0 {
+		cloned.Inputs = make([]Parameter, len(ir.Inputs))
+		for i, p := range ir.Inputs { cloned.Inputs[i] = cloneSemanticParameter(p); cloned.Inputs[i].Origin = p.Origin }
+	}
+	prunedRoot, nonEmpty := pruneRegion(ir.Root, keep)
 	if !nonEmpty {
 		return nil, fmt.Errorf("eusocia: select subgraph: selection produced empty IR")
 	}
@@ -173,12 +181,21 @@ func (idx *subgraphIndex) collectDeps(r *Region) []string {
 	allInSubtree := make([]string, 0, len(r.Nodes))
 
 	for _, e := range r.Edges {
-		idx.addEdge(idx.resolveTokenToID(e.From.Node), idx.resolveTokenToID(e.To.Node))
+		to := idx.resolveTokenToID(e.To.Node)
+		idx.addEdge(idx.resolveTokenToID(e.From.Node), to)
+		idx.collectExprDeps(e.Guard, to)
 	}
 	for _, n := range r.Nodes {
 		allInSubtree = append(allInSubtree, n.ID)
-		idx.collectNodeExprDeps(n)
+	idx.collectNodeExprDeps(n)
 	}
+	idx.collectExprDeps(r.Controls.Condition, "")
+	idx.collectExprDeps(r.Collection, "")
+	idx.collectExprDeps(r.Seed, "")
+	idx.collectExprDeps(r.Yield, "")
+	idx.collectExprDeps(r.ExitCond, "")
+	for i := range r.Config { idx.collectExprDeps(&r.Config[i].Value, "") }
+	for i := range r.Exports { idx.collectExprDeps(r.Exports[i].Value, "") }
 
 	childGroups := make([][]string, len(r.Children))
 	for i := range r.Children {
@@ -204,45 +221,39 @@ func (idx *subgraphIndex) collectDeps(r *Region) []string {
 }
 
 func (idx *subgraphIndex) collectNodeExprDeps(n Node) {
+	for i := range n.Inputs {
+		idx.collectExprDeps(&n.Inputs[i].Value, n.ID)
+	}
+	for i := range n.Config {
+		idx.collectExprDeps(&n.Config[i].Value, n.ID)
+	}
+	for i := range n.Outputs {
+		idx.collectExprDeps(n.Outputs[i].Value, n.ID)
+	}
+	idx.collectExprDeps(n.Controls.Condition, n.ID)
+}
+
+func (idx *subgraphIndex) collectExprDeps(root *Expr, dependent string) {
 	var walk func(ex *Expr)
 	walk = func(ex *Expr) {
 		if ex == nil {
 			return
 		}
-		switch ex.Kind {
-		case ExprPort, ExprIdent:
-			if ex.Ident != "" {
-				if depID := idx.resolveTokenToID(ex.Ident); depID != "" {
-					idx.addEdge(depID, n.ID)
+		if ex.Kind == ExprPort || ex.Kind == ExprIdent {
+			if ex.Ident != "" && dependent != "" {
+				if depID := idx.resolveTokenToID(strings.SplitN(ex.Ident, ".", 2)[0]); depID != "" {
+					idx.addEdge(depID, dependent)
 				}
 			}
 		}
-		for i := range ex.Args {
-			walk(&ex.Args[i])
-		}
-		for _, a := range ex.NamedArgs {
-			v := a
-			walk(&v)
-		}
+		for i := range ex.Args { walk(&ex.Args[i]) }
+		for _, a := range ex.NamedArgs { v := a; walk(&v) }
 		walk(ex.Left)
 		walk(ex.Right)
-		for i := range ex.List {
-			walk(&ex.List[i])
-		}
-		for _, r := range ex.Record {
-			v := r
-			walk(&v)
-		}
+		for i := range ex.List { walk(&ex.List[i]) }
+		for _, r := range ex.Record { v := r; walk(&v) }
 	}
-	for i := range n.Inputs {
-		v := n.Inputs[i].Value
-		walk(&v)
-	}
-	for i := range n.Config {
-		v := n.Config[i].Value
-		walk(&v)
-	}
-	walk(n.Controls.Condition)
+	walk(root)
 }
 
 func bfsNodes(seeds []string, adj map[string][]string) map[string]bool {
@@ -265,10 +276,24 @@ func bfsNodes(seeds []string, adj map[string][]string) map[string]bool {
 }
 
 func pruneRegion(r Region, keep map[string]bool) (Region, bool) {
+	// Clone region-owned mutable data while traversing only retained descendants.
+	r.Controls = cloneSemanticControls(r.Controls)
+	r.Collection = cloneSemanticExprPtr(r.Collection)
+	r.Seed = cloneSemanticExprPtr(r.Seed)
+	r.Yield = cloneSemanticExprPtr(r.Yield)
+	r.ExitCond = cloneSemanticExprPtr(r.ExitCond)
+	config := r.Config
+	r.Config = make([]Attribute, len(config))
+	for i, a := range config { r.Config[i] = cloneSemanticAttribute(a) }
+	exports := r.Exports
+	r.Exports = make([]Output, len(exports))
+	for i, o := range exports { r.Exports[i] = cloneSemanticOutput(o) }
 	keptNodes := make([]Node, 0, len(r.Nodes))
 	for _, n := range r.Nodes {
 		if keep[n.ID] {
-			keptNodes = append(keptNodes, n)
+			cloned := cloneSemanticNode(n)
+			cloned.Origin = n.Origin
+			keptNodes = append(keptNodes, cloned)
 		}
 	}
 	r.Nodes = keptNodes
@@ -288,7 +313,9 @@ func pruneRegion(r Region, keep map[string]bool) (Region, bool) {
 	keptEdges := make([]Edge, 0, len(r.Edges))
 	for _, e := range r.Edges {
 		if localKept[e.From.Node] && localKept[e.To.Node] {
-			keptEdges = append(keptEdges, e)
+			cloned := cloneSemanticEdge(e)
+			cloned.Origin = e.Origin
+			keptEdges = append(keptEdges, cloned)
 		}
 	}
 	r.Edges = keptEdges
@@ -322,8 +349,11 @@ func exprReferencesMissingNode(ex *Expr, kept map[string]bool) bool {
 	if ex == nil {
 		return false
 	}
-	if ex.Kind == ExprPort && ex.Ident != "" && !kept[ex.Ident] {
-		return true
+	if ex.Kind == ExprPort || ex.Kind == ExprIdent {
+		if id := strings.SplitN(ex.Ident, ".", 2)[0]; id != "" && !kept[id] {
+			// Labels are also valid references; their presence is represented in kept.
+			if !kept[ex.Ident] { return true }
+		}
 	}
 	for i := range ex.Args {
 		if exprReferencesMissingNode(&ex.Args[i], kept) {

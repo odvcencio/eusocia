@@ -130,6 +130,9 @@ func ParseMoneyUSD(input string) (Money, error) {
 		if err != nil {
 			return Money{}, fmt.Errorf("eusocia: parse money USD %q: %w", input, err)
 		}
+		if frac > (int64(^uint64(0)>>1))-micros {
+			return Money{}, fmt.Errorf("eusocia: parse money USD %q: amount out of range", input)
+		}
 		micros += frac
 	}
 	if negative {

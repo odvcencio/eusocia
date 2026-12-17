@@ -151,13 +151,18 @@ Completed runs record a run number, environment fingerprint, total duration, and
 
 ## CLI
 
-```bash
+```sh
 eusocia parse pipeline.eus
 eusocia check pipeline.eus
 eusocia fmt -w pipeline.eus
 eusocia explain pipeline.eus
 eusocia emit --target eusocia-ir-json pipeline.eus
-eusocia run pipeline.eus
+eusocia run --format json pipeline.eus
+eusocia backfill --param date --range 2025-01..2025-12 --step 1 pipeline.eus
+eusocia recover --resume
+eusocia serve --ui pipeline.eus
+eusocia run --remote-cache https://cache.example --remote-cache-readonly pipeline.eus
+eusocia cache serve --read-only
 eusocia runs --status running --pipeline release
 eusocia status <run-id>
 eusocia approve <run-id>
@@ -170,3 +175,4 @@ eusocia history --pipeline release
 eusocia sunset --reason "Migrated to v2" --replaced-by v2/release.eus old.eus
 eusocia adapters verify eusocia.adapters.lock
 ```
+

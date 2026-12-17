@@ -420,6 +420,10 @@ func parseCLIParamValue(raw string) (eusocia.Value, error) {
 		if err := dec.Decode(&v); err != nil {
 			return eusocia.Value{}, fmt.Errorf("parse JSON value: %w", err)
 		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			return eusocia.Value{}, fmt.Errorf("parse JSON value: unexpected trailing input")
+		}
 		return jsonAnyToEusValue(v)
 	}
 	return eusocia.Value{Kind: eusocia.ValueString, String: raw}, nil

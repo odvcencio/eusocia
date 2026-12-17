@@ -45,7 +45,10 @@ func preflightIR(ctx context.Context, root *eusocia.Region, rt eusocia.Runtime) 
 		return fmt.Errorf("local-shell: preflight: probe cell runtime: %w", err)
 	}
 	for _, n := range needsCell {
-		spec, requireMultiTenant := cellSpecAndTrustFromStaticNode(&n)
+		spec, requireMultiTenant, perr := cellSpecAndTrustFromStaticNode(&n)
+		if perr != nil {
+			return perr
+		}
 		if uint8(spec.MinimumTier) > caps.MaxTier {
 			if caps.UnavailableReason != "" {
 				return fmt.Errorf("local-shell: preflight: node %q requires isolation tier %d, runtime %q supports max tier %d (%s)", n.ID, spec.MinimumTier, caps.Backend, caps.MaxTier, caps.UnavailableReason)
@@ -62,12 +65,12 @@ func preflightIR(ctx context.Context, root *eusocia.Region, rt eusocia.Runtime) 
 	return nil
 }
 
-func cellSpecFromStaticNode(n *eusocia.Node) eusocia.CellSpec {
-	spec, _ := cellSpecAndTrustFromStaticNode(n)
-	return spec
+func cellSpecFromStaticNode(n *eusocia.Node) (eusocia.CellSpec, error) {
+	spec, _, err := cellSpecAndTrustFromStaticNode(n)
+	return spec, err
 }
 
-func cellSpecAndTrustFromStaticNode(n *eusocia.Node) (eusocia.CellSpec, bool) {
+func cellSpecAndTrustFromStaticNode(n *eusocia.Node) (eusocia.CellSpec, bool, error) {
 	var spec eusocia.CellSpec
 	requireMultiTenant := false
 	for _, a := range n.Config {
@@ -85,7 +88,11 @@ func cellSpecAndTrustFromStaticNode(n *eusocia.Node) (eusocia.CellSpec, bool) {
 		case "network":
 			spec.Network.Mode = lit.String
 		case "isolation":
-			spec.MinimumTier = parseCellTier(lit.String)
+			tier, terr := parseCellTier(lit.String)
+			if terr != nil {
+				return eusocia.CellSpec{}, false, terr
+			}
+			spec.MinimumTier = tier
 			if strings.EqualFold(strings.TrimSpace(lit.String), "multi_tenant") {
 				requireMultiTenant = true
 			}
@@ -105,17 +112,19 @@ func cellSpecAndTrustFromStaticNode(n *eusocia.Node) (eusocia.CellSpec, bool) {
 	if n.Controls.Timeout != nil {
 		spec.Limits.Timeout = *n.Controls.Timeout
 	}
-	return spec, requireMultiTenant
+	return spec, requireMultiTenant, nil
 }
 
-func parseCellTier(raw string) eusocia.CellTier {
+func parseCellTier(raw string) (eusocia.CellTier, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "workspace", "t0":
+		return eusocia.CellTierWorkspace, nil
 	case "hardened", "t1":
-		return eusocia.CellTierHardened
+		return eusocia.CellTierHardened, nil
 	case "vm", "dedicated_vm", "multi_tenant", "t2":
-		return eusocia.CellTierDedicatedVM
+		return eusocia.CellTierDedicatedVM, nil
 	default:
-		return eusocia.CellTierWorkspace
+		return 0, fmt.Errorf("local-shell: unknown isolation tier %q", raw)
 	}
 }
 
@@ -167,28 +176,68 @@ func (st *execState) destroyCells() {
 	}
 	st.activeCells = nil
 	st.mu.Unlock()
+	var firstErr error
 	for _, inst := range cells {
 		if inst != nil {
-			_ = inst.Destroy(context.Background())
+			if err := inst.Destroy(context.Background()); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
+	if firstErr != nil {
+		st.mu.Lock()
+		if st.cellTeardownErr == nil {
+			st.cellTeardownErr = firstErr
+		}
+		if st.firstErr == nil {
+			st.firstErr = fmt.Errorf("local-shell: cell destroy: %w", firstErr)
+		}
+		st.mu.Unlock()
+	}
+}
+
+func (st *execState) probeCells(ctx context.Context) (eusocia.CellCapabilities, error) {
+	st.mu.Lock()
+	if st.cellCaps != nil {
+		caps := *st.cellCaps
+		st.mu.Unlock()
+		return caps, nil
+	}
+	st.mu.Unlock()
+	caps, err := st.rt.Cells.Probe(ctx)
+	if err != nil {
+		return eusocia.CellCapabilities{}, err
+	}
+	st.mu.Lock()
+	if st.cellCaps == nil {
+		c := caps
+		st.cellCaps = &c
+	}
+	st.mu.Unlock()
+	return caps, nil
 }
 
 func execCellNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, preds []predSnapshot) nodeResult {
 	if ec.st == nil || ec.st.rt.Cells == nil {
 		return infraResult(fmt.Errorf("local-shell: node %q: no CellRuntime configured", node.ID))
 	}
-	spec := buildCellSpec(ec, node)
+	spec, requireMultiTenant, err := buildCellSpecAndTrust(ec, node)
+	if err != nil {
+		return infraResult(fmt.Errorf("local-shell: cell spec %q: %w", node.ID, err))
+	}
 	resolved, err := ec.st.rt.Cells.Resolve(attemptCtx, spec)
 	if err != nil {
 		return infraResult(fmt.Errorf("local-shell: cell resolve %q: %w", node.ID, err))
 	}
-	caps, err := ec.st.rt.Cells.Probe(attemptCtx)
+	caps, err := ec.st.probeCells(attemptCtx)
 	if err != nil {
 		return infraResult(fmt.Errorf("local-shell: cell probe %q: %w", node.ID, err))
 	}
 	if uint8(resolved.Spec.MinimumTier) > caps.MaxTier {
 		return infraResult(fmt.Errorf("local-shell: cell %q requires tier %d, max available %d", node.ID, resolved.Spec.MinimumTier, caps.MaxTier))
+	}
+	if (requireMultiTenant || (resolved.Spec.MinimumTier >= eusocia.CellTierDedicatedVM && caps.TrustBoundary != "")) && !caps.MultiTenantSafe {
+		return infraResult(fmt.Errorf("local-shell: cell %q requires multi_tenant_safe=true on runtime %q", node.ID, caps.Backend))
 	}
 
 	var wsDigest string
@@ -201,8 +250,7 @@ func execCellNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec 
 	}
 	ec.st.registerCell(node.ID, resolved.ImageDigest, inst)
 
-	shellCmd, argv, cmdErr := commandForNode(ec, node, modeShell)
-	if cmdErr != nil {
+	if !hasNodeAttr(node, "command") && !hasNodeAttr(node, "argv") {
 		// Scope-only cell/container wrapping child steps has no inline command.
 		return nodeResult{
 			status: statusOK,
@@ -213,13 +261,32 @@ func execCellNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec 
 			},
 		}
 	}
+	shellCmd, argv, cmdErr := commandForNode(ec, node, modeShell)
+	if cmdErr != nil {
+		return infraResult(cmdErr)
+	}
 	dir := workingDir(ec, node)
 	stdin := stdinForNode(ec, node, preds)
 	return execProcessInCell(attemptCtx, inst, node, shellCmd, argv, dir, envPairs, stdin)
 }
 
-func buildCellSpec(ec evalCtx, node *eusocia.Node) eusocia.CellSpec {
-	spec := cellSpecFromStaticNode(node)
+func hasNodeAttr(node *eusocia.Node, name string) bool {
+	if node == nil {
+		return false
+	}
+	for _, a := range node.Config {
+		if a.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCellSpecAndTrust(ec evalCtx, node *eusocia.Node) (eusocia.CellSpec, bool, error) {
+	spec, requireMultiTenant, err := cellSpecAndTrustFromStaticNode(node)
+	if err != nil {
+		return eusocia.CellSpec{}, false, err
+	}
 	if v, ok, err := ec.attrString(node, "image"); err == nil && ok {
 		spec.Image = v
 	}
@@ -233,9 +300,17 @@ func buildCellSpec(ec evalCtx, node *eusocia.Node) eusocia.CellSpec {
 		spec.Network.Mode = v
 	}
 	if v, ok, err := ec.attrString(node, "isolation"); err == nil && ok {
-		spec.MinimumTier = parseCellTier(v)
+		tier, terr := parseCellTier(v)
+		if terr != nil {
+			return eusocia.CellSpec{}, false, terr
+		}
+		spec.MinimumTier = tier
+		if strings.EqualFold(strings.TrimSpace(v), "multi_tenant") {
+			requireMultiTenant = true
+		}
 	}
 	if v, ok, err := ec.attr(node, "multi_tenant"); err == nil && ok && v.Kind == eusocia.ValueBool && v.Bool {
+		requireMultiTenant = true
 		if spec.MinimumTier < eusocia.CellTierDedicatedVM {
 			spec.MinimumTier = eusocia.CellTierDedicatedVM
 		}
@@ -297,7 +372,7 @@ func buildCellSpec(ec evalCtx, node *eusocia.Node) eusocia.CellSpec {
 			}
 		}
 	}
-	return spec
+	return spec, requireMultiTenant, nil
 }
 
 func execProcessInCell(ctx context.Context, inst eusocia.CellInstance, node *eusocia.Node, shellCmd string, argv []string, dir string, envPairs []string, stdin string) nodeResult {
@@ -343,7 +418,9 @@ func execProcessInCell(ctx context.Context, inst eusocia.CellInstance, node *eus
 		pr.status = statusOK
 	}
 	outputs := processOutputs(pr)
-	if snap, serr := inst.Snapshot(ctx); serr == nil && snap != "" {
+	if snap, serr := inst.Snapshot(ctx); serr != nil {
+		outputs["snapshot_error"] = strVal(serr.Error())
+	} else if snap != "" {
 		outputs["workspace_tree"] = strVal(snap)
 	}
 	res := nodeResult{status: pr.status, outputs: outputs}
