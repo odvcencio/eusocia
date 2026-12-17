@@ -27,29 +27,35 @@ type Environment struct {
 }
 
 type Step struct {
-	ID          string `json:"node"`
-	Kind        string `json:"kind"`
-	Wave        int    `json:"wave"`
-	Line        uint32 `json:"line,omitempty"`
-	Secret      string `json:"secret_handling,omitempty"`
-	Command     bool   `json:"command_redacted,omitempty"`
-	Environment bool   `json:"environment_redacted,omitempty"`
-	Message     bool   `json:"message_redacted,omitempty"`
-	Retries     uint32 `json:"retry_limit"`
+	ID          string   `json:"node"`
+	Kind        string   `json:"kind"`
+	Wave        int      `json:"wave"`
+	Line        uint32   `json:"line,omitempty"`
+	Deps        []string `json:"deps,omitempty"`
+	TimeoutMS   int64    `json:"timeout_ms,omitempty"`
+	Cacheable   bool     `json:"cacheable,omitempty"`
+	Secret      string   `json:"secret_handling,omitempty"`
+	Command     bool     `json:"command_redacted,omitempty"`
+	Environment bool     `json:"environment_redacted,omitempty"`
+	Message     bool     `json:"message_redacted,omitempty"`
+	Retries     uint32   `json:"retry_limit"`
 }
 
 type Run struct {
-	ID       string            `json:"run_id"`
-	Status   string            `json:"status"`
-	Started  string            `json:"started"`
-	Revision string            `json:"revision"`
-	Resumes  int               `json:"resumes"`
-	Node     string            `json:"node"`
-	Wait     string            `json:"wait,omitempty"`
-	Decision string            `json:"decision,omitempty"`
-	Cost     int64             `json:"cost_micros_usd"`
-	Estimate *int64            `json:"estimate_micros_usd,omitempty"`
-	Steps    map[string]Result `json:"steps"`
+	ID          string            `json:"run_id"`
+	Status      string            `json:"status"`
+	Started     string            `json:"started"`
+	Finished    string            `json:"finished,omitempty"`
+	Revision    string            `json:"revision"`
+	Resumes     int               `json:"resumes"`
+	Node        string            `json:"node"`
+	Wait        string            `json:"wait,omitempty"`
+	WaitUntil   string            `json:"wait_until,omitempty"`
+	Decision    string            `json:"decision,omitempty"`
+	Recoverable string            `json:"recoverable,omitempty"`
+	Cost        int64             `json:"cost_micros_usd"`
+	Estimate    *int64            `json:"estimate_micros_usd,omitempty"`
+	Steps       map[string]Result `json:"steps"`
 }
 
 type Result struct {
@@ -101,6 +107,11 @@ func (e Environment) Actions(r Run) []string {
 		return nil
 	}
 	switch r.Status {
+	case "running":
+		if r.Recoverable == "crashed_pid" {
+			return []string{"resume"}
+		}
+		return nil
 	case "waiting":
 		if r.Wait == "approve" && r.Decision == "" {
 			return []string{"approve", "reject"}

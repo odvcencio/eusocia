@@ -77,6 +77,7 @@ func NewRunner(ctx context.Context, name, dir, file string, ir *eusocia.IR, opts
 		e.LabelsHidden = true
 	}
 	declared := map[string]Step{}
+	rawDeps := map[string][]string{}
 	var collect func(eusocia.Region)
 	collect = func(region eusocia.Region) {
 		for _, n := range region.Nodes {
@@ -84,7 +85,10 @@ func NewRunner(ctx context.Context, name, dir, file string, ir *eusocia.IR, opts
 			if n.Kind.Dialect != "" && n.Kind.Dialect != "core" {
 				k = n.Kind.Dialect + "." + k
 			}
-			s := Step{ID: n.ID, Kind: k, Line: n.Origin.StartLine}
+			s := Step{ID: n.ID, Kind: k, Line: n.Origin.StartLine, Cacheable: n.Controls.Cache != nil}
+			if n.Controls.Timeout != nil && *n.Controls.Timeout > 0 {
+				s.TimeoutMS = n.Controls.Timeout.Milliseconds()
+			}
 			if compiler.NodeContainsSecret(&n) {
 				s.Secret = "reference"
 			}
@@ -106,11 +110,17 @@ func NewRunner(ctx context.Context, name, dir, file string, ir *eusocia.IR, opts
 			}
 			declared[n.ID] = s
 		}
+		for _, edge := range region.Edges {
+			if edge.From.Node != "" && edge.To.Node != "" && edge.From.Node != edge.To.Node {
+				rawDeps[edge.To.Node] = append(rawDeps[edge.To.Node], edge.From.Node)
+			}
+		}
 		for _, r := range region.Children {
 			collect(r)
 		}
 	}
 	collect(ir.Root)
+	rawOrder := make([]string, 0, len(declared))
 	for _, wave := range report.Waves {
 		for _, id := range wave.Nodes {
 			s := declared[id]
@@ -120,6 +130,36 @@ func NewRunner(ctx context.Context, name, dir, file string, ir *eusocia.IR, opts
 				aliases[id] = s.ID
 			}
 			e.Steps = append(e.Steps, s)
+			rawOrder = append(rawOrder, id)
+		}
+	}
+	for i, id := range rawOrder {
+		deps := rawDeps[id]
+		if len(deps) == 0 {
+			continue
+		}
+		seen := make(map[string]struct{}, len(deps))
+		out := make([]string, 0, len(deps))
+		for _, depID := range deps {
+			if _, ok := declared[depID]; !ok {
+				continue
+			}
+			pub := depID
+			if aliases != nil {
+				pub = aliases[depID]
+				if pub == "" {
+					pub = "dynamic-step"
+				}
+			}
+			if _, dup := seen[pub]; dup {
+				continue
+			}
+			seen[pub] = struct{}{}
+			out = append(out, pub)
+		}
+		if len(out) > 0 {
+			slices.Sort(out)
+			e.Steps[i].Deps = out
 		}
 	}
 	return &Runner{ctx: ctx, base: e, opts: opts, dir: dir, file: file, store: db, plan: plan, aliases: aliases}, nil
@@ -167,7 +207,7 @@ func (w *Runner) snapshot() (Environment, error) {
 		if filepath.Clean(path) != w.file {
 			continue
 		}
-		r := Run{ID: st.RunID, Status: st.Status, Started: st.StartedAt, Revision: st.UpdatedAt, Resumes: st.ResumeCount, Wait: st.WaitKind, Node: st.WaitingNodeID, Cost: st.TotalCostMicros, Steps: map[string]Result{}}
+		r := Run{ID: st.RunID, Status: st.Status, Started: st.StartedAt, Finished: st.FinishedAt, Revision: st.UpdatedAt, Resumes: st.ResumeCount, Wait: st.WaitKind, WaitUntil: st.WaitUntil, Node: st.WaitingNodeID, Cost: st.TotalCostMicros, Steps: map[string]Result{}}
 		if st.WaitSignal != "" {
 			r.Wait = "signal"
 			if _, ok := st.Signals[st.WaitSignal]; ok {
@@ -184,6 +224,28 @@ func (w *Runner) snapshot() (Environment, error) {
 			for _, d := range st.Approvals {
 				if !d.Approved {
 					r.Decision = "rejected"
+				}
+			}
+		}
+		if !st.CancelRequested {
+			switch st.Status {
+			case journal.StatusRunning:
+				if st.ActivePID > 0 && w.active != st.RunID && !journal.ProcessAlive(st.ActivePID) {
+					r.Recoverable = string(journal.ReasonCrashedPID)
+				}
+			case journal.StatusWaiting:
+				if !st.PauseRequested && st.WaitKind != "manual_pause" {
+					if st.WaitUntil != "" {
+						if wakeAt, perr := time.Parse(time.RFC3339Nano, st.WaitUntil); perr == nil && !wakeAt.After(time.Now().UTC()) {
+							r.Recoverable = string(journal.ReasonTimerDue)
+						}
+					}
+					if r.Recoverable == "" && st.WaitKind == "approve" && r.Decision != "" {
+						r.Recoverable = string(journal.ReasonApprovalDecide)
+					}
+					if r.Recoverable == "" && st.WaitSignal != "" && r.Decision == "signaled" {
+						r.Recoverable = string(journal.ReasonSignalReceived)
+					}
 				}
 			}
 		}

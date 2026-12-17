@@ -273,3 +273,153 @@ func TestRedactionBeforeTransport(t *testing.T) {
 		}
 	}
 }
+
+func TestStepDepsAndRedaction(t *testing.T) {
+	w, _ := fixture(t)
+	e := wait(t, w, "")
+	depsByID := map[string][]string{}
+	for _, s := range e.Steps {
+		depsByID[nodeName(s.ID)] = s.Deps
+	}
+	if !strings.Contains(strings.Join(depsByID["ship"], ","), "make") {
+		t.Fatalf("expected ship deps to contain make, got %v", depsByID["ship"])
+	}
+	if !strings.Contains(strings.Join(depsByID["publish"], ","), "ship") {
+		t.Fatalf("expected publish deps to contain ship, got %v", depsByID["publish"])
+	}
+
+	dir := t.TempDir()
+	src := []byte(`pipeline "CANARY_PIPELINE" {
+  exec "CANARY_FIRST" {
+   argv = ["echo", "CANARY_CMD_1"]
+  }
+  exec "CANARY_SECOND" {
+   after CANARY_FIRST
+   argv = ["echo", "CANARY_CMD_2"]
+   env = { CANARY_ENV = secret("CANARY_KEY") }
+  }
+ }`)
+	file := filepath.Join(dir, "CANARY_FILE.eus")
+	ir, ds, err := compile.Source(file, src, compile.Options{TargetName: local.TargetID})
+	if err != nil || eusocia.HasErrors(ds) {
+		t.Fatal(err, ds)
+	}
+	redacted, err := NewRunner(t.Context(), "local", dir, file, ir, local.LocalOptions{}, Visibility{HideLabels: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := wait(t, redacted, "")
+	if len(re.Steps) != 2 || len(re.Steps[1].Deps) != 1 || re.Steps[1].Deps[0] != "step-01" {
+		t.Fatalf("expected redacted deps [step-01], got %+v", re.Steps)
+	}
+	raw, _ := json.Marshal(re)
+	if strings.Contains(string(raw), "CANARY") {
+		t.Fatalf("canary leaked in Environment JSON: %s", raw)
+	}
+	h := handler(redacted, "127.0.0.1:8123", "/private/")
+	for _, path := range []string{"", "view", "webmcp.json", "mcp"} {
+		method := "GET"
+		if path == "mcp" {
+			method = "POST"
+		}
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_workflow","arguments":{"environment":"local"}}}`
+		req := httptest.NewRequest(method, "http://127.0.0.1:8123/private/"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || strings.Contains(rec.Body.String(), "CANARY") {
+			t.Fatalf("canary leaked on %s (code %d)", path, rec.Code)
+		}
+	}
+}
+
+func TestRecoverableCrashedRun(t *testing.T) {
+	w, path := fixture(t)
+	e := wait(t, w, "")
+	runID := "run-crashed-1"
+	runDir := filepath.Join(w.store.Root(), runID)
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	state, err := json.Marshal(map[string]any{
+		"run_id":             runID,
+		"pipeline_id":        e.Pipeline,
+		"source_path":        path,
+		"semantic_plan_hash": e.Plan,
+		"status":             "running",
+		"started_at":         now,
+		"updated_at":         now,
+		"active_pid":         999999,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "state.json"), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envs, err := w.Environments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := envs[0].Find(runID)
+	if !ok {
+		t.Fatalf("missing synthetic crashed run %s", runID)
+	}
+	if r.Recoverable != "crashed_pid" {
+		t.Fatalf("expected recoverable=crashed_pid, got %q", r.Recoverable)
+	}
+	actions := envs[0].Actions(r)
+	if len(actions) != 1 || actions[0] != "resume" {
+		t.Fatalf("expected [resume] action for crashed run, got %v", actions)
+	}
+	h := handler(w, "127.0.0.1:8123", "/private/")
+	req := httptest.NewRequest("GET", "http://127.0.0.1:8123/private/?run="+runID, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	html := rec.Body.String()
+	if rec.Code != 200 || !strings.Contains(html, "Worker exited") || !strings.Contains(html, "recoverable") {
+		t.Fatalf("expected recovery UI in response (code %d)", rec.Code)
+	}
+}
+
+func TestStrictCSPNoInlineStyles(t *testing.T) {
+	w, _ := fixture(t)
+	e := wait(t, w, "")
+	if err := w.Dispatch(Command{Action: "start", Environment: e.ID, Plan: e.Plan}); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, w, "waiting")
+	h := handler(w, "127.0.0.1:8123", "/private/")
+	for _, p := range []string{"/private/", "/private/view"} {
+		req := httptest.NewRequest("GET", "http://127.0.0.1:8123"+p, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		html := rec.Body.String()
+		if rec.Code != 200 {
+			t.Fatalf("unexpected status %d for %s", rec.Code, p)
+		}
+		if strings.Contains(html, "style=") {
+			t.Fatalf("CSP violation: inline style= found in %s", p)
+		}
+		for _, want := range []string{"progress-svg", "dag-edges", "wf-svg", "run-filter", "data-deps"} {
+			if !strings.Contains(html, want) {
+				t.Fatalf("missing %q in %s", want, p)
+			}
+		}
+		if p == "/private/" {
+			for _, want := range []string{"confirm-dialog", "theme-toggle", "sync-toggle"} {
+				if !strings.Contains(html, want) {
+					t.Fatalf("missing %q in full page %s", want, p)
+				}
+			}
+		}
+	}
+	jsBytes, err := os.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(jsBytes), ".style.") {
+		t.Fatal("CSP violation: .style. assignment found in static/app.js")
+	}
+}
