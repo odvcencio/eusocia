@@ -65,6 +65,22 @@ func badge(status string) m.Node {
 }
 
 func render(envs []Environment, env, id string, page bool) string {
+	e, r := selectEnvAndRun(envs, env, id)
+	var body m.Node
+	if e.Plan == "" {
+		if e.CompileError != "" {
+			body = box("empty", text("h1", e.Pipeline), box("notice", m.Text(e.CompileError)))
+		} else {
+			body = box("empty", text("h1", "Waiting for a runner"), text("p", "Connect the worker for this environment to load its workflow."))
+		}
+	} else {
+		body = dashboard(e, r, nil, false)
+	}
+	main := m.El("main", rail(envs, e, r, false), m.El("article", body))
+	return finishDocument(main, page, "", false)
+}
+
+func selectEnvAndRun(envs []Environment, env, id string) (Environment, Run) {
 	var e Environment
 	if len(envs) > 0 {
 		e = envs[0]
@@ -78,13 +94,10 @@ func render(envs []Environment, env, id string, page bool) string {
 	if !ok && len(e.Runs) > 0 {
 		r = e.Runs[0]
 	}
-	var body m.Node
-	if e.Plan == "" {
-		body = box("empty", text("h1", "Waiting for a runner"), text("p", "Connect the worker for this environment to load its workflow."))
-	} else {
-		body = dashboard(e, r)
-	}
-	main := m.El("main", rail(envs, e, r), m.El("article", body))
+	return e, r
+}
+
+func finishDocument(main m.Node, page bool, activeTab string, isControl bool) string {
 	if !page {
 		return m.RenderHTML(main)
 	}
@@ -94,11 +107,32 @@ func render(envs []Environment, env, id string, page bool) string {
 		box("modal-actions",
 			m.El("button", attrs("type", "button", "id", "confirm-cancel"), m.Text("Cancel")),
 			m.El("button", attrs("type", "button", "id", "confirm-ok", "class", "danger-btn"), m.Text("Confirm"))))
+	var nav m.Node
+	if isControl {
+		navLink := func(tabID, labelText string) m.Node {
+			cls := "nav-tab"
+			a := attrs("class", cls, "href", "?tab="+tabID)
+			if activeTab == tabID {
+				cls += " is-active"
+				a = attrs("class", cls, "href", "?tab="+tabID, "aria-current", "page")
+			}
+			return m.El("a", a, m.Text(labelText))
+		}
+		nav = m.El("nav", attrs("class", "center-nav", "aria-label", "Control center"),
+			navLink("overview", "Overview"),
+			navLink("workflows", "Workflows"),
+			navLink("dispatch", "Dispatch"))
+	}
+	brandLabel := "Run console"
+	if isControl {
+		brandLabel = "Control center"
+	}
 	header := m.El("header",
 		box("brand",
 			m.El("img", attrs("src", "static/mark.svg", "alt", "", "width", "28", "height", "28")),
 			text("strong", "Eusocia"),
-			m.El("span", attrs("class", "brand-sub"), m.Text("Run console"))),
+			m.El("span", attrs("class", "brand-sub"), m.Text(brandLabel))),
+		nav,
 		box("header-tools",
 			m.El("button", attrs("type", "button", "id", "sync-toggle", "class", "tool-btn", "data-state", "live", "title", "Pause or resume live refresh"),
 				m.El("i", attrs("class", "dot")),
@@ -106,8 +140,12 @@ func render(envs []Environment, env, id string, page bool) string {
 			m.El("button", attrs("type", "button", "id", "refresh-now", "class", "tool-btn", "title", "Refresh now (R)"), m.Text("Refresh")),
 			m.El("button", attrs("type", "button", "id", "theme-toggle", "class", "tool-btn", "aria-pressed", "false", "title", "Toggle light or dark theme"), m.Text("Light")),
 			m.El("a", attrs("class", "mcp-link", "href", "webmcp.json", "target", "_blank", "rel", "noreferrer"), m.Text("WebMCP ↗"))))
+	pageTitle := "Run console · Eusocia"
+	if isControl {
+		pageTitle = "Control center · Eusocia"
+	}
 	return "<!doctype html>" + m.RenderHTML(m.El("html", attrs("lang", "en"),
-		m.El("head", m.El("meta", attrs("charset", "utf-8")), m.El("meta", attrs("name", "viewport", "content", "width=device-width,initial-scale=1")), text("title", "Run console · Eusocia"),
+		m.El("head", m.El("meta", attrs("charset", "utf-8")), m.El("meta", attrs("name", "viewport", "content", "width=device-width,initial-scale=1")), text("title", pageTitle),
 			m.El("link", attrs("rel", "icon", "href", "static/mark.svg")), m.El("link", attrs("rel", "stylesheet", "href", "static/app.css")), m.El("script", attrs("defer", "", "src", "static/app.js"))),
 		m.El("body", header, main, m.El("div", attrs("id", "error", "role", "alert")), dialog)))
 }
@@ -127,23 +165,45 @@ func runFilterGroup(status string) string {
 	}
 }
 
-func rail(envs []Environment, e Environment, r Run) m.Node {
-	nav := []m.Node{m.El("p", attrs("class", "rail-label"), m.Text("Environments"))}
+func rail(envs []Environment, e Environment, r Run, isControl bool) m.Node {
+	envHeading := "Environments"
+	tabPrefix := ""
+	if isControl {
+		envHeading = "Workflows"
+		tabPrefix = "tab=workflows&"
+	}
+	var nav []m.Node
+	if isControl {
+		nav = append(nav,
+			box("rail-head",
+				m.El("p", attrs("class", "rail-label"), m.Text(envHeading)),
+				box("rail-tools",
+					m.El("button", attrs("type", "button", "class", "ghost-btn rail-btn", "id", "rescan-btn", "title", "Rescan workspace workflows"), m.Text("Rescan")),
+					m.El("a", attrs("class", "ghost-btn rail-btn", "href", "?tab=dispatch"), m.Text("+ New")))))
+	} else {
+		nav = append(nav, m.El("p", attrs("class", "rail-label"), m.Text(envHeading)))
+	}
 	for _, v := range envs {
 		class := "machine"
 		if v.ID == e.ID {
 			class += " current"
 		}
 		state := "Offline"
-		if v.Online {
+		if v.CompileError != "" {
+			state = "Error"
+			class += " drained"
+		} else if v.Online {
 			class += " live"
 			state = "Online"
+			if len(v.Steps) > 0 && isControl {
+				state = fmt.Sprintf("%d steps", len(v.Steps))
+			}
 		}
 		if v.Drained {
 			state = "Drained"
 			class += " drained"
 		}
-		nav = append(nav, m.El("a", attrs("class", class, "href", "?env="+url.QueryEscape(v.ID)), m.El("i"), text("b", v.ID), text("span", state)))
+		nav = append(nav, m.El("a", attrs("class", class, "href", "?"+tabPrefix+"env="+url.QueryEscape(v.ID), "title", v.ID), m.El("i"), text("b", v.ID), text("span", state)))
 	}
 	nav = append(nav,
 		box("rail-head",
@@ -172,7 +232,7 @@ func rail(envs []Environment, e Environment, r Run) m.Node {
 			meta += " · recoverable"
 		}
 		list = append(list, m.El("a",
-			attrs("class", class, "href", "?env="+url.QueryEscape(e.ID)+"&run="+url.QueryEscape(item.ID), "title", item.ID, "data-status", runFilterGroup(item.Status)),
+			attrs("class", class, "href", "?"+tabPrefix+"env="+url.QueryEscape(e.ID)+"&run="+url.QueryEscape(item.ID), "title", item.ID, "data-status", runFilterGroup(item.Status)),
 			text("code", tail(item.ID)),
 			badge(item.Status),
 			m.El("span", attrs("class", "recent-meta"), m.Text(meta)),
@@ -259,7 +319,7 @@ func progressBar(e Environment, r Run) m.Node {
 		m.El("svg", attrs("class", "progress-svg", "viewBox", "0 0 100 6", "preserveAspectRatio", "none", "role", "img", "aria-label", summaryText), m.Fragment(rects...)))
 }
 
-func dashboard(e Environment, r Run) m.Node {
+func dashboard(e Environment, r Run, events []EventSummary, isControl bool) m.Node {
 	location := "This machine"
 	if e.Remote {
 		location = "Remote worker"
@@ -284,6 +344,9 @@ func dashboard(e Environment, r Run) m.Node {
 	var actions, alerts []m.Node
 	if r.ID != "" {
 		actions = append(actions, m.El("button", attrs("type", "button", "data-action", "get_run", "data-environment", e.ID, "data-run_id", r.ID), m.Text("Download report")))
+	}
+	if isControl && len(e.Params) > 0 {
+		actions = append(actions, m.El("a", attrs("class", "link-btn", "href", "?tab=dispatch&workflow="+url.QueryEscape(e.ID)), m.Text("Dispatch with params")))
 	}
 	if e.CanStart() {
 		actions = append(actions, button("start", e, Run{}))
@@ -358,12 +421,16 @@ func dashboard(e Environment, r Run) m.Node {
 		label("Source SHA-256"),
 		box("id-line", text("code", e.Source), copyButton(e.Source, "Copy source SHA-256")),
 		m.El("p", attrs("class", "shortcuts-hint"), m.Text("Shortcuts: R refresh · / filter runs · Esc clear focus")))
+	var extraPanels []m.Node
+	if isControl && r.ID != "" {
+		extraPanels = append(extraPanels, eventsPanel(events))
+	}
 	return box("workspace",
 		box("context", text("b", e.ID), text("span", location), button(manage, e, Run{})),
 		box("heading",
 			box("identity", box("headline", text("h1", e.Pipeline), badge(state)), box("id-line", text("code", detail), copyButton(copyTarget, "Copy identifier"))),
 			box("actions", actions...)),
-		m.Fragment(alerts...), metrics, progressBar(e, r), privacy(e), graph(e, r), steps(e, r), identityDetails)
+		m.Fragment(alerts...), metrics, progressBar(e, r), privacy(e), graph(e, r), steps(e, r), m.Fragment(extraPanels...), identityDetails)
 }
 
 func metric(name, value string) m.Node { return box("stat", label(name), text("strong", value)) }

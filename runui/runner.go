@@ -69,12 +69,61 @@ func NewRunner(ctx context.Context, name, dir, file string, ir *eusocia.IR, opts
 		return nil, err
 	}
 	opts.SourcePath = file
-	e := Environment{ID: name, Pipeline: report.Pipeline, Plan: plan.SemanticHash(), Source: ir.Metadata.SourceDigest, Online: true}
+	e, aliases := projectIR(name, ir, report, opts, visibility)
+	return &Runner{ctx: ctx, base: e, opts: opts, dir: dir, file: file, store: db, plan: plan, aliases: aliases}, nil
+}
+
+func formatParamDefault(v *eusocia.Value) string {
+	if v == nil {
+		return ""
+	}
+	switch v.Kind {
+	case eusocia.ValueBool:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	case eusocia.ValueInt:
+		return fmt.Sprint(v.Int)
+	case eusocia.ValueDecimal:
+		return v.Decimal
+	case eusocia.ValueString:
+		return v.String
+	case eusocia.ValueDuration:
+		return v.Duration.String()
+	case eusocia.ValuePath:
+		return v.Path
+	case eusocia.ValueBytes:
+		return fmt.Sprint(v.Bytes)
+	default:
+		if raw, err := json.Marshal(v); err == nil {
+			return string(raw)
+		}
+		return ""
+	}
+}
+
+func projectIR(name string, ir *eusocia.IR, report explain.Report, opts local.LocalOptions, visibility Visibility) (Environment, map[string]string) {
+	e := Environment{ID: name, Pipeline: report.Pipeline, Plan: report.SemanticHash, Source: ir.Metadata.SourceDigest, Online: true}
 	var aliases map[string]string
 	if visibility.HideLabels {
 		aliases = map[string]string{}
 		e.Pipeline = "Private workflow"
 		e.LabelsHidden = true
+	} else if len(ir.Inputs) > 0 {
+		e.Params = make([]ParamSpec, 0, len(ir.Inputs))
+		for _, in := range ir.Inputs {
+			typ := string(in.Type.Kind)
+			if typ == "" {
+				typ = "string"
+			}
+			e.Params = append(e.Params, ParamSpec{
+				Name:     in.Name,
+				Type:     typ,
+				Default:  formatParamDefault(in.Default),
+				Required: in.Default == nil,
+			})
+		}
 	}
 	declared := map[string]Step{}
 	rawDeps := map[string][]string{}
@@ -162,17 +211,21 @@ func NewRunner(ctx context.Context, name, dir, file string, ir *eusocia.IR, opts
 			e.Steps[i].Deps = out
 		}
 	}
-	return &Runner{ctx: ctx, base: e, opts: opts, dir: dir, file: file, store: db, plan: plan, aliases: aliases}, nil
+	return e, aliases
 }
 
-func (w *Runner) publicNode(id string) string {
-	if id == "" || w.aliases == nil {
+func aliasOrPublic(id string, aliases map[string]string) string {
+	if id == "" || aliases == nil {
 		return id
 	}
-	if name := w.aliases[id]; name != "" {
+	if name := aliases[id]; name != "" {
 		return name
 	}
 	return "dynamic-step"
+}
+
+func (w *Runner) publicNode(id string) string {
+	return aliasOrPublic(id, w.aliases)
 }
 
 func (w *Runner) Environments() ([]Environment, error) {
@@ -207,60 +260,7 @@ func (w *Runner) snapshot() (Environment, error) {
 		if filepath.Clean(path) != w.file {
 			continue
 		}
-		r := Run{ID: st.RunID, Status: st.Status, Started: st.StartedAt, Finished: st.FinishedAt, Revision: st.UpdatedAt, Resumes: st.ResumeCount, Wait: st.WaitKind, WaitUntil: st.WaitUntil, Node: st.WaitingNodeID, Cost: st.TotalCostMicros, Steps: map[string]Result{}}
-		if st.WaitSignal != "" {
-			r.Wait = "signal"
-			if _, ok := st.Signals[st.WaitSignal]; ok {
-				r.Decision = "signaled"
-			}
-		}
-		if d, ok := st.Approvals[r.Node]; ok {
-			r.Decision = "rejected"
-			if d.Approved {
-				r.Decision = "approved"
-			}
-		}
-		if st.Status == journal.StatusDomainFailed {
-			for _, d := range st.Approvals {
-				if !d.Approved {
-					r.Decision = "rejected"
-				}
-			}
-		}
-		if !st.CancelRequested {
-			switch st.Status {
-			case journal.StatusRunning:
-				if st.ActivePID > 0 && w.active != st.RunID && !journal.ProcessAlive(st.ActivePID) {
-					r.Recoverable = string(journal.ReasonCrashedPID)
-				}
-			case journal.StatusWaiting:
-				if !st.PauseRequested && st.WaitKind != "manual_pause" {
-					if st.WaitUntil != "" {
-						if wakeAt, perr := time.Parse(time.RFC3339Nano, st.WaitUntil); perr == nil && !wakeAt.After(time.Now().UTC()) {
-							r.Recoverable = string(journal.ReasonTimerDue)
-						}
-					}
-					if r.Recoverable == "" && st.WaitKind == "approve" && r.Decision != "" {
-						r.Recoverable = string(journal.ReasonApprovalDecide)
-					}
-					if r.Recoverable == "" && st.WaitSignal != "" && r.Decision == "signaled" {
-						r.Recoverable = string(journal.ReasonSignalReceived)
-					}
-				}
-			}
-		}
-		for id, node := range st.Completed {
-			r.Steps[w.publicNode(id)] = result(node.Step, node.Status)
-		}
-		if w.latest.RunID == r.ID && w.latest.Status == r.Status && w.latest.Diagnostic != nil {
-			for _, s := range w.latest.Diagnostic.Steps {
-				id := w.publicNode(s.NodeID)
-				if _, ok := r.Steps[id]; !ok {
-					r.Steps[id] = result(s, s.Status)
-				}
-			}
-		}
-		r.Node = w.publicNode(r.Node)
+		r := runFromState(st, st.RunID == w.active, w.latest, w.aliases, time.Now().UTC())
 		e.Runs = append(e.Runs, r)
 	}
 	slices.SortFunc(e.Runs, func(a, b Run) int { return strings.Compare(b.Started, a.Started) })
@@ -268,6 +268,64 @@ func (w *Runner) snapshot() (Environment, error) {
 		e.Runs = e.Runs[:40]
 	}
 	return e, nil
+}
+
+func runFromState(st journal.RunState, isActive bool, latest eusocia.Receipt, aliases map[string]string, now time.Time) Run {
+	r := Run{ID: st.RunID, Status: st.Status, Started: st.StartedAt, Finished: st.FinishedAt, Revision: st.UpdatedAt, Resumes: st.ResumeCount, Wait: st.WaitKind, WaitUntil: st.WaitUntil, Node: st.WaitingNodeID, Cost: st.TotalCostMicros, Steps: map[string]Result{}}
+	if st.WaitSignal != "" {
+		r.Wait = "signal"
+		if _, ok := st.Signals[st.WaitSignal]; ok {
+			r.Decision = "signaled"
+		}
+	}
+	if d, ok := st.Approvals[r.Node]; ok {
+		r.Decision = "rejected"
+		if d.Approved {
+			r.Decision = "approved"
+		}
+	}
+	if st.Status == journal.StatusDomainFailed {
+		for _, d := range st.Approvals {
+			if !d.Approved {
+				r.Decision = "rejected"
+			}
+		}
+	}
+	if !st.CancelRequested {
+		switch st.Status {
+		case journal.StatusRunning:
+			if st.ActivePID > 0 && !isActive && !journal.ProcessAlive(st.ActivePID) {
+				r.Recoverable = string(journal.ReasonCrashedPID)
+			}
+		case journal.StatusWaiting:
+			if !st.PauseRequested && st.WaitKind != "manual_pause" {
+				if st.WaitUntil != "" {
+					if wakeAt, perr := time.Parse(time.RFC3339Nano, st.WaitUntil); perr == nil && !wakeAt.After(now) {
+						r.Recoverable = string(journal.ReasonTimerDue)
+					}
+				}
+				if r.Recoverable == "" && st.WaitKind == "approve" && r.Decision != "" {
+					r.Recoverable = string(journal.ReasonApprovalDecide)
+				}
+				if r.Recoverable == "" && st.WaitSignal != "" && r.Decision == "signaled" {
+					r.Recoverable = string(journal.ReasonSignalReceived)
+				}
+			}
+		}
+	}
+	for id, node := range st.Completed {
+		r.Steps[aliasOrPublic(id, aliases)] = result(node.Step, node.Status)
+	}
+	if latest.RunID == r.ID && latest.Status == r.Status && latest.Diagnostic != nil {
+		for _, s := range latest.Diagnostic.Steps {
+			id := aliasOrPublic(s.NodeID, aliases)
+			if _, ok := r.Steps[id]; !ok {
+				r.Steps[id] = result(s, s.Status)
+			}
+		}
+	}
+	r.Node = aliasOrPublic(r.Node, aliases)
+	return r
 }
 
 func result(s eusocia.StepDiagnostic, status string) Result {

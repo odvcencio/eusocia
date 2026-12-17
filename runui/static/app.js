@@ -7,6 +7,10 @@ let submitting = false;
 let selectedNode = '';
 let activeFilter = 'all';
 let syncPaused = false;
+let ledgerSearch = '';
+let ledgerPipeline = '';
+let ledgerStatus = 'all';
+let dispatchMode = 'workspace';
 
 function showError(message) {
   errorBox.textContent = message;
@@ -159,12 +163,270 @@ function applyFilter() {
   if (empty) empty.hidden = visible > 0;
 }
 
+function applyLedgerFilter() {
+  const searchInput = document.querySelector('#ledger-search');
+  if (searchInput && searchInput.value !== ledgerSearch) searchInput.value = ledgerSearch;
+  const pipeSelect = document.querySelector('#ledger-pipeline');
+  if (pipeSelect) {
+    const hasOpt = [...pipeSelect.options].some(o => o.value === ledgerPipeline);
+    pipeSelect.value = hasOpt ? ledgerPipeline : '';
+  }
+  const tabs = document.querySelectorAll('.ledger-tab[data-status]');
+  for (const tab of tabs) {
+    const active = tab.dataset.status === ledgerStatus;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+  }
+  const q = ledgerSearch.trim().toLowerCase();
+  const rows = [...document.querySelectorAll('.ledger-row')];
+  let visible = 0;
+  for (const row of rows) {
+    const matchStatus =
+      ledgerStatus === 'all' ||
+      (ledgerStatus === 'recoverable' ? row.dataset.recoverable === 'yes' : row.dataset.status === ledgerStatus);
+    const matchPipe = !ledgerPipeline || row.dataset.pipeline === ledgerPipeline;
+    const matchQuery = !q || (row.dataset.search || '').includes(q);
+    const show = matchStatus && matchPipe && matchQuery;
+    row.hidden = !show;
+    if (show) visible++;
+  }
+  const empty = document.querySelector('.ledger-empty');
+  if (empty) empty.hidden = visible > 0 || rows.length === 0;
+}
+
+function syncDispatchMode() {
+  const wsPanel = document.querySelector('#panel-workspace');
+  const srcPanel = document.querySelector('#panel-source');
+  const modeTabs = document.querySelectorAll('.mode-tab[data-mode]');
+  if (!wsPanel || !srcPanel) return;
+  wsPanel.hidden = dispatchMode !== 'workspace';
+  srcPanel.hidden = dispatchMode !== 'source';
+  for (const tab of modeTabs) {
+    const active = tab.dataset.mode === dispatchMode;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+  }
+  if (dispatchMode === 'workspace') {
+    populateWorkflowParams();
+  } else {
+    const hint = document.querySelector('#dispatch-node-hint');
+    if (hint) hint.textContent = 'All steps (optional comma-separated node names)';
+  }
+}
+
+function populateWorkflowParams() {
+  const sel = document.querySelector('#dispatch-workflow');
+  const container = document.querySelector('#dispatch-params');
+  const hint = document.querySelector('#dispatch-node-hint');
+  if (!sel || !container) return;
+  const opt = sel.selectedOptions?.[0];
+  container.textContent = '';
+  let params = [];
+  let nodes = [];
+  try {
+    const parsed = JSON.parse(opt?.dataset?.params || '[]');
+    if (Array.isArray(parsed)) params = parsed;
+  } catch {}
+  try {
+    const parsed = JSON.parse(opt?.dataset?.nodes || '[]');
+    if (Array.isArray(parsed)) nodes = parsed;
+  } catch {}
+  if (hint) {
+    hint.textContent = nodes.length ? 'Available: ' + nodes.join(', ') : 'All steps (optional comma-separated node names)';
+  }
+  if (!params.length) {
+    const p = document.createElement('p');
+    p.className = 'field-hint';
+    p.textContent = 'No parameters declared on this workflow.';
+    container.append(p);
+    return;
+  }
+  for (const p of params) {
+    const wrap = document.createElement('div');
+    wrap.className = 'field';
+    const lbl = document.createElement('label');
+    lbl.className = 'field-label';
+    lbl.htmlFor = 'param-' + p.name;
+    lbl.textContent = `${p.name} (${p.type})`;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'param-' + p.name;
+    input.className = 'text-input dispatch-param-input';
+    input.dataset.param = p.name;
+    input.value = p.default || '';
+    input.placeholder = p.required ? `Required (${p.type})` : (p.default || '');
+    wrap.append(lbl, input);
+    container.append(wrap);
+  }
+}
+
+const STARTER_TEMPLATES = {
+  basic: `pipeline "quickcheck" {
+  exec "lint" {
+    argv = ["echo", "lint clean"]
+  }
+
+  exec "build" {
+    after lint
+    argv = ["echo", "build ok"]
+  }
+}`,
+  approval: `pipeline "deploy" {
+  exec "test" {
+    argv = ["echo", "tests passed"]
+  }
+
+  exec "package" {
+    argv = ["echo", "packaged artifact"]
+  }
+
+  approve "gate" {
+    after test, package
+    message = "Approve promotion to release?"
+  }
+
+  exec "promote" {
+    after gate
+    argv = ["echo", "promoted"]
+  }
+}`,
+  params: `param target: string = "staging"
+param dry_run: bool = true
+
+pipeline "deploy_target" {
+  exec "announce" {
+    argv = ["echo", "target", target, "dry_run", dry_run]
+  }
+}`
+};
+
+function collectDispatchPayload() {
+  const params = {};
+  if (dispatchMode === 'workspace') {
+    for (const input of document.querySelectorAll('.dispatch-param-input[data-param]')) {
+      if (input.value.trim() !== '') params[input.dataset.param] = input.value;
+    }
+  }
+  const splitList = val => val.split(',').map(v => v.trim()).filter(Boolean);
+  return {
+    mode: dispatchMode,
+    environment: document.querySelector('#dispatch-workflow')?.value || '',
+    source: document.querySelector('#dispatch-source')?.value || '',
+    save_as: document.querySelector('#dispatch-save-as')?.value.trim() || '',
+    params,
+    from_nodes: splitList(document.querySelector('#dispatch-from')?.value || ''),
+    target_nodes: splitList(document.querySelector('#dispatch-target')?.value || ''),
+    no_cache: Boolean(document.querySelector('#dispatch-nocache')?.checked)
+  };
+}
+
+function renderDispatchPreview(res) {
+  const box = document.querySelector('#dispatch-preview');
+  if (!box) return;
+  box.textContent = '';
+
+  const summary = document.createElement('div');
+  summary.className = 'preview-summary';
+  const badge = document.createElement('span');
+  badge.className = 'badge ' + (res.ok ? 'ok' : 'domain_failed');
+  const dot = document.createElement('i');
+  badge.append(dot, document.createTextNode(res.ok ? 'Valid plan' : 'Invalid'));
+  summary.append(badge);
+
+  if (res.plan_hash) {
+    const meta = document.createElement('code');
+    meta.textContent = `${res.pipeline || 'pipeline'} · ${res.wave_count || 0} waves · ${res.step_count || 0} steps · ${res.plan_hash.slice(0, 12)}`;
+    summary.append(meta);
+  }
+  box.append(summary);
+
+  if (res.error) {
+    const errP = document.createElement('p');
+    errP.className = 'notice';
+    errP.textContent = res.error;
+    box.append(errP);
+  }
+  if (Array.isArray(res.diagnostics) && res.diagnostics.length) {
+    const list = document.createElement('div');
+    list.className = 'diag-list';
+    for (const d of res.diagnostics) {
+      const item = document.createElement('div');
+      item.className = 'diag-item';
+      const code = document.createElement('div');
+      code.className = 'diag-code';
+      code.textContent = `${d.code || 'DIAG'} · line ${d.line || 0}:${d.col || 0} · ${d.severity || 'error'}`;
+      const msg = document.createElement('div');
+      msg.className = 'diag-msg';
+      msg.textContent = d.message || '';
+      item.append(code, msg);
+      if (d.hint) {
+        const hint = document.createElement('div');
+        hint.className = 'diag-hint';
+        hint.textContent = 'Hint: ' + d.hint;
+        item.append(hint);
+      }
+      list.append(item);
+    }
+    box.append(list);
+  }
+  if (Array.isArray(res.waves) && res.waves.length) {
+    const hint = document.querySelector('#dispatch-node-hint');
+    if (hint) hint.textContent = 'Available: ' + res.waves.flat().join(', ');
+    const wavesWrap = document.createElement('div');
+    wavesWrap.className = 'preview-waves';
+    res.waves.forEach((nodes, idx) => {
+      const wave = document.createElement('div');
+      wave.className = 'preview-wave';
+      const title = document.createElement('div');
+      title.className = 'preview-wave-title';
+      title.textContent = `Wave ${String(idx + 1).padStart(2, '0')}`;
+      const row = document.createElement('div');
+      row.className = 'preview-nodes';
+      for (const n of nodes) {
+        const pill = document.createElement('span');
+        pill.className = 'preview-node';
+        pill.textContent = n;
+        row.append(pill);
+      }
+      wave.append(title, row);
+      wavesWrap.append(wave);
+    });
+    box.append(wavesWrap);
+  }
+}
+
+async function runCheckPlan() {
+  const res = await fetch('api/check', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(collectDispatchPayload())
+  });
+  const data = await res.json();
+  renderDispatchPreview(data);
+  return data;
+}
+
+async function runLaunchPlan() {
+  const payload = collectDispatchPayload();
+  const res = await fetch('api/dispatch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Dispatch failed');
+  const nextURL = `?tab=workflows&env=${encodeURIComponent(data.environment)}&run=${encodeURIComponent(data.run_id)}`;
+  location.assign(nextURL);
+}
+
 function syncAll() {
   syncThemeButton();
   updateSyncState();
   drawEdges();
   applySelection();
   applyFilter();
+  applyLedgerFilter();
+  syncDispatchMode();
   requestAnimationFrame(() => {
     drawEdges();
     applySelection();
@@ -172,7 +434,8 @@ function syncAll() {
 }
 
 async function refresh(force = false) {
-  if (refreshing || submitting || (!force && (document.hidden || syncPaused))) return;
+  const currentTab = document.querySelector('main')?.dataset?.tab;
+  if (refreshing || submitting || (!force && (document.hidden || syncPaused || currentTab === 'dispatch'))) return;
   refreshing = true;
   try {
     const result = await fetch('view' + location.search);
@@ -184,15 +447,27 @@ async function refresh(force = false) {
     if (view === previous) return;
     const next = new DOMParser().parseFromString(view, 'text/html').querySelector('main');
     const old = document.querySelector('main');
-    const focus = document.activeElement?.dataset?.action;
-    const scroll = ['.canvas','.list'].map(k => [k,old.querySelector(k)?.scrollLeft,old.querySelector(k)?.scrollTop]);
+    const active = document.activeElement;
+    const focusAction = active?.dataset?.action;
+    const focusID = active?.id;
+    const selStart = typeof active?.selectionStart === 'number' ? active.selectionStart : null;
+    const scroll = ['.canvas','.list','.table-scroll'].map(k => [k,old.querySelector(k)?.scrollLeft,old.querySelector(k)?.scrollTop]);
     for (const opened of old.querySelectorAll("details[open]")) {
       const match = next.querySelector("details[data-key='" + CSS.escape(opened.dataset.key || "") + "']");
       if (match) match.open = true;
     }
     old.replaceWith(next);
     for (const [selector,x,y] of scroll) next.querySelector(selector)?.scrollTo(x||0,y||0);
-    if (focus) next.querySelector('[data-action="'+CSS.escape(focus)+'"]')?.focus({preventScroll:true});
+    if (focusAction) next.querySelector('[data-action="'+CSS.escape(focusAction)+'"]')?.focus({preventScroll:true});
+    else if (focusID) {
+      const restored = next.querySelector('#' + CSS.escape(focusID));
+      if (restored) {
+        restored.focus({preventScroll:true});
+        if (selStart !== null && typeof restored.setSelectionRange === 'function') {
+          try { restored.setSelectionRange(selStart, selStart); } catch {}
+        }
+      }
+    }
     previous = view;
     syncAll();
   } catch {
@@ -273,6 +548,53 @@ document.addEventListener('click', async ev => {
     activeFilter = filterTab.dataset.filter;
     applyFilter();
   }
+  const ledgerTab = target.closest?.('.ledger-tab[data-status]');
+  if (ledgerTab) {
+    ledgerStatus = ledgerTab.dataset.status;
+    applyLedgerFilter();
+  }
+  const modeTab = target.closest?.('.mode-tab[data-mode]');
+  if (modeTab) {
+    dispatchMode = modeTab.dataset.mode;
+    syncDispatchMode();
+  }
+  if (target.closest?.('#rescan-btn')) {
+    submitting = true;
+    try {
+      const res = await fetch('api/rescan', {method:'POST'});
+      if (!res.ok) throw new Error('Rescan failed');
+      errorBox.textContent = '';
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      submitting = false;
+      await refresh(true);
+    }
+    return;
+  }
+  if (target.closest?.('#btn-check-plan')) {
+    try {
+      await runCheckPlan();
+      errorBox.textContent = '';
+    } catch (err) {
+      showError(err.message);
+    }
+    return;
+  }
+  if (target.closest?.('#btn-dispatch-run')) {
+    const btn = target.closest('#btn-dispatch-run');
+    if (submitting) return;
+    submitting = true;
+    btn.disabled = true;
+    try {
+      await runLaunchPlan();
+    } catch (err) {
+      showError(err.message);
+      submitting = false;
+      btn.disabled = false;
+    }
+    return;
+  }
   if (target.closest?.('#theme-toggle')) {
     const light = document.documentElement.dataset.theme !== 'light';
     if (light) document.documentElement.dataset.theme = 'light';
@@ -318,13 +640,38 @@ document.addEventListener('click', async ev => {
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     }
-    if (action === 'start') history.replaceState(null,'','?env='+encodeURIComponent(args.environment));
+    if (action === 'start') history.replaceState(null,'','?tab=workflows&env='+encodeURIComponent(args.environment));
     errorBox.textContent = '';
   } catch(err) {showError(err.message);}
   finally {
     submitting = false;
     button.disabled = false;
     await refresh(true);
+  }
+});
+
+document.addEventListener('input', ev => {
+  if (ev.target?.id === 'ledger-search') {
+    ledgerSearch = ev.target.value;
+    applyLedgerFilter();
+  }
+});
+
+document.addEventListener('change', ev => {
+  if (ev.target?.id === 'ledger-pipeline') {
+    ledgerPipeline = ev.target.value;
+    applyLedgerFilter();
+  }
+  if (ev.target?.id === 'dispatch-workflow') {
+    populateWorkflowParams();
+  }
+  if (ev.target?.id === 'dispatch-template') {
+    const tpl = STARTER_TEMPLATES[ev.target.value];
+    const editor = document.querySelector('#dispatch-source');
+    if (tpl && editor) {
+      editor.value = tpl;
+      runCheckPlan().catch(() => {});
+    }
   }
 });
 

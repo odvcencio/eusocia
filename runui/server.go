@@ -137,6 +137,56 @@ func (s Surface) catalog(b Backend) []webmcp.Tool[struct{}] {
 			},
 		})
 	}
+	if cb, ok := b.(ControlBackend); ok {
+		tools = append(tools,
+			webmcp.Tool[struct{}]{
+				Name:        "get_overview",
+				Description: "Read fleet-wide run metrics, active attention items, pipeline summaries, and recent runs across all workflows.",
+				Annotations: wire.Annotations{ReadOnlyHint: true, IdempotentHint: true},
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+				Execute: func(_ context.Context, _ struct{}, raw json.RawMessage) (any, error) {
+					return cb.Overview()
+				},
+			},
+			webmcp.Tool[struct{}]{
+				Name:        "list_workflows",
+				Description: "List discovered workspace workflows, parameters, and compilation health.",
+				Annotations: wire.Annotations{ReadOnlyHint: true, IdempotentHint: true},
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+				Execute: func(_ context.Context, _ struct{}, raw json.RawMessage) (any, error) {
+					wfs, err := cb.Workflows()
+					if err != nil {
+						return nil, err
+					}
+					return map[string]any{"workflows": wfs}, nil
+				},
+			},
+			webmcp.Tool[struct{}]{
+				Name:        "get_run_events",
+				Description: "Read the allowlisted durable execution journal timeline for one run.",
+				Annotations: wire.Annotations{ReadOnlyHint: true, IdempotentHint: true},
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"properties":           map[string]any{"run_id": map[string]string{"type": "string"}},
+					"required":             []string{"run_id"},
+					"additionalProperties": false,
+				},
+				Execute: func(_ context.Context, _ struct{}, raw json.RawMessage) (any, error) {
+					var args struct {
+						RunID string `json:"run_id"`
+					}
+					if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.RunID) == "" {
+						return nil, errors.New("run_id is required")
+					}
+					events, err := cb.RunEvents(args.RunID)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]any{"run_id": args.RunID, "events": events}, nil
+				},
+			},
+		)
+	}
 	return tools
 }
 
@@ -175,9 +225,11 @@ func (s Surface) Handler(b Backend, host, prefix string) http.Handler {
 	if s.Role == "" {
 		s.Role = "operator"
 	}
+	customRender := s.Render != nil
 	if s.Render == nil {
 		s.Render = render
 	}
+	cb, isControl := b.(ControlBackend)
 	agent := webmcp.NewServer(webmcp.Config[struct{}]{ServerName: "eusocia", ServerVersion: eusocia.Version, EndpointPath: prefix + "mcp", MaxBodyBytes: 16384, Tools: s.catalog(b)})
 	assets := http.StripPrefix(strings.TrimSuffix(prefix, "/"), http.FileServerFS(files))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +244,10 @@ func (s Surface) Handler(b Backend, host, prefix string) http.Handler {
 		path := strings.TrimPrefix(r.URL.Path, prefix)
 		if strings.Contains(path, "..") {
 			http.NotFound(w, r)
+			return
+		}
+		if isControl && strings.HasPrefix(path, "api/") {
+			serveControlAPI(w, r, host, path, s, cb)
 			return
 		}
 		switch {
@@ -213,9 +269,104 @@ func (s Surface) Handler(b Backend, host, prefix string) http.Handler {
 				return
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			io.WriteString(w, s.Render(envs, r.URL.Query().Get("env"), r.URL.Query().Get("run"), path == ""))
+			envParam := r.URL.Query().Get("env")
+			runParam := r.URL.Query().Get("run")
+			if isControl && !customRender {
+				tab := r.URL.Query().Get("tab")
+				io.WriteString(w, renderControl(cb, envs, tab, envParam, runParam, r.URL.Query().Get("workflow"), path == ""))
+				return
+			}
+			io.WriteString(w, s.Render(envs, envParam, runParam, path == ""))
 		default:
 			http.NotFound(w, r)
 		}
 	})
+}
+
+func sameOrigin(r *http.Request, host string) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	return origin == "http://"+host || origin == "https://"+host
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func serveControlAPI(w http.ResponseWriter, r *http.Request, host, path string, s Surface, cb ControlBackend) {
+	if !sameOrigin(r, host) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	switch {
+	case path == "api/overview" && r.Method == "GET":
+		ov, err := cb.Overview()
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, ov)
+	case path == "api/workflows" && r.Method == "GET":
+		wfs, err := cb.Workflows()
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workflows": wfs})
+	case path == "api/events" && r.Method == "GET":
+		events, err := cb.RunEvents(r.URL.Query().Get("run"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	case path == "api/rescan" && r.Method == "POST":
+		if s.AllowAction != nil && !s.AllowAction("start") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "action denied"})
+			return
+		}
+		if err := cb.Rescan(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		wfs, err := cb.Workflows()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workflows": wfs})
+	case (path == "api/check" || path == "api/dispatch") && r.Method == "POST":
+		r.Body = http.MaxBytesReader(w, r.Body, 131072)
+		var req DispatchRequest
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
+		if path == "api/check" {
+			writeJSON(w, http.StatusOK, cb.CheckSource(req))
+			return
+		}
+		if s.AllowAction != nil && !s.AllowAction("start") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "dispatch denied for this surface"})
+			return
+		}
+		if cb.LabelsHidden() && req.Mode == "source" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "inline source dispatch is disabled when labels are redacted"})
+			return
+		}
+		res, err := cb.Launch(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusAccepted, res)
+	case strings.HasPrefix(path, "api/"):
+		http.NotFound(w, r)
+	}
 }

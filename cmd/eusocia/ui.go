@@ -8,24 +8,27 @@ import (
 	"os/signal"
 	"strconv"
 
-	"github.com/odvcencio/eusocia"
-	"github.com/odvcencio/eusocia/compile"
 	"github.com/odvcencio/eusocia/runui"
 	"github.com/odvcencio/eusocia/target/local"
 )
 
 func cmdUI(args []string, stdout, stderr io.Writer) int {
-	pf, err := parseFlags(args, []flagSpec{{name: "port", hasValue: true}, {name: "redact-labels"}})
+	pf, err := parseFlags(args, []flagSpec{
+		{name: "port", hasValue: true},
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
+		{name: "backend", hasValue: true},
+		{name: "remote-cache", aliases: []string{"remote_cache"}, hasValue: true},
+		{name: "remote-cache-readonly", aliases: []string{"remote_cache_readonly"}},
+		{name: "redact-labels"},
+	})
 	if err != nil {
 		return usageError(stderr, "ui", err)
 	}
 	if pf.helpRequested() {
 		printUsage(stdout)
 		return exitOK
-	}
-	file, code, ok := singleFile("ui", pf, stderr)
-	if !ok {
-		return code
 	}
 	var port int
 	if s := pf.get("port"); s != "" {
@@ -34,21 +37,32 @@ func cmdUI(args []string, stdout, stderr io.Writer) int {
 			return usageError(stderr, "ui", fmt.Errorf("invalid port"))
 		}
 	}
-	ir, diags, err := compile.File(file, compile.Options{TargetName: local.TargetID})
-	if err != nil {
-		return failError(stderr, "ui", err)
+	workDir := pf.get("dir")
+	if workDir == "" {
+		workDir = "."
 	}
-	if ir == nil || eusocia.HasErrors(diags) {
-		printDiagnostics(stderr, diags)
-		return exitError
-	}
+	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	runner, err := runui.NewRunner(ctx, "local", ".", file, ir, local.LocalOptions{}, runui.Visibility{HideLabels: pf.boolean("redact-labels")})
+	cc, err := runui.NewControlCenter(ctx, runui.ControlOptions{
+		Dir:            workDir,
+		Files:          pf.positionals,
+		RunsDir:        pf.get("runs-dir"),
+		HistoryDir:     pf.get("history-dir"),
+		HistoryBackend: pf.get("backend"),
+		LocalOpts: local.LocalOptions{
+			HistoryBackend:      pf.get("backend"),
+			RunsDir:             pf.get("runs-dir"),
+			RemoteCacheURL:      remoteURL,
+			RemoteCacheToken:    remoteToken,
+			RemoteCacheReadOnly: remoteRO,
+		},
+		Visibility: runui.Visibility{HideLabels: pf.boolean("redact-labels")},
+	})
 	if err != nil {
 		return failError(stderr, "ui", err)
 	}
-	if err = runui.Listen(ctx, runner, port, stdout); err != nil {
+	if err = runui.Listen(ctx, cc, port, stdout); err != nil {
 		return failError(stderr, "ui", err)
 	}
 	return exitOK
