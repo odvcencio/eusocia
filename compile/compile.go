@@ -24,6 +24,7 @@ import (
 	"github.com/odvcencio/eusocia/internal/explain"
 	"github.com/odvcencio/eusocia/internal/format"
 	"github.com/odvcencio/eusocia/internal/parser"
+	"github.com/odvcencio/eusocia/target/ax"
 	"github.com/odvcencio/eusocia/target/githubactions"
 	"github.com/odvcencio/eusocia/target/irjson"
 	"github.com/odvcencio/eusocia/target/local"
@@ -121,6 +122,8 @@ func resolveTarget(opts Options) (eusocia.Target, error) {
 		return githubactions.NewTarget(), nil
 	case local.TargetID: // "local-shell"
 		return local.NewTarget(), nil
+	case ax.TargetID: // "ax"
+		return ax.NewTarget(), nil
 	case slurm.TargetID: // "slurm"
 		return slurm.NewTarget(), nil
 	default:
@@ -223,6 +226,8 @@ func EmitTarget(ir *eusocia.IR, targetName string, out io.Writer) ([]eusocia.Dia
 		return EmitIRJSON(ir, out)
 	case githubactions.TargetID:
 		return Emit(ir, githubactions.NewTarget(), githubactions.NewEmitter(), out)
+	case ax.TargetID:
+		return Emit(ir, ax.NewTarget(), ax.NewEmitter(), out)
 	case slurm.TargetID:
 		return Emit(ir, slurm.NewTarget(), slurm.NewEmitter(), out)
 	case local.TargetID:

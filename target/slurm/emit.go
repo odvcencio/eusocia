@@ -116,6 +116,9 @@ func RenderBatchScript(j Job) string {
 		fmt.Fprintf(&b, "#SBATCH --array=%s\n", sanitizeSlurmToken(j.ArraySpec))
 	}
 	b.WriteByte('\n')
+	if j.BindVar != "" && j.ArraySpec != "" {
+		fmt.Fprintf(&b, "export %s=\"${SLURM_ARRAY_TASK_ID:-0}\"\n", sanitizeShellIdentifier(j.BindVar))
+	}
 
 	if j.WorkingDir != "" {
 		fmt.Fprintf(&b, "cd %s\n", shellQuote(j.WorkingDir))
@@ -132,20 +135,50 @@ func RenderBatchScript(j Job) string {
 			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(j.Env[k]))
 		}
 	}
+	var command string
 	switch {
 	case j.Command != "":
-		b.WriteString(j.Command)
+		command = j.Command
 		if !strings.HasSuffix(j.Command, "\n") {
-			b.WriteByte('\n')
+			command += "\n"
 		}
 	case len(j.Argv) > 0:
 		quoted := make([]string, len(j.Argv))
 		for i, a := range j.Argv {
 			quoted[i] = shellQuote(a)
 		}
-		b.WriteString("exec " + strings.Join(quoted, " ") + "\n")
+		command = "exec " + strings.Join(quoted, " ") + "\n"
 	default:
-		b.WriteString("true\n")
+		command = "true\n"
+	}
+	if j.Retries == 0 {
+		b.WriteString(command)
+	} else {
+		attempts := uint64(j.Retries) + 1
+		fmt.Fprintf(&b, "for ((attempt=1; attempt<=%d; attempt++)); do\n", attempts)
+		fmt.Fprintf(&b, "  if bash -euo pipefail -c %s; then\n    exit 0\n  else\n    status=$?\n  fi\n", shellQuote(command))
+		fmt.Fprintf(&b, "  if (( attempt < %d )); then printf 'retrying attempt %%d\\n' \"$((attempt + 1))\" >&2; fi\n", attempts)
+		b.WriteString("done\nexit \"$status\"\n")
+	}
+	return b.String()
+}
+
+func sanitizeShellIdentifier(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		valid := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= '0' && c <= '9'
+		if valid {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "_"
+	}
+	if first := b.String()[0]; first >= '0' && first <= '9' {
+		return "_" + b.String()
 	}
 	return b.String()
 }

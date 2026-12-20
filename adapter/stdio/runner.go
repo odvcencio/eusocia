@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -235,17 +236,28 @@ func (r *Runner) run(ctx context.Context, req eusocia.AdapterInvokeRequest, onEv
 		return infra(fmt.Errorf("eusocia stdio: run adapter %q: empty command", adapterName))
 	}
 
+	resolvedCmd := strings.TrimSpace(entry.Command)
+	if !strings.Contains(resolvedCmd, "/") {
+		if p, lerr := exec.LookPath(resolvedCmd); lerr == nil {
+			resolvedCmd = p
+		}
+	} else if abs, aerr := filepath.Abs(resolvedCmd); aerr == nil {
+		resolvedCmd = abs
+	}
+	pinnedEntry := entry
+	pinnedEntry.Command = resolvedCmd
+
 	// Step 0 (strict by default): verify the pinned binary before
 	// spawning anything.
 	if !runner.SkipVerify && !runner.AllowUnverified && !runner.AllowVerified {
-		if normalizeSHA256(entry.SHA256) == "" {
+		if normalizeSHA256(pinnedEntry.SHA256) == "" {
 			if !runner.AllowMissingSHA256 {
 				return finish(eusocia.AdapterResult{
 					Status: eusocia.AdapterStatusInfraError,
 					Error:  fmt.Sprintf("missing sha256 for adapter %q", adapterName),
 				}, fmt.Errorf("eusocia stdio: run adapter %q: %w", adapterName, ErrEmptySHA256))
 			}
-		} else if err := VerifyEntrySHA256(entry); err != nil {
+		} else if err := VerifyEntrySHA256(pinnedEntry); err != nil {
 			return finish(eusocia.AdapterResult{
 				Status: eusocia.AdapterStatusInfraError,
 				Error:  err.Error(),
@@ -278,7 +290,7 @@ func (r *Runner) run(ctx context.Context, req eusocia.AdapterInvokeRequest, onEv
 		return infra(wrapped)
 	}
 
-	cmd := exec.CommandContext(runCtx, entry.Command, entry.Args...)
+	cmd := exec.CommandContext(runCtx, resolvedCmd, entry.Args...)
 	cmd.Dir = runner.Dir
 	if len(runner.Env) > 0 {
 		cmd.Env = append(os.Environ(), runner.Env...)

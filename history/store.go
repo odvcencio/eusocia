@@ -610,6 +610,13 @@ func (s *Store) rollupsDirFor(pipelineID string) string {
 // safeSegment renders s as a single safe path component.
 func safeSegment(s, fallback string) string {
 	s = strings.TrimSpace(s)
+	original := s
+	if s == "" {
+		return fallback
+	}
+	if s != "." && s != ".." && len(s) <= 100 && isSafeSegment(s) {
+		return s
+	}
 	var b strings.Builder
 	for _, r := range s {
 		switch {
@@ -620,15 +627,24 @@ func safeSegment(s, fallback string) string {
 		}
 	}
 	out := strings.Trim(b.String(), ".-_")
-	// Trim above also removes leading/trailing '-'/'_' which is fine,
-	// but keep interior characters untouched.
-	if len(out) > 100 {
-		out = strings.Trim(out[:100], ".-_")
-	}
+	sum := sha256.Sum256([]byte(original))
+	suffix := "-" + hex.EncodeToString(sum[:4])
 	if out == "" {
-		return fallback
+		out = fallback
 	}
-	return out
+	if len(out) > 100-len(suffix) {
+		out = strings.Trim(out[:100-len(suffix)], ".-_")
+	}
+	return out + suffix
+}
+
+func isSafeSegment(s string) bool {
+	for _, r := range s {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func shortHashSegment(s string, maxLen int, fallback string) string {

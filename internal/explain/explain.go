@@ -588,7 +588,7 @@ func (c *collector) waves() ([]Wave, error) {
 		graphNodes[id] = true
 	}
 	addEdge := func(from, to string) {
-		if from == "" || to == "" || from == to {
+		if from == "" || to == "" {
 			return
 		}
 		graphNodes[from] = true

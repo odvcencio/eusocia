@@ -131,7 +131,7 @@ Commands:
   ui [--port PORT] [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--redact-labels] [file.eus]...  Open the Eusocia control center
   serve [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--webhook-addr ADDR] [--webhook-secret SECRET] [--max-concurrent N] [--recover-interval DUR] [--recover-crashed] [--watch PATH=FILE]... [--ui] [--ui-port PORT] [--redact-labels] [file.eus]...  Run webhook, watch, recovery, and UI daemon
   explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--target-node NAME]... [--from-node NAME]... [--format text|json] <file.eus>
-  emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
+  emit [--target eusocia-ir-json|github-actions|slurm|ax] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--target-node NAME]... [--from-node NAME]... [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
   backfill --param KEY (--range START..END [--step STEP] | --values A,B) [--concurrency N] [--skip-completed] [--continue-on-error] [--dry-run] [--dir DIR] [--runs-dir DIR] [--cache-dir DIR] [--remote-cache URL] [--format text|json] <file.eus>
   recover [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--pipeline NAME] [--resume] [--format text|json]

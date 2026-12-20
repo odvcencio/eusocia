@@ -321,10 +321,15 @@ func Schema() eusocia.Schema {
 							Optional("workspace", stringType(), nil, "workspace isolation mode (cow, readonly, host)").
 							Optional("isolation", stringType(), nil, "isolation tier (workspace, hardened, vm, multi_tenant)").
 							Optional("multi_tenant", boolType(), nil, "require hardware-VM multi-tenant isolation (Tier 2)").
-							Optional("network", stringType(), nil, "network policy (none, proxy, host)").
+							Optional("network", stringType(), nil, "network policy (none, proxy, gateway, host)").
+							Optional("network_allowlist", listOf(stringType()), nil, "outbound host/prefix allowlist enforced by gateway").
+							Optional("egress", stringType(), nil, "egress gateway reference or policy name").
 							Optional("cpu", decimalType(), nil, "CPU quota limit").
 							Optional("memory", bytesType(), nil, "memory limit").
 							Optional("pids", intType(), nil, "maximum PIDs").
+							Optional("max_pids", intType(), nil, "maximum PIDs (alias for pids)").
+							Optional("artifacts", listOf(pathType()), nil, "zero-copy read-only artifact mounts").
+							Optional("secrets", listOf(stringType()), nil, "secret references injected outside the cell").
 							Optional("command", commandType(), nil, "raw command run in the cell").
 							Optional("argv", listOf(stringType()), nil, "structured argv run in the cell"))),
 				0, unbounded, coreBodyKinds...).

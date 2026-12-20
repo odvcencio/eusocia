@@ -566,6 +566,7 @@ type foundCycle struct {
 // connected component of the edge graph.
 func findCycles(edges []eusocia.Edge) []foundCycle {
 	adjacency := make(map[string][]string)
+	seenEdge := make(map[[2]string]bool)
 	selfLoop := make(map[string]bool)
 	nodeSet := make(map[string]bool)
 	edgeSpan := make(map[[2]string]eusocia.Span)
@@ -583,14 +584,8 @@ func findCycles(edges []eusocia.Edge) []foundCycle {
 		if _, ok := edgeSpan[key]; !ok {
 			edgeSpan[key] = spanFromOrigin(e.Origin)
 		}
-		present := false
-		for _, existing := range adjacency[from] {
-			if existing == to {
-				present = true
-				break
-			}
-		}
-		if !present {
+		if !seenEdge[key] {
+			seenEdge[key] = true
 			adjacency[from] = append(adjacency[from], to)
 		}
 	}

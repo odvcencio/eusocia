@@ -134,7 +134,8 @@ func ExpandPartitions(spec PartitionSpec) ([]string, error) {
 		padWidth = len(startStr)
 	}
 	var out []string
-	for cur := sInt; cur <= eInt; cur += step {
+	cur := sInt
+	for {
 		if len(out) >= maxParts {
 			return nil, fmt.Errorf("execution: backfill partition count exceeds limit %d", maxParts)
 		}
@@ -143,6 +144,10 @@ func ExpandPartitions(spec PartitionSpec) ([]string, error) {
 		} else {
 			out = append(out, strconv.FormatInt(cur, 10))
 		}
+		if cur > eInt-step {
+			break
+		}
+		cur += step
 	}
 	return out, nil
 }

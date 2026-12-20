@@ -5,6 +5,7 @@ package execution
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	eusocia "github.com/odvcencio/eusocia"
 )
@@ -209,13 +211,15 @@ func WorkspaceDigestWithMode(workDir, mode string) (string, error) {
 }
 
 func gitWorkspaceDigest(clean string) (string, error) {
-	checkCmd := exec.Command("git", "-C", clean, "rev-parse", "--is-inside-work-tree")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	checkCmd := exec.CommandContext(ctx, "git", "-C", clean, "rev-parse", "--is-inside-work-tree")
 	out, err := checkCmd.Output()
 	if err != nil || strings.TrimSpace(string(out)) != "true" {
 		return "", nil
 	}
 	// Resolve the worktree prefix so status -z paths map cleanly relative to toplevel.
-	topCmd := exec.Command("git", "-C", clean, "rev-parse", "--show-toplevel")
+	topCmd := exec.CommandContext(ctx, "git", "-C", clean, "rev-parse", "--show-toplevel")
 	topOut, err := topCmd.Output()
 	if err != nil {
 		return "", nil
@@ -223,13 +227,13 @@ func gitWorkspaceDigest(clean string) (string, error) {
 	topDir := filepath.Clean(strings.TrimSpace(string(topOut)))
 
 	head := "UNBORN"
-	if headOut, herr := exec.Command("git", "-C", clean, "rev-parse", "HEAD").Output(); herr == nil {
+	if headOut, herr := exec.CommandContext(ctx, "git", "-C", clean, "rev-parse", "HEAD").Output(); herr == nil {
 		if trimmed := strings.TrimSpace(string(headOut)); trimmed != "" {
 			head = trimmed
 		}
 	}
 
-	statusOut, err := exec.Command("git", "-C", clean, "status", "--porcelain=v1", "-z", "--untracked-files=normal").Output()
+	statusOut, err := exec.CommandContext(ctx, "git", "-C", clean, "status", "--porcelain=v1", "-z", "--untracked-files=normal").Output()
 	if err != nil {
 		return "", fmt.Errorf("execution: git status %q: %w", clean, err)
 	}
@@ -316,17 +320,27 @@ func ScopedPathsDigest(workDir string, relPaths []string, digestMode string) (st
 	}
 	sort.Strings(ordered)
 
+	resolvedRoot := clean
+	if evalRoot, rerr := filepath.EvalSymlinks(clean); rerr == nil {
+		resolvedRoot = filepath.Clean(evalRoot)
+	}
 	h := sha256.New()
 	_, _ = io.WriteString(h, "eusocia.scoped/v1\n")
 	for _, rel := range ordered {
-		full := rel
-		if !filepath.IsAbs(full) {
-			full = filepath.Join(clean, filepath.FromSlash(rel))
+		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, "../") {
+			return "", fmt.Errorf("execution: scoped path %q escapes workspace root", rel)
 		}
+		full := filepath.Join(clean, filepath.FromSlash(rel))
 		info, lerr := os.Lstat(full)
 		if lerr != nil {
 			_, _ = fmt.Fprintf(h, "%s\x00MISSING\n", rel)
 			continue
+		}
+		if evalPath, perr := filepath.EvalSymlinks(full); perr == nil {
+			relToRoot, rrerr := filepath.Rel(resolvedRoot, evalPath)
+			if rrerr != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+				return "", fmt.Errorf("execution: scoped path %q resolves outside workspace root", rel)
+			}
 		}
 		if !info.IsDir() {
 			if err := hashEntry(h, rel, full, info, maxBytes); err != nil {

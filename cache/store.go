@@ -35,9 +35,8 @@ const (
 )
 
 const (
-	merkleChunkBytes       = 4 << 20
-	fastStatSampleBytes    = 64 << 10
-	autoZeroCopySizeThresh = 16 << 20
+	merkleChunkBytes    = 4 << 20
+	fastStatSampleBytes = 64 << 10
 )
 
 // Options configures ActionCache behavior.
@@ -78,7 +77,6 @@ type GCReport struct {
 type ActionCache struct {
 	rootDir     string
 	digestMode  DigestMode
-	zeroCopy    bool
 	remote      RemoteStore
 	remoteWrite bool
 }
@@ -97,7 +95,6 @@ func NewActionCacheWithOptions(rootDir string, opts Options) (*ActionCache, erro
 	c := &ActionCache{
 		rootDir:     rootDir,
 		digestMode:  mode,
-		zeroCopy:    opts.ZeroCopy,
 		remote:      opts.Remote,
 		remoteWrite: opts.RemoteWrite,
 	}
@@ -502,8 +499,7 @@ func (c *ActionCache) pushToRemoteBestEffort(res CachedResult) {
 	_ = c.remote.PutAction(ctx, res)
 }
 
-// Restore materializes any cached artifact files safely inside workDir, using
-// zero-copy hardlinks when enabled (or >= 16 MiB) and streaming copies otherwise.
+// Restore materializes cached artifact files as private copies inside workDir.
 func (c *ActionCache) Restore(res CachedResult, workDir string) error {
 	if c == nil {
 		return fmt.Errorf("cache: nil cache")
@@ -578,7 +574,7 @@ func (c *ActionCache) Restore(res CachedResult, workDir string) error {
 		if mode == 0 {
 			mode = 0o644
 		}
-		if err := materializeFile(blobPath, target, mode, c.zeroCopy); err != nil {
+		if err := materializeFile(blobPath, target, mode); err != nil {
 			return fmt.Errorf("cache: restore %s: %w", art.RelPath, err)
 		}
 	}
@@ -654,7 +650,7 @@ func (c *ActionCache) GC(maxAge time.Duration) (GCReport, error) {
 }
 
 func (c *ActionCache) putBlobFile(path string) (string, error) {
-	digest, fi, err := digestFileWithMode(path, c.effectiveMode())
+	digest, _, err := digestFileWithMode(path, c.effectiveMode())
 	if err != nil {
 		return "", fmt.Errorf("cache: digest output %q: %w", path, err)
 	}
@@ -668,32 +664,18 @@ func (c *ActionCache) putBlobFile(path string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", fmt.Errorf("cache: create blob dir: %w", err)
 	}
-	if err := materializeFile(path, dst, 0o644, c.zeroCopy || fi.Size() >= autoZeroCopySizeThresh); err != nil {
+	if err := materializeFile(path, dst, 0o644); err != nil {
 		return "", err
 	}
 	return digest, nil
 }
 
-func materializeFile(srcPath, dstPath string, mode os.FileMode, preferZeroCopy bool) error {
+func materializeFile(srcPath, dstPath string, mode os.FileMode) error {
 	srcInfo, err := os.Stat(srcPath)
 	if err != nil {
 		return fmt.Errorf("cache: stat %q: %w", srcPath, err)
 	}
 	dir := filepath.Dir(dstPath)
-	if preferZeroCopy || srcInfo.Size() >= autoZeroCopySizeThresh {
-		tmpProbe, cerr := os.CreateTemp(dir, ".tmp-link-*")
-		if cerr == nil {
-			tmpPath := tmpProbe.Name()
-			_ = tmpProbe.Close()
-			_ = os.Remove(tmpPath)
-			if lerr := os.Link(srcPath, tmpPath); lerr == nil {
-				if rerr := os.Rename(tmpPath, dstPath); rerr == nil {
-					return nil
-				}
-				_ = os.Remove(tmpPath)
-			}
-		}
-	}
 
 	in, err := os.Open(srcPath)
 	if err != nil {

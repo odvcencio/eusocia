@@ -458,8 +458,9 @@ type execState struct {
 	steps       []eusocia.StepDiagnostic
 	cost        int64
 	firstErr    error
-	activeCells     map[string]eusocia.CellInstance
-	cellImages      []string
+	activeCells      map[string]eusocia.CellInstance
+	activeCellImages map[string]string
+	cellImages       []string
 	cellCaps        *eusocia.CellCapabilities
 	cellTeardownErr error
 	actionCache     *cache.ActionCache
@@ -1864,6 +1865,43 @@ type procResult struct {
 	err      error
 }
 
+const defaultMaxProcessOutputBytes = 8 << 20
+
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newBoundedBuffer(limit int) *boundedBuffer {
+	if limit <= 0 {
+		limit = defaultMaxProcessOutputBytes
+	}
+	return &boundedBuffer{limit: limit}
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if remaining := b.limit - b.buf.Len(); remaining > 0 {
+		if len(p) > remaining {
+			p = p[:remaining]
+			b.truncated = true
+		}
+		_, _ = b.buf.Write(p)
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return n, nil
+}
+
+func (b *boundedBuffer) String() string {
+	s := b.buf.String()
+	if b.truncated {
+		return s + "\n...[truncated]..."
+	}
+	return s
+}
+
 func runProcess(parentCtx, attemptCtx context.Context, shellCmd string, argv []string, dir string, envPairs []string, stdin string) procResult {
 	var cmd *exec.Cmd
 	if shellCmd != "" {
@@ -1879,9 +1917,10 @@ func runProcess(parentCtx, attemptCtx context.Context, shellCmd string, argv []s
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outBuf := newBoundedBuffer(defaultMaxProcessOutputBytes)
+	errBuf := newBoundedBuffer(defaultMaxProcessOutputBytes)
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 	err := cmd.Run()
 	pr := procResult{
 		stdout:   strings.TrimSpace(outBuf.String()),

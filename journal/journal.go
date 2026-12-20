@@ -669,6 +669,11 @@ func (l *RunLog) syncExternalLocked() {
 func (l *RunLog) appendEvent(ev Event) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	unlock, err := lockJournalFile(l.journalPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	l.syncExternalLocked()
 	if info, err := os.Stat(l.journalPath); err == nil && info.Size() > l.lastSize {

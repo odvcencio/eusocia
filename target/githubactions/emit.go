@@ -136,7 +136,7 @@ func writeJob(b *strings.Builder, job *Job, index int) {
 
 	b.WriteString("    steps:\n")
 	steps := job.Steps
-	hasCheckout := len(steps) > 0 && strings.HasPrefix(steps[0].Uses, "actions/checkout")
+	hasCheckout := len(steps) == 0 || strings.HasPrefix(steps[0].Uses, "actions/checkout")
 	if !hasCheckout {
 		writeStep(b, &Step{Name: "Checkout", Uses: checkoutAction})
 	}

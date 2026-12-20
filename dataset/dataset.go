@@ -164,7 +164,7 @@ func loadJSONLManifest(rootAbs, absPath string, requiredCols []string) ([]eusoci
 
 	var rows []eusocia.Value
 	scanner := bufio.NewScanner(io.LimitReader(f, maxManifestBytes+1))
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), int(maxManifestBytes)+1)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++

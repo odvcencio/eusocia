@@ -526,11 +526,28 @@ func callArgString(e eusocia.Expr) string {
 	return exprToString(e.Args[0])
 }
 
+func isValidGHAIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if i == 0 {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+				return false
+			}
+		} else if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func callToString(e eusocia.Expr) string {
 	switch strings.ToLower(e.Callee) {
 	case "secret":
 		name := strings.TrimSpace(callArgString(e))
-		if name == "" {
+		if !isValidGHAIdent(name) {
 			return ""
 		}
 		return "${{ secrets." + name + " }}"
@@ -538,7 +555,7 @@ func callToString(e eusocia.Expr) string {
 		return strings.TrimSpace(callArgString(e))
 	case "env", "getenv":
 		name := strings.TrimSpace(callArgString(e))
-		if name == "" {
+		if !isValidGHAIdent(name) {
 			return ""
 		}
 		return "${{ env." + name + " }}"

@@ -772,10 +772,16 @@ func (c *compiler) fillMatrix(region *eusocia.Region, effective []attrPair, lowe
 					computable = false
 					break
 				}
-				count *= len(axis.List)
-				if count > c.opts.MaxExpand {
+				axisLen := len(axis.List)
+				if axisLen == 0 {
+					count = 0
 					break
 				}
+				if count > c.opts.MaxExpand/axisLen {
+					count = c.opts.MaxExpand + 1
+					break
+				}
+				count *= axisLen
 			}
 		} else {
 			computable = false

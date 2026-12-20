@@ -357,6 +357,16 @@ func handleCASAction(w http.ResponseWriter, r *http.Request, local *ActionCache,
 			http.Error(w, "action key mismatch", http.StatusBadRequest)
 			return
 		}
+		for _, art := range res.Artifacts {
+			if !isValidDigest(art.Digest) {
+				http.Error(w, "invalid artifact digest", http.StatusBadRequest)
+				return
+			}
+			if !local.verifyBlob(art.Digest) {
+				http.Error(w, "artifact blob missing or invalid", http.StatusUnprocessableEntity)
+				return
+			}
+		}
 		data, err := json.MarshalIndent(res, "", "  ")
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

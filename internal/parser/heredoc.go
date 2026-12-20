@@ -3,7 +3,6 @@ package parser
 import (
 	"bytes"
 	"fmt"
-	"strings"
 
 	"github.com/odvcencio/eusocia"
 )
@@ -195,6 +194,14 @@ func parseHeredocHeader(src []byte, ltIdx int) (tag string, dedent bool, nlIdx i
 	for pos < n && (src[pos] == ' ' || src[pos] == '\t') {
 		pos++
 	}
+	if pos < n && (src[pos] == '#' || (src[pos] == '/' && pos+1 < n && src[pos+1] == '/')) {
+		for pos < n && src[pos] != '\n' {
+			pos++
+		}
+		if pos > 0 && src[pos-1] == '\r' {
+			pos--
+		}
+	}
 	if pos < n && src[pos] == '\r' && pos+1 < n && src[pos+1] == '\n' {
 		return tag, dedent, pos + 1, true
 	}
@@ -217,12 +224,11 @@ func findHeredocClose(src []byte, bodyStart int, tag string, dedent bool, startL
 		} else {
 			lineEnd = pos + nl
 		}
-		content := string(src[lineStart:lineEnd])
-		content = strings.TrimSuffix(content, "\r")
+		line := bytes.TrimSuffix(src[lineStart:lineEnd], []byte{'\r'})
 		if dedent {
-			content = strings.TrimLeft(content, " \t")
+			line = bytes.TrimLeft(line, " \t")
 		}
-		if content == tag {
+		if len(line) == len(tag) && string(line) == tag {
 			// Mask up through the end of the closing tag (before trailing \r\n or \n).
 			tagEnd := lineEnd
 			if tagEnd > lineStart && src[tagEnd-1] == '\r' {

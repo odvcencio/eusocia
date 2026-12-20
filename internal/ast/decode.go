@@ -18,9 +18,11 @@ package ast
 
 import (
 	"fmt"
+	"math"
+	"strings"
+
 	"github.com/odvcencio/eusocia"
 	"github.com/odvcencio/gotreesitter"
-	"strings"
 )
 
 // DecodeTree decodes tree (parsed from src) into a File AST rooted at
@@ -626,6 +628,8 @@ func (d *decoder) decodeRetryClause(n *gotreesitter.Node, depth int) *RetryClaus
 			d.literalDiag(sp, LitInt.String(), raw, err)
 		} else if v < 0 {
 			d.literalDiag(sp, LitInt.String(), raw, fmt.Errorf("retry attempts must not be negative"))
+		} else if v > math.MaxUint32 {
+			d.literalDiag(sp, LitInt.String(), raw, fmt.Errorf("retry attempts exceed uint32 maximum (%d)", uint64(math.MaxUint32)))
 		} else {
 			decl.Count = uint32(v)
 		}

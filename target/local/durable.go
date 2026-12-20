@@ -472,6 +472,10 @@ func parseDurableDuration(v eusocia.Value) (time.Duration, error) {
 		return v.Duration, nil
 	}
 	if v.Kind == eusocia.ValueInt {
+		const maxSeconds = int64(^uint64(0)>>1) / int64(time.Second)
+		if v.Int > maxSeconds || v.Int < -maxSeconds {
+			return 0, fmt.Errorf("duration seconds %d overflows time.Duration", v.Int)
+		}
 		return time.Duration(v.Int) * time.Second, nil
 	}
 	s := strings.TrimSpace(valueToString(v))

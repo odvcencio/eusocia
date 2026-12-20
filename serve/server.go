@@ -321,25 +321,21 @@ func (s *Server) verifySignature(r *http.Request, body []byte) bool {
 		return false
 	}
 	timestamp := r.Header.Get("X-Eusocia-Timestamp")
-	if timestamp != "" {
-		parsed, err := time.Parse(time.RFC3339, timestamp)
-		if err != nil || time.Since(parsed) > 5*time.Minute || time.Until(parsed) > 5*time.Minute {
-			return false
-		}
+	if timestamp == "" {
+		return false
+	}
+	parsed, err := time.Parse(time.RFC3339, timestamp)
+	if err != nil || time.Since(parsed) > 5*time.Minute || time.Until(parsed) > 5*time.Minute {
+		return false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
-	if timestamp != "" {
-		_, _ = mac.Write([]byte(timestamp + "\n"))
-	}
+	_, _ = mac.Write([]byte(timestamp + "\n"))
 	_, _ = mac.Write([]byte(r.Method + "\n" + r.URL.Path + "\n"))
 	_, _ = mac.Write(body)
 	if subtle.ConstantTimeCompare(supplied, mac.Sum(nil)) != 1 {
 		return false
 	}
-	if timestamp != "" {
-		return s.recordSignedRequest(timestamp + "\x00" + r.Method + "\x00" + r.URL.Path + "\x00" + hex.EncodeToString(supplied))
-	}
-	return true
+	return s.recordSignedRequest(timestamp + "\x00" + r.Method + "\x00" + r.URL.Path + "\x00" + hex.EncodeToString(supplied))
 }
 
 const (
@@ -362,19 +358,8 @@ func (s *Server) recordSignedRequest(key string) bool {
 	if exp, exists := s.replaySeen[key]; exists && exp.After(now) {
 		return false
 	}
-	for len(s.replaySeen) >= webhookReplayCacheLimit {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, exp := range s.replaySeen {
-			if oldestKey == "" || exp.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = exp
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(s.replaySeen, oldestKey)
+	if len(s.replaySeen) >= webhookReplayCacheLimit {
+		return false
 	}
 	s.replaySeen[key] = now.Add(webhookReplayWindow)
 	return true

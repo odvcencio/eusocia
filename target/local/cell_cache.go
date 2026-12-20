@@ -136,6 +136,10 @@ func (st *execState) registerCell(nodeID, imageDigest string, inst eusocia.CellI
 	}
 	st.activeCells[nodeID] = inst
 	if imageDigest != "" {
+		if st.activeCellImages == nil {
+			st.activeCellImages = make(map[string]string)
+		}
+		st.activeCellImages[nodeID] = imageDigest
 		st.cellImages = append(st.cellImages, imageDigest)
 	}
 }
@@ -157,6 +161,26 @@ func (st *execState) cellForNode(nodeID string) eusocia.CellInstance {
 		}
 	}
 	return best
+}
+
+func (st *execState) cellImageForNode(nodeID string) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.activeCellImages) > 0 {
+		var bestPrefix, best string
+		for prefix, digest := range st.activeCellImages {
+			if nodeID == prefix || strings.HasPrefix(nodeID, prefix+".") {
+				if len(prefix) > len(bestPrefix) {
+					bestPrefix = prefix
+					best = digest
+				}
+			}
+		}
+		if best != "" {
+			return best
+		}
+	}
+	return ""
 }
 
 func (st *execState) firstCellImageDigest() string {
@@ -298,6 +322,32 @@ func buildCellSpecAndTrust(ec evalCtx, node *eusocia.Node) (eusocia.CellSpec, bo
 	}
 	if v, ok, err := ec.attrString(node, "network"); err == nil && ok {
 		spec.Network.Mode = v
+	}
+	if v, ok, err := ec.attr(node, "network_allowlist"); err == nil && ok && v.Kind == eusocia.ValueList {
+		for _, el := range v.List {
+			if s := strings.TrimSpace(valueToString(el)); s != "" {
+				spec.Network.Allowlist = append(spec.Network.Allowlist, s)
+			}
+		}
+	}
+	if v, ok, err := ec.attrString(node, "egress"); err == nil && ok {
+		spec.Network.Gateway = v
+	}
+	if v, ok, err := ec.attrString(node, "gateway"); err == nil && ok && spec.Network.Gateway == "" {
+		spec.Network.Gateway = v
+	}
+	if v, ok, err := ec.attr(node, "memory"); err == nil && ok {
+		switch v.Kind {
+		case eusocia.ValueInt:
+			spec.Limits.MemoryBytes = v.Int
+		case eusocia.ValueBytes:
+			spec.Limits.MemoryBytes = v.Bytes
+		}
+	}
+	if v, ok, err := ec.attr(node, "max_pids"); err == nil && ok && v.Kind == eusocia.ValueInt {
+		spec.Limits.MaxPIDs = v.Int
+	} else if v, ok, err := ec.attr(node, "pids"); err == nil && ok && v.Kind == eusocia.ValueInt {
+		spec.Limits.MaxPIDs = v.Int
 	}
 	if v, ok, err := ec.attrString(node, "isolation"); err == nil && ok {
 		tier, terr := parseCellTier(v)
@@ -508,7 +558,7 @@ func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (str
 	}
 	envDigest := execution.EnvironmentDigest(execution.EnvIdentityInput{
 		TargetOS:        "local",
-		CellImageDigest: ec.st.firstCellImageDigest(),
+		CellImageDigest: ec.st.cellImageForNode(node.ID),
 	})
 	key := execution.StepKey(execution.StepKeyInput{
 		NodeSemantics:     node.Kind,

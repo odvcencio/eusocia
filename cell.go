@@ -66,8 +66,10 @@ type CellLimits struct {
 
 // CellNetworkPolicy controls outbound connectivity inside a Cell.
 type CellNetworkPolicy struct {
-	Mode      string   `json:"mode,omitempty"`
-	Allowlist []string `json:"allowlist,omitempty"`
+	Mode          string   `json:"mode,omitempty"`
+	Allowlist     []string `json:"allowlist,omitempty"`
+	Gateway       string   `json:"gateway,omitempty"`
+	GatewaySocket string   `json:"gateway_socket,omitempty"`
 }
 
 // CellCacheMount attaches a named build/package cache into a Cell.
@@ -180,6 +182,11 @@ type CellInstance interface {
 	Snapshot(ctx context.Context) (string, error)
 	Diff(ctx context.Context, baseTree string) (CellPatch, error)
 	Destroy(ctx context.Context) error
+}
+
+// CellBrancher optionally creates an instance branched from a live Cell.
+type CellBrancher interface {
+	Branch(ctx context.Context) (CellInstance, error)
 }
 
 // CellRuntime is the pluggable SPI implemented by micro-container runtimes

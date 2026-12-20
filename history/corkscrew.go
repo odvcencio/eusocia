@@ -23,6 +23,8 @@ const (
 	corkLockTimeout = 8 * time.Second
 )
 
+var ErrScanTruncated = errors.New("history: corkscrew scan truncated at maxCorkScan")
+
 var recordsDummyVec = []float32{1, 0}
 
 type nonClosingProvider struct {
@@ -585,11 +587,28 @@ func (s *Store) corkFlushLocked() (int, error) {
 	return len(paths), nil
 }
 
-func searchCorkRecords(rec *corkscrewdb.Collection, at *time.Time, filters ...corkscrewdb.FilterOption) ([]corkscrewdb.SearchResult, error) {
-	if at != nil {
-		return rec.AtTime(*at).SearchVector(recordsDummyVec, maxCorkScan, filters...)
+func checkCorkScanLimit(count int) error {
+	if count >= maxCorkScan {
+		return fmt.Errorf("%w: returned %d records", ErrScanTruncated, count)
 	}
-	return rec.SearchVector(recordsDummyVec, maxCorkScan, filters...)
+	return nil
+}
+
+func searchCorkRecords(rec *corkscrewdb.Collection, at *time.Time, filters ...corkscrewdb.FilterOption) ([]corkscrewdb.SearchResult, error) {
+	var hits []corkscrewdb.SearchResult
+	var err error
+	if at != nil {
+		hits, err = rec.AtTime(*at).SearchVector(recordsDummyVec, maxCorkScan, filters...)
+	} else {
+		hits, err = rec.SearchVector(recordsDummyVec, maxCorkScan, filters...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCorkScanLimit(len(hits)); err != nil {
+		return nil, err
+	}
+	return hits, nil
 }
 
 func (s *Store) loadCorkRuns(rec *corkscrewdb.Collection, pipelineID string, at *time.Time) ([]runEntry, error) {
