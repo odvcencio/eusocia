@@ -56,6 +56,9 @@ func RenderYAML(p *Plan) string {
 				fmt.Fprintf(&b, "    - %s\n", yamlQuote(s))
 			}
 		}
+		if len(gw.Allowlist) == 0 && len(gw.Secrets) == 0 {
+			b.WriteString("  allowlist: []\n")
+		}
 		docs = append(docs, b.String())
 	}
 
@@ -77,6 +80,9 @@ func RenderYAML(p *Plan) string {
 			if tmpl.Memory != "" {
 				fmt.Fprintf(&b, "    memory: %s\n", yamlQuote(tmpl.Memory))
 			}
+		}
+		if tmpl.Isolation != "" {
+			fmt.Fprintf(&b, "  isolation: %s\n", yamlQuote(tmpl.Isolation))
 		}
 		if tmpl.Network != "" {
 			fmt.Fprintf(&b, "  network: %s\n", yamlQuote(tmpl.Network))
@@ -107,8 +113,26 @@ func RenderYAML(p *Plan) string {
 	for _, step := range p.Steps {
 		fmt.Fprintf(&wf, "    - id: %s\n", yamlQuote(step.ID))
 		fmt.Fprintf(&wf, "      name: %s\n", yamlQuote(step.Name))
+		if step.Kind != "" {
+			fmt.Fprintf(&wf, "      kind: %s\n", yamlQuote(step.Kind))
+		}
 		if step.Template != "" {
 			fmt.Fprintf(&wf, "      template: %s\n", yamlQuote(step.Template))
+		}
+		if step.Model != "" {
+			fmt.Fprintf(&wf, "      model: %s\n", yamlQuote(step.Model))
+		}
+		if step.Task != "" {
+			fmt.Fprintf(&wf, "      task: %s\n", yamlQuote(step.Task))
+		}
+		if step.VerifyCommand != "" {
+			fmt.Fprintf(&wf, "      verifyCommand: %s\n", yamlQuote(step.VerifyCommand))
+		}
+		if len(step.Resources) > 0 {
+			wf.WriteString("      resources:\n")
+			for _, r := range step.Resources {
+				fmt.Fprintf(&wf, "        - %s\n", yamlQuote(r))
+			}
 		}
 		if step.Command != "" {
 			fmt.Fprintf(&wf, "      command: %s\n", yamlQuote(step.Command))

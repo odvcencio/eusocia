@@ -108,6 +108,7 @@ type SandboxTemplateSpec struct {
 	Image     string   `json:"image,omitempty"`
 	CPU       string   `json:"cpu,omitempty"`
 	Memory    string   `json:"memory,omitempty"`
+	Isolation string   `json:"isolation,omitempty"`
 	Network   string   `json:"network,omitempty"`
 	Allowlist []string `json:"allowlist,omitempty"`
 	Gateway   string   `json:"gateway,omitempty"`
@@ -115,17 +116,22 @@ type SandboxTemplateSpec struct {
 
 // StepSpec models one lowered Workflow DAG step.
 type StepSpec struct {
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	Template  string            `json:"template,omitempty"`
-	Command   string            `json:"command,omitempty"`
-	Argv      []string          `json:"argv,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	Artifacts []string          `json:"artifacts,omitempty"`
-	Secrets   []string          `json:"secrets,omitempty"`
-	Timeout   string            `json:"timeout,omitempty"`
-	Retries   uint32            `json:"retries,omitempty"`
-	DependsOn []string          `json:"depends_on,omitempty"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Kind          string            `json:"kind,omitempty"`
+	Template      string            `json:"template,omitempty"`
+	Model         string            `json:"model,omitempty"`
+	Task          string            `json:"task,omitempty"`
+	VerifyCommand string            `json:"verify_command,omitempty"`
+	Resources     []string          `json:"resources,omitempty"`
+	Command       string            `json:"command,omitempty"`
+	Argv          []string          `json:"argv,omitempty"`
+	Env           map[string]string `json:"env,omitempty"`
+	Artifacts     []string          `json:"artifacts,omitempty"`
+	Secrets       []string          `json:"secrets,omitempty"`
+	Timeout       string            `json:"timeout,omitempty"`
+	Retries       uint32            `json:"retries,omitempty"`
+	DependsOn     []string          `json:"depends_on,omitempty"`
 }
 
 // Plan is a lowered AX manifest plan.
@@ -162,6 +168,188 @@ func (p *Plan) IR() *eusocia.IR {
 	return p.ir
 }
 
+type nodeDefaults struct {
+	image         string
+	cpu           string
+	memory        string
+	isolation     string
+	network       string
+	gateway       string
+	egress        string
+	model         string
+	verifyCommand string
+	allowlist     []string
+	secrets       []string
+	artifacts     []string
+	timeout       time.Duration
+	retries       uint32
+	hasRetries    bool
+}
+
+func extractNodeConfig(n *eusocia.Node, params map[string]eusocia.Value) nodeDefaults {
+	var d nodeDefaults
+	if n.Controls.Timeout != nil && *n.Controls.Timeout > 0 {
+		d.timeout = *n.Controls.Timeout
+	}
+	if n.Controls.Retry != nil {
+		d.retries = n.Controls.Retry.AdditionalAttempts
+		d.hasRetries = true
+	}
+	for _, a := range n.Config {
+		switch a.Name {
+		case "image":
+			d.image = exprString(a.Value, params)
+		case "cpu":
+			d.cpu = exprString(a.Value, params)
+		case "memory":
+			d.memory = exprString(a.Value, params)
+		case "isolation":
+			d.isolation = exprString(a.Value, params)
+		case "network":
+			d.network = exprString(a.Value, params)
+		case "network_allowlist":
+			d.allowlist = append(d.allowlist, exprStringList(a.Value, params)...)
+		case "egress":
+			d.egress = exprString(a.Value, params)
+		case "gateway":
+			d.gateway = exprString(a.Value, params)
+		case "gateway_rules":
+			hosts, secrets := extractGatewayRules(a.Value, params)
+			d.allowlist = append(d.allowlist, hosts...)
+			d.secrets = append(d.secrets, secrets...)
+		case "model":
+			d.model = exprString(a.Value, params)
+		case "verification_command":
+			d.verifyCommand = exprString(a.Value, params)
+		case "artifacts":
+			d.artifacts = append(d.artifacts, exprStringList(a.Value, params)...)
+		case "secrets":
+			d.secrets = append(d.secrets, exprStringList(a.Value, params)...)
+		}
+	}
+	return d
+}
+
+func mergeDefaults(base, override nodeDefaults) nodeDefaults {
+	out := base
+	if override.image != "" {
+		out.image = override.image
+	}
+	if override.cpu != "" {
+		out.cpu = override.cpu
+	}
+	if override.memory != "" {
+		out.memory = override.memory
+	}
+	if override.isolation != "" {
+		out.isolation = override.isolation
+	}
+	if override.network != "" {
+		out.network = override.network
+	}
+	if override.egress != "" {
+		out.egress = override.egress
+	}
+	if override.gateway != "" {
+		out.gateway = override.gateway
+	}
+	if override.model != "" {
+		out.model = override.model
+	}
+	if override.verifyCommand != "" {
+		out.verifyCommand = override.verifyCommand
+	}
+	if override.timeout > 0 {
+		out.timeout = override.timeout
+	}
+	if override.hasRetries {
+		out.retries = override.retries
+		out.hasRetries = true
+	}
+	out.allowlist = sortedUnique(append(append([]string(nil), base.allowlist...), override.allowlist...))
+	out.secrets = sortedUnique(append(append([]string(nil), base.secrets...), override.secrets...))
+	out.artifacts = sortedUnique(append(append([]string(nil), base.artifacts...), override.artifacts...))
+	return out
+}
+
+func extractGatewayRules(e eusocia.Expr, params map[string]eusocia.Value) (hosts []string, secrets []string) {
+	extractRecord := func(rec map[string]eusocia.Expr) {
+		for k, v := range rec {
+			switch strings.ToLower(k) {
+			case "host", "hosts", "url", "target":
+				hosts = append(hosts, exprStringList(v, params)...)
+			case "secret", "secrets":
+				secrets = append(secrets, exprStringList(v, params)...)
+			}
+		}
+	}
+	extractValueRecord := func(rec map[string]eusocia.Value) {
+		for k, v := range rec {
+			switch strings.ToLower(k) {
+			case "host", "hosts", "url", "target":
+				if v.Kind == eusocia.ValueList {
+					for _, el := range v.List {
+						if s := valueString(el); s != "" {
+							hosts = append(hosts, s)
+						}
+					}
+				} else if s := valueString(v); s != "" {
+					hosts = append(hosts, s)
+				}
+			case "secret", "secrets":
+				if v.Kind == eusocia.ValueList {
+					for _, el := range v.List {
+						if s := valueString(el); s != "" {
+							secrets = append(secrets, s)
+						}
+					}
+				} else if s := valueString(v); s != "" {
+					secrets = append(secrets, s)
+				}
+			}
+		}
+	}
+	switch e.Kind {
+	case eusocia.ExprList:
+		for _, el := range e.List {
+			if el.Kind == eusocia.ExprRecord {
+				extractRecord(el.Record)
+			} else if el.Kind == eusocia.ExprLiteral && el.Literal != nil && el.Literal.Kind == eusocia.ValueMap {
+				extractValueRecord(el.Literal.Map)
+			}
+		}
+	case eusocia.ExprRecord:
+		extractRecord(e.Record)
+	case eusocia.ExprLiteral:
+		if e.Literal == nil {
+			return nil, nil
+		}
+		if e.Literal.Kind == eusocia.ValueList {
+			for _, el := range e.Literal.List {
+				if el.Kind == eusocia.ValueMap {
+					extractValueRecord(el.Map)
+				}
+			}
+		} else if e.Literal.Kind == eusocia.ValueMap {
+			extractValueRecord(e.Literal.Map)
+		}
+	}
+	return hosts, secrets
+}
+
+func isSwarmKind(kindName string) bool {
+	return strings.ToLower(kindName) == "swarm"
+}
+
+func isExecutableKind(kindName string) bool {
+	switch strings.ToLower(kindName) {
+	case "exec", "shell", "run", "cell", "container", "verify", "fw.exec", "worker", "agent", "task", "step", "job":
+		return true
+	default:
+		return false
+	}
+}
+
 // Lower compiles a validated IR into a deterministic AX Plan.
 func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []eusocia.Diagnostic) {
 	if ir == nil {
@@ -187,11 +375,41 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 	if pipeline == "" {
 		pipeline = "workflow"
 	}
+	defaultGatewayName := pipeline + "-gateway"
 
 	plan := &Plan{
 		ir:       ir,
 		Pipeline: pipeline,
 		PlanHash: hash,
+	}
+
+	// Pre-pass: collect swarm group defaults so child workers inherit them.
+	swarmDefaults := make(map[string]nodeDefaults)
+	var collectSwarms func(*eusocia.Region)
+	collectSwarms = func(reg *eusocia.Region) {
+		for i := range reg.Nodes {
+			n := &reg.Nodes[i]
+			if isSwarmKind(n.Kind.Name) {
+				swarmDefaults[n.ID] = extractNodeConfig(n, opts.Params)
+			}
+		}
+		for i := range reg.Children {
+			collectSwarms(&reg.Children[i])
+		}
+	}
+	collectSwarms(&ir.Root)
+
+	enclosingSwarmDefaults := func(nodeID string) nodeDefaults {
+		bestID := ""
+		for sid := range swarmDefaults {
+			if strings.HasPrefix(nodeID, sid+".") && len(sid) > len(bestID) {
+				bestID = sid
+			}
+		}
+		if bestID == "" {
+			return nodeDefaults{}
+		}
+		return swarmDefaults[bestID]
 	}
 
 	deps := make(map[string]map[string]bool)
@@ -205,9 +423,12 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 		deps[to][from] = true
 	}
 
+	rawDeps := make(map[string][]string)
 	allowlistSet := make(map[string]bool)
 	secretSet := make(map[string]bool)
 	templateIdx := make(map[string]bool)
+	gatewayRequested := false
+
 	var collect func(*eusocia.Region)
 	collect = func(reg *eusocia.Region) {
 		for _, e := range reg.Edges {
@@ -215,46 +436,40 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 		}
 		for i := range reg.Nodes {
 			n := &reg.Nodes[i]
-			kind := strings.ToLower(n.Kind.Name)
-			switch kind {
-			case "exec", "shell", "cell", "container", "verify":
-			default:
+			if !isExecutableKind(n.Kind.Name) {
 				continue
 			}
+			merged := mergeDefaults(enclosingSwarmDefaults(n.ID), extractNodeConfig(n, opts.Params))
+
 			step := StepSpec{
-				ID:   n.ID,
-				Name: sanitizeAXName(firstNonEmpty(n.Label, n.ID)),
+				ID:            n.ID,
+				Name:          sanitizeAXName(firstNonEmpty(n.Label, n.ID)),
+				Model:         merged.model,
+				VerifyCommand: merged.verifyCommand,
+				Artifacts:     merged.artifacts,
+				Secrets:       merged.secrets,
 			}
-			if n.Controls.Timeout != nil && *n.Controls.Timeout > 0 {
-				step.Timeout = formatDuration(*n.Controls.Timeout)
+			if n.Kind.Dialect != "" && !strings.EqualFold(n.Kind.Dialect, "core") {
+				step.Kind = n.Kind.Dialect + "." + n.Kind.Name
 			}
-			if n.Controls.Retry != nil {
-				step.Retries = n.Controls.Retry.AdditionalAttempts
+			if merged.timeout > 0 {
+				step.Timeout = formatDuration(merged.timeout)
 			}
-			var image, cpu, memory, network, gateway string
-			var allowlist []string
+			if merged.hasRetries {
+				step.Retries = merged.retries
+			}
 			for _, a := range n.Config {
 				switch a.Name {
-				case "command":
+				case "command", "run":
 					step.Command = exprString(a.Value, opts.Params)
 				case "argv":
 					step.Argv = exprStringList(a.Value, opts.Params)
-				case "image":
-					image = exprString(a.Value, opts.Params)
-				case "cpu":
-					cpu = exprString(a.Value, opts.Params)
-				case "memory":
-					memory = exprString(a.Value, opts.Params)
-				case "network":
-					network = exprString(a.Value, opts.Params)
-				case "network_allowlist":
-					allowlist = append(allowlist, exprStringList(a.Value, opts.Params)...)
-				case "egress", "gateway":
-					gateway = exprString(a.Value, opts.Params)
-				case "artifacts":
-					step.Artifacts = append(step.Artifacts, exprStringList(a.Value, opts.Params)...)
-				case "secrets":
-					step.Secrets = append(step.Secrets, exprStringList(a.Value, opts.Params)...)
+				case "initial_task", "prompt":
+					step.Task = exprString(a.Value, opts.Params)
+				case "resources":
+					step.Resources = append(step.Resources, exprStringList(a.Value, opts.Params)...)
+				case "depends_on", "after":
+					rawDeps[n.ID] = append(rawDeps[n.ID], exprStringList(a.Value, opts.Params)...)
 				case "env":
 					if a.Value.Kind == eusocia.ExprRecord && len(a.Value.Record) > 0 {
 						if step.Env == nil {
@@ -266,7 +481,9 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 					}
 				}
 			}
-			for _, h := range allowlist {
+			step.Resources = sortedUnique(step.Resources)
+
+			for _, h := range merged.allowlist {
 				if strings.TrimSpace(h) != "" {
 					allowlistSet[strings.TrimSpace(h)] = true
 				}
@@ -276,20 +493,44 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 					secretSet[strings.TrimSpace(s)] = true
 				}
 			}
-			if image != "" || cpu != "" || memory != "" || network != "" || len(allowlist) > 0 || gateway != "" {
-				tmplName := sanitizeAXName(pipeline + "-" + firstNonEmpty(n.Label, n.ID))
-				if gateway == "" && (len(allowlist) > 0 || len(step.Secrets) > 0) {
-					gateway = pipeline + "-gateway"
+
+			network := merged.network
+			gateway := strings.TrimSpace(merged.gateway)
+			egressLower := strings.ToLower(strings.TrimSpace(merged.egress))
+			gatewayLower := strings.ToLower(gateway)
+			if egressLower == "none" || egressLower == "deny" {
+				gateway = ""
+				if network == "" {
+					network = "none"
 				}
+			} else {
+				if egressLower == "gateway" || egressLower == "true" || egressLower == "enabled" ||
+					gatewayLower == "gateway" || gatewayLower == "true" || gatewayLower == "enabled" ||
+					strings.EqualFold(strings.TrimSpace(network), "gateway") {
+					gateway = defaultGatewayName
+					gatewayRequested = true
+				}
+				if gateway == "" && (len(merged.allowlist) > 0 || len(step.Secrets) > 0) {
+					gateway = defaultGatewayName
+					gatewayRequested = true
+				}
+				if gateway == defaultGatewayName {
+					gatewayRequested = true
+				}
+			}
+
+			if merged.image != "" || merged.cpu != "" || merged.memory != "" || network != "" || merged.isolation != "" || len(merged.allowlist) > 0 || gateway != "" {
+				tmplName := sanitizeAXName(pipeline + "-" + firstNonEmpty(n.Label, n.ID))
 				if !templateIdx[tmplName] {
 					templateIdx[tmplName] = true
 					plan.Templates = append(plan.Templates, SandboxTemplateSpec{
 						Name:      tmplName,
-						Image:     image,
-						CPU:       cpu,
-						Memory:    memory,
+						Image:     merged.image,
+						CPU:       merged.cpu,
+						Memory:    merged.memory,
+						Isolation: merged.isolation,
 						Network:   network,
-						Allowlist: sortedUnique(allowlist),
+						Allowlist: sortedUnique(merged.allowlist),
 						Gateway:   gateway,
 					})
 				}
@@ -303,6 +544,54 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 	}
 	collect(&ir.Root)
 
+	// Build step resolution maps for depends_on/after attributes.
+	stepIDSet := make(map[string]bool, len(plan.Steps))
+	labelCounts := make(map[string]int, len(plan.Steps))
+	labelToID := make(map[string]string, len(plan.Steps))
+	for _, s := range plan.Steps {
+		stepIDSet[s.ID] = true
+		if s.Name != "" {
+			labelCounts[s.Name]++
+			labelToID[s.Name] = s.ID
+		}
+		if idx := strings.LastIndex(s.ID, "."); idx >= 0 {
+			short := s.ID[idx+1:]
+			if short != s.Name {
+				labelCounts[short]++
+				labelToID[short] = s.ID
+			}
+		}
+	}
+	resolveDep := func(fromStepID, ref string) string {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			return ""
+		}
+		if stepIDSet[ref] {
+			return ref
+		}
+		if idx := strings.LastIndex(fromStepID, "."); idx >= 0 {
+			sibling := fromStepID[:idx+1] + ref
+			if stepIDSet[sibling] {
+				return sibling
+			}
+		}
+		if labelCounts[ref] == 1 {
+			return labelToID[ref]
+		}
+		san := sanitizeAXName(ref)
+		if labelCounts[san] == 1 {
+			return labelToID[san]
+		}
+		return ref
+	}
+	for toID, refs := range rawDeps {
+		for _, ref := range refs {
+			resolved := resolveDep(toID, ref)
+			addDep(toID, resolved)
+		}
+	}
+
 	for i := range plan.Steps {
 		id := plan.Steps[i].ID
 		if len(deps[id]) > 0 {
@@ -315,9 +604,9 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 		}
 	}
 
-	if len(allowlistSet) > 0 || len(secretSet) > 0 {
+	if len(allowlistSet) > 0 || len(secretSet) > 0 || gatewayRequested {
 		plan.Gateways = append(plan.Gateways, GatewaySpec{
-			Name:      pipeline + "-gateway",
+			Name:      defaultGatewayName,
 			Allowlist: sortedKeys(allowlistSet),
 			Secrets:   sortedKeys(secretSet),
 		})
