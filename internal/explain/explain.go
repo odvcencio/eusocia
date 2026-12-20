@@ -579,6 +579,32 @@ func (c *collector) expandEndpoint(name string) []string {
 	return nil
 }
 
+// isRegionContainingAny reports whether endpoint names a region (not a
+// concrete node) whose subtree contains any of targetNodeIDs.
+func (c *collector) isRegionContainingAny(endpoint string, targetNodeIDs []string) bool {
+	if endpoint == "" || len(targetNodeIDs) == 0 {
+		return false
+	}
+	if _, isNode := c.nodeByID[endpoint]; isNode {
+		return false
+	}
+	ids, ok := c.subtreeIDsByName[endpoint]
+	if !ok {
+		if idx := strings.Index(endpoint, "."); idx > 0 {
+			return c.isRegionContainingAny(endpoint[:idx], targetNodeIDs)
+		}
+		return false
+	}
+	for _, tid := range targetNodeIDs {
+		for _, id := range ids {
+			if id == tid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // --- waves ------------------------------------------------------
 
 func (c *collector) waves() ([]Wave, error) {
@@ -652,7 +678,13 @@ func (c *collector) waves() ([]Wave, error) {
 	// Explicit edges.
 	for _, r := range c.regionPtrs {
 		for _, e := range r.Edges {
-			addEdgeExpanded(c.expandEndpoint(e.From.Node), c.expandEndpoint(e.To.Node))
+			froms := c.expandEndpoint(e.From.Node)
+			tos := c.expandEndpoint(e.To.Node)
+			if e.From.Node != e.To.Node &&
+				(c.isRegionContainingAny(e.From.Node, tos) || c.isRegionContainingAny(e.To.Node, froms)) {
+				continue
+			}
+			addEdgeExpanded(froms, tos)
 		}
 	}
 
