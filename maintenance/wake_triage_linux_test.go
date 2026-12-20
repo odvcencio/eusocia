@@ -56,7 +56,31 @@ printf '%s\n' "$response"
 	unexpected := filepath.Join(passDir, "unexpected-buckley-call")
 	t.Setenv("HOOK_UNEXPECTED_CALL", unexpected)
 	buckleyScript := `#!/bin/sh
-case "$*" in
+original="$*"
+brief=
+stage=
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = "--param" ]; then
+		shift
+		case "$1" in
+			brief=*) brief=${1#brief=} ;;
+		esac
+	fi
+	case "$1" in
+		*maintenance/recon.eus*) stage=recon ;;
+		*maintenance/designer.eus*) stage=planner ;;
+	esac
+	shift
+done
+[ -n "$brief" ] || exit 92
+case "$brief" in
+	\{*) exit 93 ;;
+esac
+case "$brief" in
+ *"bounded observation about recovery"*) ;;
+ *) exit 94 ;;
+esac
+case "$original" in
 	*"maintenance/designer.eus"*) response="$BUCKLEY_DESIGNER" ;;
 	*"maintenance/recon.eus"*) response="$BUCKLEY_SCOUT" ;;
 	*) printf '%s\n' "$*" >> "$HOOK_UNEXPECTED_CALL"; exit 91 ;;
@@ -240,5 +264,64 @@ func TestReconcileHooksDefersWhenBudgetIsExhausted(t *testing.T) {
 	}
 	if _, err := os.Stat(unexpected); !os.IsNotExist(err) {
 		t.Fatalf("budget deferral invoked an implementer or unexpected command: stat error = %v", err)
+	}
+}
+
+func TestReconcileHooksRestartWithSeenLedgerMarksPendingEventUncertain(t *testing.T) {
+	maintenanceDir, unexpected := setupHookPlanner(t)
+	configureHookSource(t, "triage-source", "astra")
+
+	now := time.Now()
+	id := "event-restart"
+	if err := submitHook("triage-source", id, strings.NewReader("Persisted evidence must not be triaged twice.")); err != nil {
+		t.Fatal(err)
+	}
+	key := digest([]byte("triage-source\x00" + id))
+	dir := filepath.Dir(ledgerFile(maintenanceDir))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ledgerRaw, err := json.Marshal(map[string]any{
+		"day":            now.UTC().Format(time.DateOnly),
+		"requests":       0,
+		"DesignRequests": 0,
+		"Seen":           map[string]bool{"hook:" + key: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ledgerFile(maintenanceDir), ledgerRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := reconcileHooks(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	event := readSubmittedHook(t, "triage-source", id)
+	if event.Status != "uncertain" {
+		t.Fatalf("hook status = %q, want uncertain", event.Status)
+	}
+
+	if _, err := reconcileHooks(context.Background(), now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	event = readSubmittedHook(t, "triage-source", id)
+	if event.Status != "uncertain" {
+		t.Fatalf("hook status after restart retry = %q, want uncertain", event.Status)
+	}
+
+	ledger, err := loadLedger(maintenanceDir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ledger.Requests != 0 || ledger.DesignRequests != 0 {
+		t.Fatalf("seen hook was triaged again despite available quota: requests=%d design requests=%d",
+			ledger.Requests, ledger.DesignRequests)
+	}
+	if !ledger.Seen["hook:"+key] {
+		t.Fatal("ledger lost the hook's seen fingerprint")
+	}
+	if _, err := os.Stat(unexpected); !os.IsNotExist(err) {
+		t.Fatalf("seen hook invoked an unexpected command: stat error = %v", err)
 	}
 }

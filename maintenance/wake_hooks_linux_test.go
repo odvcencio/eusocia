@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func useHookTempDir(t *testing.T) {
@@ -209,5 +210,41 @@ func TestReadHooksRequiresPrivateConfiguration(t *testing.T) {
 	}
 	if _, err := readHooks(); err == nil {
 		t.Fatal("readHooks accepted a non-private configuration file")
+	}
+}
+
+func TestReconcileWakeOnlyHookDispatchesOnce(t *testing.T) {
+	reconcile, markerCount := setupWake(t)
+	writeTestHookConfig(t, hookConfig{
+		Sources: map[string]string{"partner:v1": "wake"},
+	})
+
+	now := time.Now()
+	reconcile(now)
+	if got := markerCount(); got != 1 {
+		t.Fatalf("initial reconciliation wake count = %d, want 1", got)
+	}
+
+	const source, id, body = "partner:v1", "item-1", "inert hook evidence"
+	if err := submitHook(source, id, strings.NewReader(body)); err != nil {
+		t.Fatalf("submitHook: %v", err)
+	}
+	reconcile(now.Add(time.Second))
+	if got := markerCount(); got != 2 {
+		t.Fatalf("wake-only hook dispatch count = %d, want 2", got)
+	}
+
+	if err := submitHook(source, id, strings.NewReader(body)); err != nil {
+		t.Fatalf("submit duplicate hook: %v", err)
+	}
+	reconcile(now.Add(2 * time.Second))
+	if got := markerCount(); got != 2 {
+		t.Fatalf("duplicate receipt wake count = %d, want 2", got)
+	}
+
+	// Reconcile again to verify the completed hook is not redispatched after restart.
+	reconcile(now.Add(3 * time.Second))
+	if got := markerCount(); got != 2 {
+		t.Fatalf("restart wake count = %d, want 2", got)
 	}
 }

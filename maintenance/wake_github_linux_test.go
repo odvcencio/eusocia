@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -206,5 +207,83 @@ func TestPollGitHubRetriesPersistentFailures(t *testing.T) {
 	}
 	if got := len(fakeGitHubCalls(t)); got <= secondCount {
 		t.Fatalf("pollGitHub did not make a recovery request: calls %d -> %d", secondCount, got)
+	}
+}
+
+func TestPollGitHubPaginatesTimestampTiesAndPersistsProgress(t *testing.T) {
+	setupFakeGitHub(t)
+
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	if _, err := pollGitHub(ctx, now); err != nil {
+		t.Fatalf("initial pollGitHub: %v", err)
+	}
+
+	timestamp := now.Format(time.RFC3339)
+	rows := make([]string, 0, 100)
+	for i := 1; i <= 100; i++ {
+		rows = append(rows, `{"number":`+strconv.Itoa(i)+`,"title":"same timestamp","body":"","updated_at":"`+timestamp+`"}`)
+	}
+	writeFixture := func(name, content string) {
+		t.Helper()
+		path := filepath.Join(os.Getenv("GH_FIXTURES"), name+".json")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatalf("write %s fixture: %v", name, err)
+		}
+	}
+	writeFixture("tie-page1", "["+strings.Join(rows, ",")+"]")
+	writeFixture("tie-page2", `[
+		{"number":100,"title":"duplicate tie","body":"","updated_at":"`+timestamp+`"},
+		{"number":101,"title":"final tie","body":"","updated_at":"`+timestamp+`"}
+	]`)
+
+	t.Setenv("GH_MODE", "tie-page1")
+	firstPageAt := now.Add(5 * time.Minute)
+	if _, err := pollGitHub(ctx, firstPageAt); err != nil {
+		t.Fatalf("pollGitHub first tie page: %v", err)
+	}
+
+	statePath := wakeDir + "/github.json"
+	var state githubPollState
+	if err := readJSON(statePath, &state); err != nil {
+		t.Fatalf("read progress after first tie page: %v", err)
+	}
+	if state.Page != 2 {
+		t.Fatalf("page after full tie page = %d, want 2", state.Page)
+	}
+	if !state.Watermark.Equal(now) || !state.BatchMax.Equal(now) {
+		t.Fatalf("progress after first tie page = watermark %s, batch max %s; want watermark %s and matching batch max", state.Watermark, state.BatchMax, now)
+	}
+
+	t.Setenv("GH_MODE", "tie-page2")
+	finalPageAt := now.Add(10 * time.Minute)
+	if _, err := pollGitHub(ctx, finalPageAt); err != nil {
+		t.Fatalf("pollGitHub final tie page: %v", err)
+	}
+
+	calls := fakeGitHubCalls(t)
+	if len(calls) != 3 {
+		t.Fatalf("gh call count = %d, want baseline plus two tie pages: %#v", len(calls), calls)
+	}
+	if !strings.Contains(calls[1], "page=1") || !strings.Contains(calls[2], "page=2") {
+		t.Fatalf("tie-page requests did not advance from page 1 to page 2: %#v", calls)
+	}
+
+	events, err := pendingHooks()
+	if err != nil {
+		t.Fatalf("pendingHooks: %v", err)
+	}
+	if len(events) != 101 {
+		t.Fatalf("pending event count = %d, want 101 unique updates after deduplicating the repeated tie", len(events))
+	}
+
+	if err := readJSON(statePath, &state); err != nil {
+		t.Fatalf("read final GitHub progress: %v", err)
+	}
+	if state.Page != 0 || !state.Watermark.Equal(now) || !state.BatchMax.IsZero() {
+		t.Fatalf("final progress = page %d, watermark %s, batch max %s; want page 0, watermark %s, and empty batch max", state.Page, state.Watermark, state.BatchMax, now)
+	}
+	if !state.LastSuccess.Equal(finalPageAt) || state.Failures != 0 {
+		t.Fatalf("final success progress = last success %s, failures %d; want %s and 0 failures", state.LastSuccess, state.Failures, finalPageAt)
 	}
 }
