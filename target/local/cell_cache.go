@@ -560,6 +560,25 @@ func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (str
 		TargetOS:        "local",
 		CellImageDigest: ec.st.cellImageForNode(node.ID),
 	})
+	var adapterSHA256 string
+	var adapterConfig map[string]eusocia.Value
+	if ec.st != nil {
+		if entry, ok := adapterEntryFor(ec.st, kindName(node), node.Kind.Dialect); ok {
+			adapterSHA256 = entry.SHA256
+			cfg := make(map[string]eusocia.Value)
+			for _, a := range node.Config {
+				if genericConfigAttrs[a.Name] || len(exprSecretNames(a.Value)) > 0 {
+					continue
+				}
+				if v, evalErr := ec.eval(a.Value); evalErr == nil {
+					cfg[a.Name] = v
+				}
+			}
+			if len(cfg) > 0 {
+				adapterConfig = cfg
+			}
+		}
+	}
 	key := execution.StepKey(execution.StepKeyInput{
 		NodeSemantics:     node.Kind,
 		Command:           shellCmd,
@@ -569,6 +588,8 @@ func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (str
 		Env:               envMap,
 		InputTreeDigest:   wsDigest,
 		EnvironmentDigest: envDigest,
+		AdapterSHA256:     adapterSHA256,
+		AdapterConfig:     adapterConfig,
 		CacheKeys:         resolvedKeys,
 	})
 	return key, wsDigest, envDigest, true

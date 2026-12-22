@@ -436,6 +436,8 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	if workDir == "" {
 		workDir = "."
 	}
+	lockPath, discoveredSchemas := discoverAdapters(workDir, fileOverride, pf.get("lockfile"), copts.AdapterSchemas)
+	copts.AdapterSchemas = discoveredSchemas
 	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
 	receipt, diags, exitCode, execErr := resumeStoredRun(context.Background(), resumeRunRequest{
 		RunID:               runID,
@@ -450,7 +452,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		RemoteCacheReadOnly: remoteRO,
 		NoCache:             pf.boolean("no-cache"),
 		RefreshCache:        pf.boolean("refresh-cache"),
-		LockfilePath:        pf.get("lockfile"),
+		LockfilePath:        lockPath,
 		PipelineID:          pf.get("pipeline"),
 		CompileOpts:         copts,
 	})
@@ -605,8 +607,13 @@ func renderRunReceipt(command string, receipt eusocia.Receipt, execErr error, fo
 			fmt.Fprintf(stdout, "Status: %s\n", receipt.Diagnostic.Status)
 			fmt.Fprintf(stdout, "Duration: %dms\n", receipt.Diagnostic.TotalDurationMS)
 			for _, st := range receipt.Diagnostic.Steps {
-				fmt.Fprintf(stdout, "  step %s (%s): status=%s duration=%dms\n",
-					st.NodeID, st.Kind, st.Status, st.DurationMS)
+				if st.Error != "" {
+					fmt.Fprintf(stdout, "  step %s (%s): status=%s duration=%dms error=%s\n",
+						st.NodeID, st.Kind, st.Status, st.DurationMS, st.Error)
+				} else {
+					fmt.Fprintf(stdout, "  step %s (%s): status=%s duration=%dms\n",
+						st.NodeID, st.Kind, st.Status, st.DurationMS)
+				}
 			}
 		}
 	}

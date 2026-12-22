@@ -32,6 +32,7 @@ type ControlOptions struct {
 	RunsDir         string
 	HistoryDir      string
 	HistoryBackend  string
+	AdapterSchemas  []string
 	LocalOpts       local.LocalOptions
 	Visibility      Visibility
 	DefaultWorkflow string
@@ -58,6 +59,7 @@ type ControlCenter struct {
 	defaultTab     string
 	historyDir     string
 	historyBackend string
+	adapterSchemas []string
 	opts           local.LocalOptions
 	visibility     Visibility
 	store          *journal.Store
@@ -153,6 +155,7 @@ func NewControlCenter(ctx context.Context, opts ControlOptions) (*ControlCenter,
 		defaultTab:     defaultTab,
 		historyDir:     historyDir,
 		historyBackend: backend,
+		adapterSchemas: append([]string(nil), opts.AdapterSchemas...),
 		opts:           opts.LocalOpts,
 		visibility:     opts.Visibility,
 		store:          db,
@@ -334,7 +337,7 @@ func (c *ControlCenter) compileManagedFile(id, file string, adHoc bool) *managed
 		}
 		return mw
 	}
-	ir, diags, err := compile.Source(file, src, compile.Options{TargetName: local.TargetID})
+	ir, diags, err := compile.Source(file, src, compile.Options{TargetName: local.TargetID, AdapterSchemas: c.adapterSchemas})
 	if err != nil {
 		mw.compileErr = err.Error()
 	} else if ir == nil || eusocia.HasErrors(diags) {
@@ -639,7 +642,7 @@ func (c *ControlCenter) Dispatch(cmd Command) error {
 		if cmd.Action == "resume" {
 			_, state, err := c.store.OpenRun(runID)
 			if err == nil && len(state.Params) > 0 {
-				if ir, ds, cerr := compile.File(mw.file, compile.Options{TargetName: local.TargetID, Params: state.Params}); cerr == nil && !eusocia.HasErrors(ds) && ir != nil {
+				if ir, ds, cerr := compile.File(mw.file, compile.Options{TargetName: local.TargetID, Params: state.Params, AdapterSchemas: c.adapterSchemas}); cerr == nil && !eusocia.HasErrors(ds) && ir != nil {
 					if lowered, lds := local.NewTarget().Lower(ir, eusocia.LowerOptions{Params: extraBindings(ir, state.Params)}); !eusocia.HasErrors(lds) && lowered != nil {
 						plan = lowered
 					}
@@ -787,8 +790,9 @@ func (c *ControlCenter) compileRequest(req DispatchRequest) (filePath string, ir
 		return "", nil, explain.Report{}, nil, nil, err.Error()
 	}
 	compiledIR, compDiags, err := compile.Source(name, srcBytes, compile.Options{
-		TargetName: local.TargetID,
-		Params:     params,
+		TargetName:     local.TargetID,
+		AdapterSchemas: c.adapterSchemas,
+		Params:         params,
 	})
 	if err != nil {
 		return "", nil, explain.Report{}, nil, nil, err.Error()

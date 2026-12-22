@@ -408,18 +408,20 @@ func EnvironmentDigest(in EnvIdentityInput) string {
 
 // StepKeyInput captures the normalized inputs defining one cacheable node computation.
 type StepKeyInput struct {
-	NodeSemantics     any               `json:"node_semantics"`
-	Command           string            `json:"command,omitempty"`
-	Argv              []string          `json:"argv,omitempty"`
-	WorkingDir        string            `json:"working_dir,omitempty"`
-	Params            map[string]string `json:"params,omitempty"`
-	Env               map[string]string `json:"env,omitempty"`
-	InputTreeDigest   string            `json:"input_tree_digest,omitempty"`
-	DepOutputDigests  map[string]string `json:"dep_output_digests,omitempty"`
-	EnvironmentDigest string            `json:"environment_digest,omitempty"`
-	AdapterDigest     string            `json:"adapter_digest,omitempty"`
-	CacheKeys         []string          `json:"cache_keys,omitempty"`
-	SchemaVersion     string            `json:"schema_version,omitempty"`
+	NodeSemantics     any                      `json:"node_semantics"`
+	Command           string                   `json:"command,omitempty"`
+	Argv              []string                 `json:"argv,omitempty"`
+	WorkingDir        string                   `json:"working_dir,omitempty"`
+	Params            map[string]string        `json:"params,omitempty"`
+	Env               map[string]string        `json:"env,omitempty"`
+	InputTreeDigest   string                   `json:"input_tree_digest,omitempty"`
+	DepOutputDigests  map[string]string        `json:"dep_output_digests,omitempty"`
+	EnvironmentDigest string                   `json:"environment_digest,omitempty"`
+	AdapterDigest     string                   `json:"adapter_digest,omitempty"`
+	AdapterSHA256     string                   `json:"adapter_sha256,omitempty"`
+	AdapterConfig     map[string]eusocia.Value `json:"adapter_config,omitempty"`
+	CacheKeys         []string                 `json:"cache_keys,omitempty"`
+	SchemaVersion     string                   `json:"schema_version,omitempty"`
 }
 
 // StepKey returns the domain-separated SHA-256 cache key for a computation.

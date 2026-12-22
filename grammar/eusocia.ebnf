@@ -3,7 +3,8 @@
    Fields, aliases, precedence, and reserved-context annotations are ignored. *)
 (* extras: /\s+/, line_comment *)
 source = { item };
-item = use_decl | target_decl | param_decl | let_decl | defaults_decl | template_decl | fn_decl | for_decl | after_clause | retry_clause | ident_or_attr_stmt | loop_stmt;
+item = use_decl | target_decl | param_decl | let_decl | defaults_decl | template_decl | fn_decl | for_decl | after_clause | retry_clause | kw_attr_stmt | ident_or_attr_stmt | loop_stmt;
+kw_attr = "target" | "param" | "let" | "defaults" | "template" | "fn" | "for" | "for_each" | "after" | "retry" | "use" | "in" | "loop" | "until";
 use_decl = "use", qualified_name, [ "as", identifier ];
 target_decl = "target", (identifier | string);
 param_decl = "param", typed_param, [ "=", pipe_or_expr ];
@@ -19,6 +20,7 @@ after_clause = "after", (identifier, { ",", identifier } | "[", identifier, { ",
 retry_clause = "retry", integer, [ "backoff", duration, [ "fallback", call_or_ref ] ];
 call_or_ref = qualified_name, [ args_parens ];
 ident_or_attr_stmt = qualified_name, (attribute_tail | invocation_pipe_tail);
+kw_attr_stmt = kw_attr, attribute_tail;
 attribute_tail = "=", pipe_or_expr;
 invocation_pipe_tail = [ string ], [ args_parens ], [ block_body ], { "|>", pipe_rhs };
 loop_stmt = loop_expr, { "|>", pipe_rhs };
@@ -41,7 +43,7 @@ argument = named_argument | value_expr;
 named_argument = identifier, "=", value_expr;
 list_expr = "[", [ value_expr, { ",", value_expr }, [ "," ] ], "]";
 record_expr = "{", [ record_entry, { ",", record_entry }, [ "," ] ], "}";
-record_entry = (identifier | string), "=", value_expr;
+record_entry = (identifier | kw_attr | string), "=", value_expr;
 parenthesized_expr = "(", value_expr, ")";
 block_body = "{", { item }, "}";
 qualified_name = identifier, { ".", identifier };

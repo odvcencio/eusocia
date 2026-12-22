@@ -799,6 +799,17 @@ func nodeConfig(n *eusocia.Node, name string) (eusocia.Expr, bool) {
 // nodeRunCommand returns the shell command line for a node: its
 // structured argv (shell-escaped) when present, otherwise its raw
 // shell command.
+func adapterRunCommand(n *eusocia.Node) (string, bool) {
+	if n == nil || n.Kind.Dialect == "" || strings.EqualFold(n.Kind.Dialect, "core") {
+		return "", false
+	}
+	parts := []string{"eusocia", "run", "--no-cache", "--target-node", shellQuote(n.ID)}
+	if strings.TrimSpace(n.Origin.File) != "" {
+		parts = append(parts, shellQuote(n.Origin.File))
+	}
+	return strings.Join(parts, " "), true
+}
+
 func nodeRunCommand(n *eusocia.Node) (string, bool) {
 	if e, ok := nodeConfig(n, "argv"); ok {
 		if cmd := argvToShell(e); strings.TrimSpace(cmd) != "" {
@@ -1525,6 +1536,12 @@ func (l *lowerer) appendNodeSteps(idx int, n *eusocia.Node) {
 		display = n.Kind.Name
 	}
 	runCmd, hasRun := nodeRunCommand(n)
+	if !hasRun {
+		if adapterCmd, ok := adapterRunCommand(n); ok {
+			runCmd = adapterCmd
+			hasRun = true
+		}
+	}
 	if !hasRun {
 		runCmd = "echo " + shellQuote(display)
 	}

@@ -21,6 +21,8 @@ func cmdUI(args []string, stdout, stderr io.Writer) int {
 		{name: "backend", hasValue: true},
 		{name: "remote-cache", aliases: []string{"remote_cache"}, hasValue: true},
 		{name: "remote-cache-readonly", aliases: []string{"remote_cache_readonly"}},
+		{name: "lockfile", hasValue: true},
+		{name: "adapter-schema", aliases: []string{"adapter_schema"}, hasValue: true},
 		{name: "redact-labels"},
 	})
 	if err != nil {
@@ -50,9 +52,11 @@ func cmdUI(args []string, stdout, stderr io.Writer) int {
 		RunsDir:        pf.get("runs-dir"),
 		HistoryDir:     pf.get("history-dir"),
 		HistoryBackend: pf.get("backend"),
+		AdapterSchemas: pf.getAll("adapter-schema"),
 		LocalOpts: local.LocalOptions{
 			HistoryBackend:      pf.get("backend"),
 			RunsDir:             pf.get("runs-dir"),
+			LockfilePath:        pf.get("lockfile"),
 			RemoteCacheURL:      remoteURL,
 			RemoteCacheToken:    remoteToken,
 			RemoteCacheReadOnly: remoteRO,

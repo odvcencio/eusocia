@@ -74,6 +74,7 @@ type AdapterLockEntry struct {
 	Dialect string   `json:"dialect"`
 	Command string   `json:"command"`
 	Args    []string `json:"args,omitempty"`
+	Schema  string   `json:"schema,omitempty"`
 	SHA256  string   `json:"sha256"`
 	Sandbox string   `json:"sandbox,omitempty"`
 }

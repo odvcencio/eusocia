@@ -89,6 +89,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	start := time.Now()
 	st := newExecState(rt, opts, lf, ir, params, remoteCache)
 	defer st.destroyCells()
+	defer st.closeAdapterPool()
 
 	pipelineID := pipelineIDFor(ir, opts)
 	sourcePath := opts.SourcePath
@@ -451,19 +452,20 @@ type execState struct {
 	baseVars map[string]eusocia.Value
 	slowWarn *time.Duration
 
-	mu          sync.Mutex
-	outputs     map[string]eusocia.Value
-	nodeOutputs map[string]map[string]eusocia.Value
-	nodeStatus  map[string]string
-	steps       []eusocia.StepDiagnostic
-	cost        int64
-	firstErr    error
+	mu               sync.Mutex
+	outputs          map[string]eusocia.Value
+	nodeOutputs      map[string]map[string]eusocia.Value
+	nodeStatus       map[string]string
+	steps            []eusocia.StepDiagnostic
+	cost             int64
+	firstErr         error
 	activeCells      map[string]eusocia.CellInstance
 	activeCellImages map[string]string
 	cellImages       []string
-	cellCaps        *eusocia.CellCapabilities
-	cellTeardownErr error
-	actionCache     *cache.ActionCache
+	cellCaps         *eusocia.CellCapabilities
+	cellTeardownErr  error
+	actionCache      *cache.ActionCache
+	adapterPool      *stdio.SessionPool
 
 	runLog      *journal.RunLog
 	runID       string
@@ -495,6 +497,7 @@ func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockf
 		nodeOutputs: make(map[string]map[string]eusocia.Value),
 		nodeStatus:  make(map[string]string),
 		activeCells: make(map[string]eusocia.CellInstance),
+		adapterPool: stdio.NewSessionPool(),
 	}
 	if !opts.NoCache {
 		cacheDir := opts.CacheDir
@@ -1439,14 +1442,21 @@ func collectRegionExports(ctx context.Context, r *eusocia.Region, st *execState,
 
 // --- node execution --------------------------------------------------------
 
+func (st *execState) closeAdapterPool() {
+	if st != nil && st.adapterPool != nil {
+		st.adapterPool.Close()
+	}
+}
+
 type nodeResult struct {
-	status   string
-	outputs  map[string]eusocia.Value
-	cost     int64
-	adapter  string
-	evidence []string
-	cacheHit bool
-	err      error
+	status    string
+	outputs   map[string]eusocia.Value
+	cost      int64
+	adapter   string
+	evidence  []string
+	cacheHit  bool
+	stepError string
+	err       error
 }
 
 func infraResult(err error) nodeResult {
@@ -1579,6 +1589,7 @@ func recordAttemptStep(st *execState, node *eusocia.Node, regionID string, attem
 		Adapter:         res.adapter,
 		CacheHit:        res.cacheHit,
 		SlowWarning:     st.isSlow(dur),
+		Error:           res.stepError,
 		EvidenceDigests: res.evidence,
 	})
 }
@@ -1729,7 +1740,7 @@ func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 	name := kindName(node)
 	dialect := node.Kind.Dialect
 	if entry, ok := adapterEntryFor(st, name, dialect); ok {
-		return execAdapter(attemptCtx, parentCtx, node, ec, entry, envPairs, secretsMap)
+		return execAdapter(attemptCtx, parentCtx, node, ec, entry, envPairs, secretsMap, preds)
 	}
 	switch name {
 	case "shell", "worker", "agent":
@@ -2254,7 +2265,7 @@ var genericConfigAttrs = map[string]bool{
 	"dir": true, "cwd": true, "cache": true, "budget": true,
 }
 
-func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, entry eusocia.AdapterLockEntry, envPairs []string, secretsMap map[string]string) nodeResult {
+func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, entry eusocia.AdapterLockEntry, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
 	st := ec.st
 	dir := workingDir(ec, node)
 	kind := node.Kind.Name
@@ -2293,21 +2304,17 @@ func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec e
 			}
 		}
 	}
+	if stdin := stdinForNode(ec, node, preds); stdin != "" {
+		artifacts["stdin"] = stdin
+		if _, has := config["stdin"]; !has {
+			config["stdin"] = strVal(stdin)
+		}
+	}
 	var timeoutMS int64
 	if d := nodeTimeout(ec, node); d > 0 {
 		timeoutMS = d.Milliseconds()
 	}
 
-	var ropts []stdio.RunnerOption
-	if st.opts.OnEvent != nil {
-		fn := st.opts.OnEvent
-		ropts = append(ropts, stdio.WithOnEvent(fn))
-	}
-	if len(envPairs) > 0 {
-		ropts = append(ropts, stdio.WithEnv(envPairs...))
-	}
-	runner := stdio.NewRunner(entry, ropts...)
-	runner.Dir = dir
 	req := eusocia.AdapterInvokeRequest{
 		NodeID:       node.ID,
 		Kind:         kind,
@@ -2317,7 +2324,26 @@ func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec e
 		WorkspaceDir: dir,
 		TimeoutMS:    timeoutMS,
 	}
-	result, diag, err := runner.Run(attemptCtx, req)
+	var (
+		result eusocia.AdapterResult
+		diag   eusocia.StepDiagnostic
+		err    error
+	)
+	if st != nil && st.adapterPool != nil {
+		result, diag, err = st.adapterPool.Run(attemptCtx, entry, dir, envPairs, req, st.opts.OnEvent, nil)
+	} else {
+		var ropts []stdio.RunnerOption
+		if st.opts.OnEvent != nil {
+			fn := st.opts.OnEvent
+			ropts = append(ropts, stdio.WithOnEvent(fn))
+		}
+		if len(envPairs) > 0 {
+			ropts = append(ropts, stdio.WithEnv(envPairs...))
+		}
+		runner := stdio.NewRunner(entry, ropts...)
+		runner.Dir = dir
+		result, diag, err = runner.Run(attemptCtx, req)
+	}
 	status := result.Status
 	if status == "" {
 		status = statusInfra
@@ -2332,7 +2358,11 @@ func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec e
 			status = statusInfra
 		}
 	}
-	outputs := make(map[string]eusocia.Value, len(result.Outputs)+2)
+	stepErr := strings.TrimSpace(result.Error)
+	if stepErr == "" && resErr != nil {
+		stepErr = resErr.Error()
+	}
+	outputs := make(map[string]eusocia.Value, len(result.Outputs)+3)
 	for k, v := range result.Outputs {
 		outputs[k] = v
 	}
@@ -2344,17 +2374,23 @@ func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec e
 			outputs["stdout"] = v
 		}
 	}
+	if stepErr != "" {
+		if _, ok := outputs["error"]; !ok {
+			outputs["error"] = strVal(stepErr)
+		}
+	}
 	adapter := diag.Adapter
 	if adapter == "" {
 		adapter = adapterDisplayName(entry)
 	}
 	return nodeResult{
-		status:   status,
-		outputs:  outputs,
-		cost:     result.CostMicrosUSD,
-		adapter:  adapter,
-		evidence: diag.EvidenceDigests,
-		err:      resErr,
+		status:    status,
+		outputs:   outputs,
+		cost:      result.CostMicrosUSD,
+		adapter:   adapter,
+		evidence:  diag.EvidenceDigests,
+		stepError: stepErr,
+		err:       resErr,
 	}
 }
 
@@ -3030,14 +3066,32 @@ func irDigestMode(ir *eusocia.IR) string {
 	return find(&ir.Root)
 }
 
+func walkNestedMap(v eusocia.Value, path string) (eusocia.Value, bool) {
+	if path == "" {
+		return v, true
+	}
+	cur := v
+	for _, seg := range strings.Split(path, ".") {
+		if cur.Kind != eusocia.ValueMap {
+			return eusocia.Value{}, false
+		}
+		next, ok := cur.Map[seg]
+		if !ok {
+			return eusocia.Value{}, false
+		}
+		cur = next
+	}
+	return cur, true
+}
+
 func (ec evalCtx) lookupIdent(name string) eusocia.Value {
 	if ec.vars != nil {
 		if v, ok := ec.vars[name]; ok {
 			return v
 		}
-		if base, field, hasDot := strings.Cut(name, "."); hasDot {
-			if bval, ok := ec.vars[base]; ok && bval.Kind == eusocia.ValueMap {
-				if fv, exists := bval.Map[field]; exists {
+		if base, rest, hasDot := strings.Cut(name, "."); hasDot {
+			if bval, ok := ec.vars[base]; ok {
+				if fv, exists := walkNestedMap(bval, rest); exists {
 					return fv
 				}
 			}
@@ -3064,7 +3118,7 @@ func (ec evalCtx) lookupIdent(name string) eusocia.Value {
 }
 
 func (ec evalCtx) interpolateKnownVars(s string) string {
-	if !strings.Contains(s, "${") || len(ec.vars) == 0 {
+	if !strings.Contains(s, "${") || (len(ec.vars) == 0 && ec.st == nil) {
 		return s
 	}
 	var b strings.Builder
@@ -3085,6 +3139,13 @@ func (ec evalCtx) interpolateKnownVars(s string) string {
 		key := strings.TrimSpace(s[start : start+end])
 		if val, ok := ec.lookupVarOnly(key); ok {
 			b.WriteString(valueToString(val))
+		} else if ident, port, hasDot := strings.Cut(key, "."); hasDot {
+			pv := ec.resolvePort(ident, port)
+			if pv.Kind != eusocia.ValueNull && pv.Kind != "" {
+				b.WriteString(valueToString(pv))
+			} else {
+				b.WriteString(s[i+idx : start+end+1])
+			}
 		} else {
 			b.WriteString(s[i+idx : start+end+1])
 		}
@@ -3100,9 +3161,9 @@ func (ec evalCtx) lookupVarOnly(key string) (eusocia.Value, bool) {
 	if v, ok := ec.vars[key]; ok {
 		return v, true
 	}
-	if base, field, hasDot := strings.Cut(key, "."); hasDot {
-		if bval, ok := ec.vars[base]; ok && bval.Kind == eusocia.ValueMap {
-			if fv, exists := bval.Map[field]; exists {
+	if base, rest, hasDot := strings.Cut(key, "."); hasDot {
+		if bval, ok := ec.vars[base]; ok {
+			if fv, exists := walkNestedMap(bval, rest); exists {
 				return fv, true
 			}
 		}
@@ -3111,21 +3172,59 @@ func (ec evalCtx) lookupVarOnly(key string) (eusocia.Value, bool) {
 }
 
 func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
-	if ident != "" && port != "" && ec.st != nil {
-		if v, ok := ec.st.getNodeOutput(ident, port); ok {
-			return v
+	firstPort, rest, hasRest := strings.Cut(port, ".")
+	if ident != "" && firstPort != "" && ec.st != nil {
+		if v, ok := ec.st.getNodeOutput(ident, firstPort); ok {
+			if !hasRest {
+				return v
+			}
+			if nested, ok := walkNestedMap(v, rest); ok {
+				return nested
+			}
+		}
+		if v, ok := ec.st.getGlobalOutput(ident + "." + firstPort); ok {
+			if !hasRest {
+				return v
+			}
+			if nested, ok := walkNestedMap(v, rest); ok {
+				return nested
+			}
 		}
 		if v, ok := ec.st.getGlobalOutput(ident + "." + port); ok {
 			return v
 		}
-		base := ec.lookupIdent(ident)
-		if base.Kind == eusocia.ValueMap {
-			if v, ok := base.Map[port]; ok {
-				return v
+		// Handle multi-segment ExprPort where the compiler split on the last dot
+		// (e.g. Ident="consume.json", Port="answer" or Ident="consume.json.nested", Port="label").
+		if strings.Contains(ident, ".") {
+			full := ident + "." + port
+			parts := strings.Split(full, ".")
+			for split := len(parts) - 2; split >= 1; split-- {
+				nodeRef := strings.Join(parts[:split], ".")
+				portName := parts[split]
+				nestedPath := strings.Join(parts[split+1:], ".")
+				if v, ok := ec.st.getNodeOutput(nodeRef, portName); ok {
+					if nested, ok := walkNestedMap(v, nestedPath); ok {
+						return nested
+					}
+				}
+				if v, ok := ec.st.findNodeOutputBySuffix(nodeRef, portName); ok {
+					if nested, ok := walkNestedMap(v, nestedPath); ok {
+						return nested
+					}
+				}
 			}
 		}
-		if v, ok := ec.st.findNodeOutputBySuffix(ident, port); ok {
-			return v
+		base := ec.lookupIdent(ident)
+		if nested, ok := walkNestedMap(base, port); ok {
+			return nested
+		}
+		if v, ok := ec.st.findNodeOutputBySuffix(ident, firstPort); ok {
+			if !hasRest {
+				return v
+			}
+			if nested, ok := walkNestedMap(v, rest); ok {
+				return nested
+			}
 		}
 	}
 	if ident == "" && strings.Contains(port, ".") {
@@ -3137,15 +3236,30 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 	}
 	if ident == "" && ec.st != nil {
 		if ec.nodeID != "" {
-			if v, ok := ec.st.getNodeOutput(ec.nodeID, port); ok {
-				return v
+			if v, ok := ec.st.getNodeOutput(ec.nodeID, firstPort); ok {
+				if !hasRest {
+					return v
+				}
+				if nested, ok := walkNestedMap(v, rest); ok {
+					return nested
+				}
 			}
 		}
-		if v, ok := ec.st.getGlobalOutput(port); ok {
-			return v
+		if v, ok := ec.st.getGlobalOutput(firstPort); ok {
+			if !hasRest {
+				return v
+			}
+			if nested, ok := walkNestedMap(v, rest); ok {
+				return nested
+			}
 		}
-		if v, ok := ec.st.findPort(port); ok {
-			return v
+		if v, ok := ec.st.findPort(firstPort); ok {
+			if !hasRest {
+				return v
+			}
+			if nested, ok := walkNestedMap(v, rest); ok {
+				return nested
+			}
 		}
 	}
 	return nullVal()

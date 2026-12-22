@@ -97,6 +97,7 @@ func Validate(ir *eusocia.IR, opts Options) []eusocia.Diagnostic {
 	v.checkRegion(&ir.Root, nil)
 	// Graph-wide checks over every edge in every region.
 	v.checkCyclesAndOrdering()
+	v.diags = append(v.diags, checkOutputPorts(ir, opts)...)
 	return v.diags
 }
 

@@ -128,8 +128,8 @@ Commands:
   parse [--format sexpr|json] <file.eus>
   check [--allow-sunset] [--target NAME] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
   fmt [--check|-w] <file.eus>
-  ui [--port PORT] [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--redact-labels] [file.eus]...  Open the Eusocia control center
-  serve [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--webhook-addr ADDR] [--webhook-secret SECRET] [--max-concurrent N] [--recover-interval DUR] [--recover-crashed] [--watch PATH=FILE]... [--ui] [--ui-port PORT] [--redact-labels] [file.eus]...  Run webhook, watch, recovery, and UI daemon
+  ui [--port PORT] [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--redact-labels] [file.eus]...  Open the Eusocia control center
+  serve [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--webhook-addr ADDR] [--webhook-secret SECRET] [--max-concurrent N] [--recover-interval DUR] [--recover-crashed] [--watch PATH=FILE]... [--ui] [--ui-port PORT] [--redact-labels] [file.eus]...  Run webhook, watch, recovery, and UI daemon
   explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--target-node NAME]... [--from-node NAME]... [--format text|json] <file.eus>
   emit [--target eusocia-ir-json|github-actions|slurm|ax] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--target-node NAME]... [--from-node NAME]... [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
@@ -143,6 +143,9 @@ Commands:
   stop [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-id>
   cancel [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-id>
   adapters verify <eusocia.adapters.lock>
+  adapters list [eusocia.adapters.lock]
+  adapters pin --dialect D --command CMD [--name N] [--schema PATH] [--out FILE] [-- arg...]
+  adapters doctor [eusocia.adapters.lock]
   history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
   history compact [--dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]
   history search [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--kind run|sunset|resolution] [--limit N] [--format text|json] <query>
@@ -567,6 +570,7 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usageError(stderr, "check", err)
 	}
+	_, copts.AdapterSchemas = discoverAdapters(".", file, "", copts.AdapterSchemas)
 	_, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "check", err)
@@ -670,6 +674,7 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usageError(stderr, "explain", err)
 	}
+	_, copts.AdapterSchemas = discoverAdapters(".", file, "", copts.AdapterSchemas)
 	ir, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "explain", err)
@@ -731,6 +736,7 @@ func cmdEmit(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usageError(stderr, "emit", err)
 	}
+	_, copts.AdapterSchemas = discoverAdapters(".", file, "", copts.AdapterSchemas)
 	ir, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "emit", err)
@@ -780,6 +786,12 @@ func cmdAdapters(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	case "verify":
 		return cmdAdaptersVerify(args[1:], stdout, stderr)
+	case "list":
+		return cmdAdaptersList(args[1:], stdout, stderr)
+	case "pin":
+		return cmdAdaptersPin(args[1:], stdout, stderr)
+	case "doctor":
+		return cmdAdaptersDoctor(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "eusocia adapters: unknown subcommand %q\n", args[0])
 		printUsage(stderr)
@@ -1620,6 +1632,12 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usageError(stderr, "run", err)
 	}
+	workDir := pf.get("dir")
+	if workDir == "" {
+		workDir = "."
+	}
+	lockPath, discoveredSchemas := discoverAdapters(workDir, file, pf.get("lockfile"), copts.AdapterSchemas)
+	copts.AdapterSchemas = discoveredSchemas
 	ir, diags, err := compile.File(file, copts)
 	if err != nil {
 		return failError(stderr, "run", err)
@@ -1645,15 +1663,24 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	workDir := pf.get("dir")
-	if workDir == "" {
-		workDir = "."
-	}
 	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
+	var onEvent func(eusocia.AdapterEvent)
+	if format == "text" {
+		onEvent = func(ev eusocia.AdapterEvent) {
+			if strings.TrimSpace(ev.Message) == "" {
+				return
+			}
+			level := ev.Level
+			if level == "" {
+				level = "info"
+			}
+			fmt.Fprintf(stderr, "[event:%s] %s\n", level, ev.Message)
+		}
+	}
 	exec := local.NewExecutor(local.LocalOptions{
 		PipelineID:          pf.get("pipeline"),
 		SourcePath:          file,
-		LockfilePath:        pf.get("lockfile"),
+		LockfilePath:        lockPath,
 		AllowSunset:         pf.boolean("allow-sunset"),
 		NoCache:             pf.boolean("no-cache"),
 		RefreshCache:        pf.boolean("refresh-cache"),
@@ -1663,6 +1690,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		RemoteCacheReadOnly: remoteRO,
 		HistoryBackend:      pf.get("backend"),
 		RunsDir:             pf.get("runs-dir"),
+		OnEvent:             onEvent,
 	})
 	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
 		WorkDir:    workDir,

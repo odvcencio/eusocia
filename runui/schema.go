@@ -39,8 +39,30 @@ var coreKindPriority = []string{
 // CoreSchemaCatalog builds a deterministic catalog of core Eusocia dialect
 // kinds, attributes, and starter snippets for editor tooling and UI discovery.
 func CoreSchemaCatalog() SchemaCatalog {
-	ref := core.DialectRef()
-	schema := core.Schema()
+	return SchemaCatalogForDialect(core.Dialect())
+}
+
+// SchemaCatalogsForDialects returns the core catalog followed by a catalog for
+// each non-nil additional dialect.
+func SchemaCatalogsForDialects(dialects ...eusocia.Dialect) []SchemaCatalog {
+	out := make([]SchemaCatalog, 0, len(dialects)+1)
+	out = append(out, CoreSchemaCatalog())
+	for _, d := range dialects {
+		if d == nil {
+			continue
+		}
+		if strings.EqualFold(d.ID().Name, "core") {
+			continue
+		}
+		out = append(out, SchemaCatalogForDialect(d))
+	}
+	return out
+}
+
+// SchemaCatalogForDialect builds a deterministic catalog for any dialect.
+func SchemaCatalogForDialect(d eusocia.Dialect) SchemaCatalog {
+	ref := d.ID()
+	schema := d.Schema()
 
 	rank := make(map[string]int, len(coreKindPriority))
 	for i, name := range coreKindPriority {

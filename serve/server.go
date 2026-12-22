@@ -34,6 +34,7 @@ type Options struct {
 	RunsDir               string
 	HistoryDir            string
 	HistoryBackend        string
+	AdapterSchemas        []string
 	LocalOpts             local.LocalOptions
 	Visibility            runui.Visibility
 	WebhookAddr           string
@@ -83,7 +84,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	center, err := runui.NewControlCenter(ctx, runui.ControlOptions{
 		Dir: opts.Dir, Files: opts.Files, RunsDir: opts.RunsDir,
 		HistoryDir: opts.HistoryDir, HistoryBackend: opts.HistoryBackend,
-		LocalOpts: opts.LocalOpts, Visibility: opts.Visibility,
+		AdapterSchemas: opts.AdapterSchemas,
+		LocalOpts:      opts.LocalOpts, Visibility: opts.Visibility,
 	})
 	if err != nil {
 		return nil, err
@@ -185,16 +187,16 @@ func (s *Server) Handler() http.Handler {
 	s.handlerOnce.Do(func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		ov, err := s.center.Overview()
-		if err != nil {
-			http.Error(w, "cannot read control center", http.StatusServiceUnavailable)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ok", "active_runs": ov.ActiveRuns, "workflows": ov.WorkflowCount,
-			"dispatched_total": s.dispatched.Load(), "recovered_total": s.recovered.Load(),
-			"watch_triggered_total": s.watchTriggered.Load(),
-		})
+			ov, err := s.center.Overview()
+			if err != nil {
+				http.Error(w, "cannot read control center", http.StatusServiceUnavailable)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "ok", "active_runs": ov.ActiveRuns, "workflows": ov.WorkflowCount,
+				"dispatched_total": s.dispatched.Load(), "recovered_total": s.recovered.Load(),
+				"watch_triggered_total": s.watchTriggered.Load(),
+			})
 		})
 		mux.HandleFunc("POST /hooks/{workflow...}", s.handleHook)
 		mux.HandleFunc("POST /signals/{run_id}/{signal_name}", s.handleSignal)

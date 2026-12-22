@@ -106,6 +106,7 @@ type StepDiagnostic struct {
 	CostMicrosUSD   int64    `json:"cost_micros_usd"`
 	Adapter         string   `json:"adapter,omitempty"`
 	SlowWarning     bool     `json:"slow_warning"`
+	Error           string   `json:"error,omitempty"`
 	EvidenceDigests []string `json:"evidence_digests,omitempty"`
 }
 

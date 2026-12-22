@@ -580,6 +580,8 @@ func (d *decoder) decodeItem(n *gotreesitter.Node, depth int) Item {
 		return d.decodeRetryClause(n, depth)
 	case "ident_or_attr_stmt":
 		return d.decodeIdentOrAttrStmt(n, depth)
+	case "kw_attr_stmt":
+		return d.decodeKwAttrStmt(n, depth)
 	case "loop_stmt":
 		return d.decodeLoopStmt(n, depth)
 	case "loop_expr":
@@ -656,6 +658,28 @@ func (d *decoder) qualifiedNameFromParts(parts []string) string {
 // yields an Attribute (or YieldStmt for head "yield"), while an
 // invocation_pipe_tail yields a BlockExpr / CallExpr / IdentExpr head,
 // wrapped in a PipeExpr when |> pipe_rhs steps follow.
+func (d *decoder) decodeKwAttrStmt(n *gotreesitter.Node, depth int) Item {
+	headNode := d.fieldChild(n, "head", "kw_attr")
+	head := ""
+	if headNode != nil {
+		head = d.text(headNode)
+	}
+	var tail *gotreesitter.Node
+	for _, c := range d.children(n) {
+		if d.typ(c) == "attribute_tail" {
+			tail = c
+			break
+		}
+	}
+	var val Expr
+	if tail != nil {
+		if v := d.fieldChild(tail, "value", "pipe_or_expr"); v != nil {
+			val = d.decodeExpr(v, depth+1)
+		}
+	}
+	return &Attribute{Name: head, Value: val, Span: d.span(n)}
+}
+
 func (d *decoder) decodeIdentOrAttrStmt(n *gotreesitter.Node, depth int) Item {
 	headNode := d.fieldChild(n, "head", "qualified_name")
 	parts := d.qualifiedParts(headNode)
