@@ -121,6 +121,10 @@ type AdapterInvokeRequest struct {
 	WorkspaceDir     string            `json:"workspace_dir,omitempty"`
 	CapabilitySocket string            `json:"capability_socket,omitempty"`
 	TimeoutMS        int64             `json:"timeout_ms,omitempty"`
+
+	// IdempotencyKey stays the same when the step is retried or run again
+	// after a crash.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // AdapterEvent is a progress/log event streamed during an invoke.

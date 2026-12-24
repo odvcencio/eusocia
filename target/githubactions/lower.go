@@ -1682,7 +1682,11 @@ func (l *lowerer) collectEdges(r *eusocia.Region) {
 	if r == nil {
 		return
 	}
-	l.edges = append(l.edges, r.Edges...)
+	for _, e := range r.Edges {
+		if e.Kind != eusocia.EdgeMention {
+			l.edges = append(l.edges, e)
+		}
+	}
 	for i := range r.Children {
 		l.collectEdges(&r.Children[i])
 	}

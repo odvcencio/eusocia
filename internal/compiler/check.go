@@ -2,12 +2,14 @@ package compiler
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/internal/ast"
+	"github.com/odvcencio/eusocia/internal/barrier"
 )
 
 // Compile statically compiles a parsed AST file to IR: it binds
@@ -96,7 +98,7 @@ func Validate(ir *eusocia.IR, opts Options) []eusocia.Diagnostic {
 	v.checkTelemetry(ir.Telemetry)
 	v.checkRegion(&ir.Root, nil)
 	// Graph-wide checks over every edge in every region.
-	v.checkCyclesAndOrdering()
+	v.checkCyclesAndOrdering(&ir.Root)
 	v.diags = append(v.diags, checkOutputPorts(ir, opts)...)
 	return v.diags
 }
@@ -393,6 +395,9 @@ func (v *validator) checkControlCaps(c eusocia.Controls, span eusocia.Span, owne
 	if c.Retry != nil && c.Retry.InitialBackoff > 0 && !v.caps.Backoff {
 		v.requireCap(false, "retry backoff", "Backoff", span)
 	}
+	if c.Retry != nil && c.Retry.Fallback != nil && !v.caps.RetryFallback {
+		v.requireCap(false, "retry fallback", "RetryFallback", span)
+	}
 	if c.Budget != nil && !v.caps.CostAccounting {
 		v.requireCap(false, "cost accounting (budget)", "CostAccounting", span)
 	}
@@ -470,6 +475,14 @@ func (v *validator) checkNodeConfig(n *eusocia.Node, span eusocia.Span) {
 				v.add("EUS1501", eusocia.SeverityError,
 					fmt.Sprintf("invalid budget on node %q: must not be negative", n.ID), span)
 			}
+		case "on_interrupt":
+			if lit := a.Value.Literal; a.Value.Kind != eusocia.ExprLiteral || lit == nil || !slices.Contains([]string{"rerun", "ask", "fail"}, lit.String) {
+				v.add("EUS1501", eusocia.SeverityError,
+					fmt.Sprintf("invalid on_interrupt on node %q: use rerun, ask or fail", n.ID), span)
+			}
+			if v.hasTarget && !v.caps.InterruptPolicy {
+				v.requireCap(false, "on_interrupt", "InterruptPolicy", span)
+			}
 		case "retry":
 			if a.Value.Kind == eusocia.ExprLiteral && a.Value.Literal != nil && a.Value.Literal.Kind == eusocia.ValueInt && a.Value.Literal.Int < 0 {
 				v.add("EUS1501", eusocia.SeverityError,
@@ -519,7 +532,7 @@ func containsSecret(e eusocia.Expr) bool {
 
 // --- cycles & contradictory ordering ---------------------------------------
 
-func (v *validator) checkCyclesAndOrdering() {
+func (v *validator) checkCyclesAndOrdering(root *eusocia.Region) {
 	// Contradictory ordering: a pipe edge a->b together with an
 	// after (requires_success) edge b->a.
 	pipe := make(map[[2]string]eusocia.Span)
@@ -552,9 +565,26 @@ func (v *validator) checkCyclesAndOrdering() {
 	}
 
 	// Dependency cycles via Tarjan SCC.
-	for _, cycle := range findCycles(v.edges) {
+	cycles := findCycles(v.edges)
+	for _, cycle := range cycles {
 		v.add("EUS1302", eusocia.SeverityError,
 			fmt.Sprintf("dependency cycle: %s", strings.Join(cycle.path, " -> ")), cycle.span)
+	}
+	if len(cycles) == 0 {
+		v.checkBlockCycles(root)
+	}
+}
+
+// checkBlockCycles finds blocks that wait for each other although no two steps
+// do, because of the order of blocks or because of what is in them.
+func (v *validator) checkBlockCycles(r *eusocia.Region) {
+	if ids := barrier.Cycle(r); ids != nil && r.Kind != eusocia.RegionRace {
+		ids = append(ids, ids[0])
+		v.add("EUS1302", eusocia.SeverityError,
+			fmt.Sprintf("dependency cycle: %s (a block waits for everything that its steps wait for, and blocks next to each other run in the order they are written)", strings.Join(ids, " -> ")), eusocia.Span{})
+	}
+	for i := range r.Children {
+		v.checkBlockCycles(&r.Children[i])
 	}
 }
 

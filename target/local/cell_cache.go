@@ -128,96 +128,11 @@ func parseCellTier(raw string) (eusocia.CellTier, error) {
 	}
 }
 
-func (st *execState) registerCell(nodeID, imageDigest string, inst eusocia.CellInstance) {
+// firstCellImage returns the image of the first cell that the run started.
+func (st *execState) firstCellImage() string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.activeCells == nil {
-		st.activeCells = make(map[string]eusocia.CellInstance)
-	}
-	st.activeCells[nodeID] = inst
-	if imageDigest != "" {
-		if st.activeCellImages == nil {
-			st.activeCellImages = make(map[string]string)
-		}
-		st.activeCellImages[nodeID] = imageDigest
-		st.cellImages = append(st.cellImages, imageDigest)
-	}
-}
-
-func (st *execState) cellForNode(nodeID string) eusocia.CellInstance {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if len(st.activeCells) == 0 {
-		return nil
-	}
-	var bestPrefix string
-	var best eusocia.CellInstance
-	for prefix, inst := range st.activeCells {
-		if nodeID == prefix || strings.HasPrefix(nodeID, prefix+".") {
-			if len(prefix) > len(bestPrefix) {
-				bestPrefix = prefix
-				best = inst
-			}
-		}
-	}
-	return best
-}
-
-func (st *execState) cellImageForNode(nodeID string) string {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if len(st.activeCellImages) > 0 {
-		var bestPrefix, best string
-		for prefix, digest := range st.activeCellImages {
-			if nodeID == prefix || strings.HasPrefix(nodeID, prefix+".") {
-				if len(prefix) > len(bestPrefix) {
-					bestPrefix = prefix
-					best = digest
-				}
-			}
-		}
-		if best != "" {
-			return best
-		}
-	}
-	return ""
-}
-
-func (st *execState) firstCellImageDigest() string {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if len(st.cellImages) == 0 {
-		return ""
-	}
-	return st.cellImages[0]
-}
-
-func (st *execState) destroyCells() {
-	st.mu.Lock()
-	cells := make([]eusocia.CellInstance, 0, len(st.activeCells))
-	for _, inst := range st.activeCells {
-		cells = append(cells, inst)
-	}
-	st.activeCells = nil
-	st.mu.Unlock()
-	var firstErr error
-	for _, inst := range cells {
-		if inst != nil {
-			if err := inst.Destroy(context.Background()); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	if firstErr != nil {
-		st.mu.Lock()
-		if st.cellTeardownErr == nil {
-			st.cellTeardownErr = firstErr
-		}
-		if st.firstErr == nil {
-			st.firstErr = fmt.Errorf("local-shell: cell destroy: %w", firstErr)
-		}
-		st.mu.Unlock()
-	}
+	return st.cellImage
 }
 
 func (st *execState) probeCells(ctx context.Context) (eusocia.CellCapabilities, error) {
@@ -272,7 +187,7 @@ func execCellNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec 
 	if err != nil {
 		return infraResult(fmt.Errorf("local-shell: cell instantiate %q: %w", node.ID, err))
 	}
-	ec.st.registerCell(node.ID, resolved.ImageDigest, inst)
+	ec.st.useCell(attemptCtx, node.ID, resolved.ImageDigest, inst)
 
 	if !hasNodeAttr(node, "command") && !hasNodeAttr(node, "argv") {
 		// Scope-only cell/container wrapping child steps has no inline command.
@@ -291,7 +206,7 @@ func execCellNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec 
 	}
 	dir := workingDir(ec, node)
 	stdin := stdinForNode(ec, node, preds)
-	return execProcessInCell(attemptCtx, inst, node, shellCmd, argv, dir, envPairs, stdin)
+	return execProcessInCell(attemptCtx, inst, node, shellCmd, argv, dir, ec.processEnv(envPairs), stdin)
 }
 
 func hasNodeAttr(node *eusocia.Node, name string) bool {
@@ -507,6 +422,7 @@ func execOnceWithCache(attemptCtx, parentCtx context.Context, node *eusocia.Node
 	}
 
 	res := execOnce(attemptCtx, parentCtx, node, ec, envPairs, secretsMap, preds)
+	st.mask(&res)
 	if ok && res.status == statusOK {
 		outPaths := nodeCacheOutputPaths(ec, node)
 		_ = st.actionCache.Put(stepKey, cache.CachedResult{
@@ -558,7 +474,7 @@ func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (str
 	}
 	envDigest := execution.EnvironmentDigest(execution.EnvIdentityInput{
 		TargetOS:        "local",
-		CellImageDigest: ec.st.cellImageForNode(node.ID),
+		CellImageDigest: ec.results().cellFor(node.ID).image,
 	})
 	var adapterSHA256 string
 	var adapterConfig map[string]eusocia.Value

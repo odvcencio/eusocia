@@ -128,15 +128,15 @@ Commands:
   parse [--format sexpr|json] <file.eus>
   check [--allow-sunset] [--target NAME] [--param K=V]... [--adapter-schema FILE]... [--format text|json] <file.eus>
   fmt [--check|-w] <file.eus>
-  ui [--port PORT] [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--redact-labels] [file.eus]...  Open the Eusocia control center
-  serve [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--webhook-addr ADDR] [--webhook-secret SECRET] [--max-concurrent N] [--recover-interval DUR] [--recover-crashed] [--watch PATH=FILE]... [--ui] [--ui-port PORT] [--redact-labels] [file.eus]...  Run webhook, watch, recovery, and UI daemon
+  ui [--port PORT] [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--max-parallel N] [--redact-labels] [file.eus]...  Open the Eusocia control center
+  serve [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--webhook-addr ADDR] [--webhook-secret SECRET] [--max-concurrent N] [--recover-interval DUR] [--recover-crashed] [--watch PATH=FILE]... [--ui] [--ui-port PORT] [--max-parallel N] [--redact-labels] [file.eus]...  Run webhook, watch, recovery, and UI daemon
   explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--target-node NAME]... [--from-node NAME]... [--format text|json] <file.eus>
   emit [--target eusocia-ir-json|github-actions|slurm|ax] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
-  run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--target-node NAME]... [--from-node NAME]... [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
-  backfill --param KEY (--range START..END [--step STEP] | --values A,B) [--concurrency N] [--skip-completed] [--continue-on-error] [--dry-run] [--dir DIR] [--runs-dir DIR] [--cache-dir DIR] [--remote-cache URL] [--format text|json] <file.eus>
-  recover [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--pipeline NAME] [--resume] [--format text|json]
+  run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--max-parallel N] [--target-node NAME]... [--from-node NAME]... [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
+  backfill --partition KEY (--range START..END [--step STEP] | --values A,B) [--concurrency N] [--max-parallel N] [--skip-completed] [--continue-on-error] [--dry-run] [--dir DIR] [--runs-dir DIR] [--cache-dir DIR] [--remote-cache URL] [--format text|json] <file.eus>
+  recover [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--pipeline NAME] [--max-parallel N] [--resume] [--format text|json]
   runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
-  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> [file.eus]
+  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--max-parallel N] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> [file.eus]
   approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
   signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
   pause [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-id>
@@ -217,6 +217,22 @@ func (p parsedFlags) get(name string) string {
 
 func (p parsedFlags) getAll(name string) []string {
 	return p.values[name]
+}
+
+var maxParallelSpec = flagSpec{name: "max-parallel", aliases: []string{"max_parallel"}, hasValue: true}
+
+// maxParallelFlag returns how many steps of a run may execute at once, or 0 for
+// the engine's default.
+func maxParallelFlag(p parsedFlags) (int, error) {
+	raw := strings.TrimSpace(p.get(maxParallelSpec.name))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid --max-parallel %q", raw)
+	}
+	return n, nil
 }
 
 func (p parsedFlags) boolean(name string) bool {
@@ -1610,6 +1626,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		flagSpec{name: "pipeline", hasValue: true},
 		flagSpec{name: "target-node", aliases: []string{"target_node"}, hasValue: true},
 		flagSpec{name: "from-node", aliases: []string{"from_node"}, hasValue: true},
+		maxParallelSpec,
 	)
 	pf, err := parseFlags(args, specs)
 	if err != nil {
@@ -1620,6 +1637,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	format, err := validateFormat("run", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "run", err)
+	}
+	maxParallel, err := maxParallelFlag(pf)
 	if err != nil {
 		return usageError(stderr, "run", err)
 	}
@@ -1690,13 +1711,17 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		RemoteCacheReadOnly: remoteRO,
 		HistoryBackend:      pf.get("backend"),
 		RunsDir:             pf.get("runs-dir"),
+		MaxParallel:         maxParallel,
 		OnEvent:             onEvent,
 	})
-	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
+	ctx, stop := engineContext()
+	defer stop()
+	receipt, execErr := exec.Execute(ctx, plan, eusocia.Runtime{
 		WorkDir:    workDir,
 		HistoryDir: pf.get("history-dir"),
 		RunsDir:    pf.get("runs-dir"),
 		Env:        os.Getenv,
+		Secrets:    local.EnvSecrets,
 	})
 	return renderRunReceipt("run", receipt, execErr, format, stdout, stderr)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,5 +92,49 @@ func TestSessionPoolReuseDiscardAndTamper(t *testing.T) {
 	_, _, err = pool.Run(ctx, entry, dir, nil, eusocia.AdapterInvokeRequest{NodeID: "n5", Kind: "op"}, nil, nil)
 	if err == nil {
 		t.Fatalf("expected SHA-256 mismatch error after binary tamper")
+	}
+}
+
+// Only a step that asks for a secret may see it, so adapters do not inherit
+// the variables that secrets are read from.
+func TestAdaptersDoNotInheritSecrets(t *testing.T) {
+	t.Setenv("EUSOCIA_SECRET_DEPLOY_TOKEN", "s3cr3t-value")
+	t.Setenv("ORDINARY", "yes")
+	dir := t.TempDir()
+	script := writePoolTestAdapter(t, dir, "$ORDINARY$EUSOCIA_SECRET_DEPLOY_TOKEN")
+	body, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let the shell expand the variables in the reply.
+	body = []byte(strings.Replace(string(body), `"string":"$ORDINARY$EUSOCIA_SECRET_DEPLOY_TOKEN"}}}}\n' "$$"`,
+		`"string":"%s"}}}}\n' "$$" "$ORDINARY$EUSOCIA_SECRET_DEPLOY_TOKEN"`, 1))
+	if err := os.WriteFile(script, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := SHA256File(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := eusocia.AdapterLockEntry{Name: "pool-test", Dialect: "pt", Command: script, SHA256: digest}
+	req := eusocia.AdapterInvokeRequest{NodeID: "n1", Kind: "op"}
+	pool := NewSessionPool()
+	defer pool.Close()
+	pooled, _, err := pool.Run(t.Context(), entry, dir, nil, req, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _, err := NewRunner(entry).Run(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, _, err := NewRunner(entry, WithEnv("X=1")).Run(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, res := range map[string]eusocia.AdapterResult{"pool": pooled, "runner": plain, "runner with env": extra} {
+		if got := res.Outputs["tag"].String; got != "yes" {
+			t.Errorf("%s: the adapter saw %q, want only the ordinary variable", name, got)
+		}
 	}
 }

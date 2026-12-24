@@ -1,6 +1,9 @@
 package journal
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,5 +138,86 @@ func TestSubscriptionReadyRejectsMissingAndInvalidSources(t *testing.T) {
 				t.Fatalf("SubscriptionReady error = nil, want hard error (ready=%v)", ready)
 			}
 		})
+	}
+}
+
+// A step in a loop completes many times. Subscribers wait for all of them,
+// which is only known once the run ends.
+func TestSubscriptionToARepeatedStepWaitsForTheWholeRun(t *testing.T) {
+	const node = "root.p.for_row.work"
+	store, run := subscriptionTestStore(t)
+	for _, item := range []string{"[0]", "[1]"} {
+		ref := NodeRef{NodeID: node, InstanceID: "root.p.for_row" + item + ".work"}
+		if err := run.RecordCompletion(ref, Completion{Status: StatusOK}); err != nil {
+			t.Fatal(err)
+		}
+		if ready, err := SubscriptionReady(store, run.RunID(), node); ready || err != nil {
+			t.Fatalf("after item %s: ready=%v err=%v, want to keep waiting", item, ready, err)
+		}
+	}
+	if err := run.RecordRunCompleted(StatusOK, 0); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := SubscriptionReady(store, run.RunID(), node); !ready || err != nil {
+		t.Fatalf("after the run: ready=%v err=%v, want ready", ready, err)
+	}
+}
+
+// The outcome of a step is the outcome of its latest try.
+func TestSubscriptionFollowsStageRetries(t *testing.T) {
+	const node = "root.p.s.build"
+	store, run := subscriptionTestStore(t)
+	check := func(when string, want bool) {
+		t.Helper()
+		if ready, err := SubscriptionReady(store, run.RunID(), node); ready != want || err != nil {
+			t.Fatalf("%s: ready=%v err=%v, want ready=%v", when, ready, err, want)
+		}
+	}
+	first := Completion{Status: StatusDomainFailed, Provisional: true}
+	if err := run.RecordCompletion(NodeRef{NodeID: node}, first); err != nil {
+		t.Fatal(err)
+	}
+	check("failed, but the stage can try again", false)
+	if err := run.RecordRegionAttempt("root.p.s", 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	check("the stage is trying again", false)
+	second := NodeRef{NodeID: node, InstanceID: "root.p.s~2.build"}
+	if err := run.RecordCompletion(second, Completion{Status: StatusOK}); err != nil {
+		t.Fatal(err)
+	}
+	check("the second try worked", true)
+	if err := run.RecordRunCompleted(StatusOK, 0); err != nil {
+		t.Fatal(err)
+	}
+	check("the run is over", true)
+}
+
+// The snapshot is written after the journal, so a crash can leave it behind.
+func TestSubscriptionTrustsTheJournalOverTheSnapshot(t *testing.T) {
+	store, run := subscriptionTestStore(t)
+	snapshot := filepath.Join(store.Root(), run.RunID(), "state.json")
+	stale, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.RecordRunCompleted(StatusOK, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapshot, stale, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := SubscriptionReady(store, run.RunID(), ""); !ready || err != nil {
+		t.Fatalf("ready=%v err=%v, want ready", ready, err)
+	}
+	// Whoever claims the run next repairs the snapshot for its other readers.
+	rl, _, err := store.ClaimRun(run.RunID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl.Release()
+	repaired, err := os.ReadFile(snapshot)
+	if err != nil || !strings.Contains(string(repaired), `"status": "ok"`) {
+		t.Fatalf("snapshot after a claim: %v\n%s", err, repaired)
 	}
 }

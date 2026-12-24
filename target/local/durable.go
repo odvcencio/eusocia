@@ -1,9 +1,11 @@
 package local
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,10 +50,11 @@ func (st *execState) nowTime() time.Time {
 	return time.Now().UTC()
 }
 
-func (st *execState) noteWait(nodeID, kind, message, signal, wakeAt string) error {
+func (st *execState) noteWait(ref journal.NodeRef, kind, message, signal, wakeAt string) error {
 	if st == nil {
 		return nil
 	}
+	nodeID := ref.Key()
 	if kind == "manual_pause" {
 		if wn, _, _, _ := st.currentWait(); wn != "" && wn != nodeID {
 			return nil
@@ -59,7 +62,7 @@ func (st *execState) noteWait(nodeID, kind, message, signal, wakeAt string) erro
 	}
 	var persistErr error
 	if st.runLog != nil {
-		persistErr = st.runLog.RecordNodeWaiting(nodeID, kind, message, signal, wakeAt)
+		persistErr = st.runLog.RecordWaiting(ref, kind, message, signal, wakeAt)
 	}
 	st.mu.Lock()
 	if st.waitNodeID == "" {
@@ -81,73 +84,54 @@ func (st *execState) currentWait() (nodeID, kind, signal, until string) {
 	return st.waitNodeID, st.waitKind, st.waitSignal, st.waitUntil
 }
 
-// lookupApproval returns an approval decision for node from the live
-// journal state (polled for externally recorded events) unioned with the
-// replay snapshot taken at resume time. Live state takes precedence.
-func (st *execState) lookupApproval(node *eusocia.Node) (journal.ApprovalRecord, bool) {
-	if st == nil || node == nil {
-		return journal.ApprovalRecord{}, false
+// lookupApproval returns the decision that applies to one approve instance.
+func (st *execState) lookupApproval(ref journal.NodeRef, label string) (rec journal.ApprovalRecord, decided bool) {
+	if st.runLog == nil {
+		return rec, false
 	}
-	if st.runLog != nil {
-		st.runLog.PollControl()
-		live := st.runLog.State()
-		if rec, ok := live.Approvals[node.ID]; ok {
-			return rec, true
+	st.runLog.Inspect(func(live *journal.RunState) {
+		rec, decided = live.Decision(ref)
+		// A decision can be recorded by label before the run gets here. That only
+		// means something when the label can refer to a single approval.
+		if !decided && label != "" && !ref.Iterated() && st.countApprovals(label) == 1 {
+			rec, decided = live.Approvals[label]
 		}
-		if node.Label != "" {
-			if rec, ok := live.Approvals[node.Label]; ok {
-				return rec, true
+	})
+	return rec, decided
+}
+
+func (st *execState) countApprovals(label string) int {
+	count := 0
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		for i := range r.Nodes {
+			if n := &r.Nodes[i]; n.Label == label && kindName(n) == "approve" {
+				count++
 			}
 		}
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if rec, ok := st.replayState.Approvals[node.ID]; ok {
-		return rec, true
-	}
-	if node.Label != "" {
-		if rec, ok := st.replayState.Approvals[node.Label]; ok {
-			return rec, true
+		for i := range r.Children {
+			walk(&r.Children[i])
 		}
 	}
-	return journal.ApprovalRecord{}, false
+	if st.ir != nil {
+		walk(&st.ir.Root)
+	}
+	return count
 }
 
-// lookupSignal returns a recorded signal from the live journal state
-// unioned with the replay snapshot.
-func (st *execState) lookupSignal(name string) (journal.SignalRecord, bool) {
-	if st == nil {
+// lookupSignal takes the signal delivery that releases one instance.
+func (st *execState) lookupSignal(ref journal.NodeRef, name string) (journal.SignalRecord, bool) {
+	if st.runLog == nil {
 		return journal.SignalRecord{}, false
 	}
-	if st.runLog != nil {
-		st.runLog.PollControl()
-		live := st.runLog.State()
-		if sig, ok := live.Signals[name]; ok {
-			return sig, true
-		}
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	sig, ok := st.replayState.Signals[name]
-	return sig, ok
+	return st.runLog.TakeSignal(ref, name)
 }
 
-// lookupWait returns a persisted wait for nodeID from the live journal
-// state unioned with the replay snapshot.
-func (st *execState) lookupWait(nodeID string) (journal.WaitingNode, bool) {
-	if st == nil {
-		return journal.WaitingNode{}, false
-	}
+// lookupWait returns the wait recorded for one instance.
+func (st *execState) lookupWait(ref journal.NodeRef) (wait journal.WaitingNode, ok bool) {
 	if st.runLog != nil {
-		st.runLog.PollControl()
-		live := st.runLog.State()
-		if wait, ok := live.Waits[nodeID]; ok {
-			return wait, true
-		}
+		st.runLog.Inspect(func(live *journal.RunState) { wait, ok = live.Waits[ref.Key()] })
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	wait, ok := st.replayState.Waits[nodeID]
 	return wait, ok
 }
 
@@ -168,13 +152,13 @@ func (st *execState) checkControl(ctx context.Context) (string, bool) {
 				preserveWait = true
 			}
 			if !preserveWait {
-				if live := st.runLog.State(); live.WaitingNodeID != "" && live.WaitingNodeID != "__run__" {
-					preserveWait = true
-				}
+				st.runLog.Inspect(func(live *journal.RunState) {
+					preserveWait = live.WaitingNodeID != "" && live.WaitingNodeID != "__run__"
+				})
 			}
 			if !preserveWait {
 				if wn, _, _, _ := st.currentWait(); wn == "" {
-					st.noteWait("__run__", "manual_pause", pauseReason, "", "")
+					st.noteWait(journal.NodeRef{NodeID: "__run__"}, "manual_pause", pauseReason, "", "")
 				}
 			}
 			return statusWaiting, true
@@ -183,17 +167,28 @@ func (st *execState) checkControl(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-func (st *execState) tryReplayNode(node *eusocia.Node) (string, bool) {
+// tryReplayNode reuses the recorded outcome of an instance instead of running
+// it again.
+func (st *execState) tryReplayNode(ctx context.Context, ref journal.NodeRef, node *eusocia.Node) (string, bool) {
 	if st == nil || !st.isResuming || node == nil {
 		return "", false
 	}
 	st.mu.Lock()
-	comp, ok := st.replayState.Completed[node.ID]
+	comp, ok := st.replayState.Completed[ref.Key()]
 	st.mu.Unlock()
 	if !ok {
 		return "", false
 	}
-	if comp.Status != statusOK && comp.Status != statusSkipped {
+	switch comp.Status {
+	case statusOK, statusSkipped:
+	case statusDomain, statusInfra:
+		// The run went on after this failure, so it already decided which way
+		// the rest went. Resuming a run that ended in failure is different: the
+		// journal drops its failures then, and they are retried.
+		if !st.replayFailures {
+			return "", false
+		}
+	default:
 		return "", false
 	}
 	// A scope-only cell/container wrapping child steps has no inline command and
@@ -208,45 +203,141 @@ func (st *execState) tryReplayNode(node *eusocia.Node) (string, bool) {
 	}
 
 	if len(comp.Outputs) > 0 {
-		st.storeNodeOutputs(node.ID, comp.Outputs, comp.Status)
+		st.results(ctx).store(node.ID, comp.Outputs, comp.Status)
 	} else {
-		st.setNodeStatus(node.ID, comp.Status)
+		st.results(ctx).setStatus(node.ID, comp.Status)
 	}
 	step := comp.Step
 	if step.NodeID == "" {
 		step.NodeID = node.ID
+		step.InstanceID = ref.InstanceID
 		step.Kind = kind
 		step.Status = comp.Status
 	}
 	st.recordStep(step)
-	st.addCost(comp.CostMicros)
+	st.spend(ctx, comp.CostMicros)
+	if comp.Status == statusInfra {
+		st.noteInfra(fmt.Errorf("local-shell: node %q: %s", ref.Key(), cmp.Or(step.Error, "failed before the run was resumed")))
+	}
 	return comp.Status, true
 }
 
-func (st *execState) journalNodeCompletion(node *eusocia.Node, resStatus string, resOutputs map[string]eusocia.Value, costMicros int64) {
-	if st == nil || st.runLog == nil || node == nil {
-		return
-	}
-	if resStatus != statusOK && resStatus != statusSkipped && resStatus != statusDomain {
-		return
-	}
-	var lastStep eusocia.StepDiagnostic
+// pastTries returns the attempts at an instance that are on record without
+// settling it.
+func (st *execState) pastTries(ref journal.NodeRef) journal.Attempts {
 	st.mu.Lock()
-	for i := len(st.steps) - 1; i >= 0; i-- {
-		if st.steps[i].NodeID == node.ID {
-			lastStep = st.steps[i]
-			break
+	defer st.mu.Unlock()
+	if c, ok := st.replayState.Completed[ref.Key()]; ok {
+		return journal.Attempts{CostMicros: c.CostMicros}
+	}
+	return st.replayState.Tries[ref.Key()]
+}
+
+// journalAttempt records that an attempt is over and another one follows.
+func (st *execState) journalAttempt(ref journal.NodeRef, status string, attempts int, costMicros int64) error {
+	if st.runLog == nil || st.interrupted() || !st.runLog.InFlight(ref) {
+		return nil
+	}
+	return st.runLog.RecordStopped(ref, status, attempts, costMicros)
+}
+
+// journalOutcome records how an instance ended. A step whose outcome cannot be
+// recorded would run again after a crash, so callers must treat an error as a
+// failure of the run, not carry on. attempts counts those before the last one.
+func (st *execState) journalOutcome(ctx context.Context, ref journal.NodeRef, res nodeResult, attempts int, costMicros int64) error {
+	if st == nil || st.runLog == nil {
+		return nil
+	}
+	good := res.status == statusOK || res.status == statusSkipped
+	if !good && st.interrupted() {
+		// The engine cut the step off, so its result says nothing. Leave it
+		// in flight, as a crash would.
+		return nil
+	}
+	if !good && res.status != statusDomain && res.status != statusInfra {
+		if !st.runLog.InFlight(ref) {
+			return nil
+		}
+		return st.runLog.RecordStopped(ref, res.status, attempts, costMicros)
+	}
+	provisional, _ := ctx.Value(provisionalKey{}).(bool)
+	return st.runLog.RecordCompletion(ref, journal.Completion{
+		Status: res.status, Outputs: res.outputs, Step: st.lastStep(ref), CostMicros: costMicros,
+		SignalSeq: res.signalSeq, Provisional: provisional && !good, Interrupted: res.cutOff,
+	})
+}
+
+func (st *execState) lastStep(ref journal.NodeRef) eusocia.StepDiagnostic {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, step := range slices.Backward(st.steps) {
+		if step.NodeID == ref.NodeID && (step.InstanceID == "" || step.InstanceID == ref.InstanceID) {
+			return step
 		}
 	}
+	return eusocia.StepDiagnostic{}
+}
+
+// beginStep records that a step with outside effects is about to run and
+// returns its idempotency key.
+func (st *execState) beginStep(ref journal.NodeRef) (string, error) {
+	key := idempotencyKey(st.runID, ref)
+	if st.runLog == nil {
+		return key, nil
+	}
+	if err := st.runLog.RecordStarted(ref, key, st.unrecordedSecrets()...); err != nil {
+		return "", fmt.Errorf("local-shell: node %q not started: %w", ref.Key(), err)
+	}
+	return key, nil
+}
+
+// interruptPolicy decides what to do with a step that started in an earlier
+// attempt and never finished. The engine cannot know whether the step took
+// effect. It returns done=false when the step should run.
+func (st *execState) interruptPolicy(ec evalCtx, ref journal.NodeRef, node *eusocia.Node) (res nodeResult, done bool) {
+	st.mu.Lock()
+	start, cutOff := st.replayState.Started[ref.Key()]
+	delete(st.replayState.Started, ref.Key())
 	st.mu.Unlock()
-	_ = st.runLog.RecordNodeCompleted(node.ID, resStatus, resOutputs, lastStep, costMicros)
+	if !cutOff {
+		return nodeResult{}, false
+	}
+	policy, _, _ := ec.attrString(node, "on_interrupt")
+	failed := func(why string) (nodeResult, bool) {
+		msg := fmt.Sprintf("interrupted after it started at %s, and %s", start.StartedAt, why)
+		return nodeResult{status: statusDomain, cutOff: true, stepError: msg, outputs: map[string]eusocia.Value{
+			"ok": boolVal(false), "exit_code": intVal(-1), "error": strVal(msg),
+		}}, true
+	}
+	switch policy {
+	case "fail":
+		return failed("its on_interrupt policy is fail")
+	case "ask":
+		var rec journal.ApprovalRecord
+		var decided bool
+		if st.runLog != nil {
+			st.runLog.Inspect(func(live *journal.RunState) { rec, decided = live.Decision(ref) })
+		}
+		if decided && rec.Approved {
+			return nodeResult{}, false
+		}
+		if decided {
+			return failed("running it again was rejected")
+		}
+		msg := fmt.Sprintf("%s was interrupted after it started at %s. It may have taken effect. Run it again?", ref.Key(), start.StartedAt)
+		if err := st.noteWait(ref, "approve", msg, "", ""); err != nil {
+			return infraResult(err), true
+		}
+		return nodeResult{status: statusWaiting, outputs: map[string]eusocia.Value{"ok": boolVal(false)}}, true
+	}
+	return nodeResult{}, false
 }
 
 func execApproveNode(node *eusocia.Node, ec evalCtx) nodeResult {
 	st := ec.st
 	msg, _, _ := ec.attrString(node, "message")
 
-	rec, decided := st.lookupApproval(node)
+	rec, decided := st.lookupApproval(ec.ref(node), node.Label)
 
 	if decided {
 		outputs := map[string]eusocia.Value{
@@ -262,7 +353,7 @@ func execApproveNode(node *eusocia.Node, ec evalCtx) nodeResult {
 		return nodeResult{status: statusDomain, outputs: outputs}
 	}
 
-	st.noteWait(node.ID, "approve", msg, "", "")
+	st.noteWait(ec.ref(node), "approve", msg, "", "")
 	return nodeResult{
 		status: statusWaiting,
 		outputs: map[string]eusocia.Value{
@@ -300,7 +391,7 @@ func execSubscribeNode(node *eusocia.Node, ec evalCtx) nodeResult {
 		return infraResult(fmt.Errorf("subscribe: durable journal required"))
 	}
 	signal := journal.SubscriptionKey(source, sourceNode)
-	if prior, ok := st.replayState.Waits[node.ID]; ok {
+	if prior, ok := st.replayState.Waits[ec.ref(node).Key()]; ok {
 		if prior.Kind != "subscribe" || prior.Signal != signal {
 			return infraResult(fmt.Errorf("subscribe: prior wait for node %q does not match this subscription", node.ID))
 		}
@@ -331,7 +422,7 @@ func execSubscribeNode(node *eusocia.Node, ec evalCtx) nodeResult {
 		}
 	}
 
-	if err := st.noteWait(node.ID, "subscribe", "", signal, ""); err != nil {
+	if err := st.noteWait(ec.ref(node), "subscribe", "", signal, ""); err != nil {
 		return infraResult(fmt.Errorf("subscribe: persist wait: %w", err))
 	}
 	if err := journal.RegisterSubscription(store, st.runLog.State(), source, sourceNode, st.ir.Metadata.SourceDigest); err != nil {
@@ -354,7 +445,7 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 	sigName, _, _ := ec.attrString(node, "signal")
 
 	if strings.TrimSpace(sigName) != "" {
-		if sig, received := st.lookupSignal(sigName); received {
+		if sig, received := st.lookupSignal(ec.ref(node), sigName); received {
 			return nodeResult{
 				status: statusOK,
 				outputs: map[string]eusocia.Value{
@@ -363,9 +454,10 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 					"resumed_by": strVal("signal"),
 					"evidence":   strVal(sig.Payload),
 				},
+				signalSeq: sig.Seq,
 			}
 		}
-		st.noteWait(node.ID, "pause", msg, sigName, "")
+		st.noteWait(ec.ref(node), "pause", msg, sigName, "")
 		return nodeResult{
 			status:  statusWaiting,
 			outputs: map[string]eusocia.Value{"ok": boolVal(false)},
@@ -389,18 +481,16 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 			}
 		}
 		wakeStr := wakeAt.UTC().Format(time.RFC3339Nano)
-		st.noteWait(node.ID, "pause", msg, "", wakeStr)
+		st.noteWait(ec.ref(node), "pause", msg, "", wakeStr)
 		return nodeResult{
 			status:  statusWaiting,
 			outputs: map[string]eusocia.Value{"ok": boolVal(false)},
 		}
 	}
 
-	_, previouslyPaused := st.lookupWait(node.ID)
-	st.mu.Lock()
-	resuming := st.isResuming
-	st.mu.Unlock()
-	if resuming && previouslyPaused {
+	// A person resuming the run is what ends a plain pause. The engine coming
+	// back after a crash, or for another branch's timer, is not.
+	if _, paused := st.lookupWait(ec.ref(node)); paused && st.releasePauses {
 		return nodeResult{
 			status: statusOK,
 			outputs: map[string]eusocia.Value{
@@ -411,7 +501,7 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 		}
 	}
 
-	st.noteWait(node.ID, "pause", msg, "", "")
+	st.noteWait(ec.ref(node), "pause", msg, "", "")
 	return nodeResult{
 		status:  statusWaiting,
 		outputs: map[string]eusocia.Value{"ok": boolVal(false)},
@@ -421,7 +511,7 @@ func execPauseNode(node *eusocia.Node, ec evalCtx) nodeResult {
 func resolvePauseWakeTime(node *eusocia.Node, ec evalCtx) (time.Time, bool, error) {
 	// If this node previously persisted a WakeAt deadline, keep it stable across resumes.
 	if ec.st != nil {
-		prevWait, ok := ec.st.lookupWait(node.ID)
+		prevWait, ok := ec.st.lookupWait(ec.ref(node))
 		if ok && strings.TrimSpace(prevWait.WakeAt) != "" {
 			t, err := parseTimestamp(prevWait.WakeAt)
 			if err != nil {
@@ -495,11 +585,4 @@ func predHasWaiting(u *unit, predStatuses []string) bool {
 		}
 	}
 	return false
-}
-
-func mergeCompletedReplayState(rl *journal.RunLog) (journal.RunState, bool) {
-	if rl == nil {
-		return journal.RunState{}, false
-	}
-	return rl.State(), true
 }

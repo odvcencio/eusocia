@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -224,8 +225,13 @@ func aliasOrPublic(id string, aliases map[string]string) string {
 	return "dynamic-step"
 }
 
-func (w *Runner) publicNode(id string) string {
-	return aliasOrPublic(id, w.aliases)
+// waitName names the step a run waits on, and which item or round it is for.
+func waitName(st journal.RunState, aliases map[string]string) string {
+	w, ok := st.Waits[st.WaitingNodeID]
+	if !ok || !w.Ref().Iterated() {
+		return aliasOrPublic(st.WaitingNodeID, aliases)
+	}
+	return aliasOrPublic(w.NodeID, aliases) + " " + w.Ref().Iteration()
 }
 
 func (w *Runner) Environments() ([]Environment, error) {
@@ -235,8 +241,8 @@ func (w *Runner) Environments() ([]Environment, error) {
 	return []Environment{e}, err
 }
 
-// Read only atomic snapshots. Replaying or repairing the write-ahead log
-// while another process is appending events can corrupt an active run.
+// Read only atomic snapshots. They are cheaper than replaying every run's log
+// each time the page refreshes.
 func (w *Runner) snapshot() (Environment, error) {
 	e := w.base
 	e.Busy = w.active != ""
@@ -260,7 +266,7 @@ func (w *Runner) snapshot() (Environment, error) {
 		if filepath.Clean(path) != w.file {
 			continue
 		}
-		r := runFromState(st, st.RunID == w.active, w.latest, w.aliases, time.Now().UTC())
+		r := runFromState(st, st.RunID == w.active || w.store.RunActive(st, nil), w.latest, w.aliases, time.Now().UTC())
 		e.Runs = append(e.Runs, r)
 	}
 	slices.SortFunc(e.Runs, func(a, b Run) int { return strings.Compare(b.Started, a.Started) })
@@ -271,14 +277,14 @@ func (w *Runner) snapshot() (Environment, error) {
 }
 
 func runFromState(st journal.RunState, isActive bool, latest eusocia.Receipt, aliases map[string]string, now time.Time) Run {
-	r := Run{ID: st.RunID, Status: st.Status, Started: st.StartedAt, Finished: st.FinishedAt, Revision: st.UpdatedAt, Resumes: st.ResumeCount, Wait: st.WaitKind, WaitUntil: st.WaitUntil, Node: st.WaitingNodeID, Cost: st.TotalCostMicros, Steps: map[string]Result{}}
+	r := Run{ID: st.RunID, Status: st.Status, Started: st.StartedAt, Finished: st.FinishedAt, Revision: st.UpdatedAt, Resumes: st.ResumeCount, Wait: st.WaitKind, WaitUntil: st.WaitUntil, Node: waitName(st, aliases), Live: isActive, Cost: st.TotalCostMicros, Steps: map[string]Result{}}
 	if st.WaitSignal != "" {
 		r.Wait = "signal"
 		if _, ok := st.Signals[st.WaitSignal]; ok {
 			r.Decision = "signaled"
 		}
 	}
-	if d, ok := st.Approvals[r.Node]; ok {
+	if d, ok := st.Approvals[st.WaitingNodeID]; ok {
 		r.Decision = "rejected"
 		if d.Approved {
 			r.Decision = "approved"
@@ -291,30 +297,19 @@ func runFromState(st journal.RunState, isActive bool, latest eusocia.Receipt, al
 			}
 		}
 	}
-	if !st.CancelRequested {
-		switch st.Status {
-		case journal.StatusRunning:
-			if st.ActivePID > 0 && !isActive && !journal.ProcessAlive(st.ActivePID) {
-				r.Recoverable = string(journal.ReasonCrashedPID)
-			}
-		case journal.StatusWaiting:
-			if !st.PauseRequested && st.WaitKind != "manual_pause" {
-				if st.WaitUntil != "" {
-					if wakeAt, perr := time.Parse(time.RFC3339Nano, st.WaitUntil); perr == nil && !wakeAt.After(now) {
-						r.Recoverable = string(journal.ReasonTimerDue)
-					}
-				}
-				if r.Recoverable == "" && st.WaitKind == "approve" && r.Decision != "" {
-					r.Recoverable = string(journal.ReasonApprovalDecide)
-				}
-				if r.Recoverable == "" && st.WaitSignal != "" && r.Decision == "signaled" {
-					r.Recoverable = string(journal.ReasonSignalReceived)
-				}
-			}
-		}
+	if reason, _, ok := st.Recoverable(now, isActive); ok {
+		r.Recoverable = string(reason)
 	}
-	for id, node := range st.Completed {
-		r.Steps[aliasOrPublic(id, aliases)] = result(node.Step, node.Status)
+	// A step in a loop or for_each has one completion for each round. Show the
+	// latest, unless an earlier one failed.
+	completed := slices.SortedFunc(maps.Values(st.Completed), func(a, b journal.CompletedNode) int {
+		return strings.Compare(a.CompletedAt, b.CompletedAt)
+	})
+	for _, node := range completed {
+		id := aliasOrPublic(node.NodeID, aliases)
+		if prev, ok := r.Steps[id]; !ok || prev.Status == journal.StatusOK || prev.Status == "skipped" {
+			r.Steps[id] = result(node.Step, node.Status)
+		}
 	}
 	if latest.RunID == r.ID && latest.Status == r.Status && latest.Diagnostic != nil {
 		for _, s := range latest.Diagnostic.Steps {
@@ -324,7 +319,6 @@ func runFromState(st journal.RunState, isActive bool, latest eusocia.Receipt, al
 			}
 		}
 	}
-	r.Node = aliasOrPublic(r.Node, aliases)
 	return r
 }
 
@@ -361,13 +355,13 @@ func (w *Runner) Dispatch(c Command) error {
 	case "approve", "reject", "signal":
 		// Never take an approval target or signal name from a model prompt.
 		_, state, err := w.store.OpenRun(c.RunID)
-		if err != nil || state.ActivePID != 0 || state.Status != journal.StatusWaiting || state.UpdatedAt != c.Revision || w.publicNode(state.WaitingNodeID) != c.Node {
+		if err != nil || state.Status != journal.StatusWaiting || state.UpdatedAt != c.Revision || waitName(state, w.aliases) != c.Node {
 			return errors.New("waiting node changed")
 		}
 		if c.Action == "signal" {
 			_, err = w.store.RecordSignal(c.RunID, state.WaitSignal, "")
 		} else {
-			_, err = w.store.RecordApproval(c.RunID, "", c.Action == "approve", "", "console")
+			_, err = w.store.RecordApproval(c.RunID, state.WaitingNodeID, c.Action == "approve", "", "console")
 		}
 		if err != nil {
 			return errors.New("could not record decision")
@@ -390,7 +384,7 @@ func (w *Runner) execute(ctx context.Context, id string, resume bool) {
 	opts := w.opts
 	opts.RunID = id
 	ex := local.NewExecutor(opts)
-	runtime := eusocia.Runtime{WorkDir: w.dir, Env: os.Getenv}
+	runtime := eusocia.Runtime{WorkDir: w.dir, Env: os.Getenv, Secrets: local.EnvSecrets}
 	var rec eusocia.Receipt
 	var err error
 	if resume {

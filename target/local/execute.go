@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +26,7 @@ import (
 	"github.com/odvcencio/eusocia/execution"
 	"github.com/odvcencio/eusocia/history"
 	"github.com/odvcencio/eusocia/internal/barrier"
+	"github.com/odvcencio/eusocia/internal/stepenv"
 	"github.com/odvcencio/eusocia/journal"
 )
 
@@ -38,9 +42,9 @@ const (
 	statusBlocked  = "blocked"
 )
 
-// Execute executes a local-shell plan: it walks the IR region tree in
-// topological waves (stage barriers between sequential sibling groups,
-// concurrent execution within a wave and inside parallel regions),
+// Execute executes a local-shell plan: it walks the IR region tree, starts
+// each step as soon as the steps and stages it depends on are done, as far as
+// the limits on parallelism allow,
 // runs each node as a shell command, a structured argv process, a
 // verify/gate check, or a pinned BYO stdio adapter, and records the run
 // (with per-step diagnostics) into the history store rooted at
@@ -69,6 +73,9 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	if err := preflightIR(ctx, &ir.Root, rt); err != nil {
 		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, err
 	}
+	if err := checkIDs(&ir.Root); err != nil {
+		return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, err
+	}
 	var remoteCache cache.RemoteStore
 	if !opts.NoCache && strings.TrimSpace(opts.RemoteCacheURL) != "" {
 		var rerr error
@@ -88,7 +95,8 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 
 	start := time.Now()
 	st := newExecState(rt, opts, lf, ir, params, remoteCache)
-	defer st.destroyCells()
+	st.interrupted = func() bool { return st.runLog != nil && errors.Is(context.Cause(ctx), ErrInterrupted) }
+	defer func() { st.closeCells(st.rootResults) }()
 	defer st.closeAdapterPool()
 
 	pipelineID := pipelineIDFor(ir, opts)
@@ -104,10 +112,11 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 			return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: open journal store: %w", jerr)
 		}
 		if strings.TrimSpace(opts.ResumeRunID) != "" {
-			rl, prevState, oerr := jstore.OpenRun(opts.ResumeRunID)
+			rl, prevState, oerr := jstore.ClaimRun(opts.ResumeRunID)
 			if oerr != nil {
 				return eusocia.Receipt{RunID: opts.ResumeRunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: %w", opts.ResumeRunID, oerr)
 			}
+			defer rl.Release()
 			if prevState.Status == journal.StatusOK {
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s: run already completed successfully (status=%q) and cannot be resumed", prevState.RunID, prevState.Status)
 			}
@@ -122,14 +131,30 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash},
 					fmt.Errorf("local-shell: resume %s: input binding hash mismatch (recorded=%s current=%s)", prevState.RunID, prevState.BindingHash, bindingHash)
 			}
-			if rerr := rl.RecordRunResumedWithPID(os.Getpid()); rerr != nil {
+			if prevState.Format < journal.FormatInstances {
+				if id := ambiguousCompletion(prevState, &ir.Root); id != "" {
+					return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash},
+						fmt.Errorf("local-shell: resume %s: an older eusocia recorded step %q without saying which item or round it was for, so resuming could repeat or skip work: start a new run", prevState.RunID, id)
+				}
+			}
+			if serr := StopLeftovers(ctx, prevState); serr != nil {
+				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, serr
+			}
+			if rerr := rl.RecordResumed(os.Getpid(), opts.Unattended); rerr != nil {
 				return eusocia.Receipt{RunID: prevState.RunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: record resume %s: %w", prevState.RunID, rerr)
 			}
 			st.runLog = rl
 			st.runID = prevState.RunID
-			st.replayState, st.isResuming = mergeCompletedReplayState(rl)
+			st.replayState, st.isResuming = rl.State(), true
+			st.token = st.replayState.Token
+			crashed := prevState.ActivePID > 0
+			st.replayFailures = prevState.SemanticPlanHash == hash
+			st.releasePauses = !crashed && !opts.Unattended
+			if serr := st.recallSecrets(ctx); serr != nil {
+				return eusocia.Receipt{RunID: st.runID, TargetID: TargetID, PlanHash: hash}, serr
+			}
 		} else {
-			rl, cerr := jstore.CreateRun(journal.RunMeta{
+			rl, cerr := jstore.StartRun(journal.RunMeta{
 				RunID:            opts.RunID,
 				PipelineID:       pipelineID,
 				SourcePath:       sourcePath,
@@ -142,8 +167,10 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 			if cerr != nil {
 				return eusocia.Receipt{TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: create run journal: %w", cerr)
 			}
+			defer rl.Release()
 			st.runLog = rl
 			st.runID = rl.RunID()
+			st.token = rl.State().Token
 		}
 	} else if strings.TrimSpace(opts.ResumeRunID) != "" {
 		return eusocia.Receipt{RunID: opts.ResumeRunID, TargetID: TargetID, PlanHash: hash}, fmt.Errorf("local-shell: resume %s requires RunsDir or WorkDir", opts.ResumeRunID)
@@ -189,7 +216,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 	workspaceDigest, _ := workspaceDigestForRun(rt.WorkDir, opts.WorkspaceDigestMode)
 	envSnap.WorkspaceDigest = workspaceDigest
 	var cellImageDigest string
-	if cellImg := st.firstCellImageDigest(); cellImg != "" {
+	if cellImg := st.firstCellImage(); cellImg != "" {
 		cellImageDigest = cellImg
 		envSnap.CellImageDigest = cellImg
 	}
@@ -229,6 +256,24 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		Tags:               telemetryTags(ir.Telemetry),
 	}
 
+	if st.interrupted() && status != statusOK && !st.runLog.State().CancelRequested {
+		return eusocia.Receipt{
+			RunID: st.runID, TargetID: TargetID, PlanHash: hash, Status: "interrupted",
+			Outputs: st.rootResults.snapshot(), Diagnostic: &diag,
+			CostMicrosUSD: diag.TotalCostMicrosUSD, CostMicros: diag.TotalCostMicrosUSD,
+		}, fmt.Errorf("local-shell: run %s stopped before it finished: %w", st.runID, ErrInterrupted)
+	}
+	if status == statusWaiting {
+		if st.runLog != nil {
+			if jerr := st.runLog.RecordRunSuspended(); jerr != nil {
+				return eusocia.Receipt{RunID: st.runID, TargetID: TargetID, PlanHash: hash, Status: status}, fmt.Errorf("local-shell: suspend run journal: %w", jerr)
+			}
+			if st.runLog.State().CancelRequested {
+				status = statusCanceled
+				diag.Status = status
+			}
+		}
+	}
 	if status == statusWaiting {
 		wNode, wKind, wSig, wUntil := st.currentWait()
 		receipt := eusocia.Receipt{
@@ -241,7 +286,7 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 			WaitKind:      wKind,
 			WaitSignal:    wSig,
 			WaitUntil:     wUntil,
-			Outputs:       st.snapshotOutputs(),
+			Outputs:       st.rootResults.snapshot(),
 			Diagnostic:    &diag,
 			CostMicrosUSD: diag.TotalCostMicrosUSD,
 			CostMicros:    diag.TotalCostMicrosUSD,
@@ -249,12 +294,8 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		return receipt, nil
 	}
 
-	if st.runLog != nil && !(status == statusCanceled && st.runLog.State().Status == journal.StatusCanceled) {
-		if jerr := st.runLog.RecordRunCompleted(status, diag.TotalCostMicrosUSD); jerr != nil {
-			return eusocia.Receipt{RunID: st.runID, TargetID: TargetID, PlanHash: hash, Status: status}, fmt.Errorf("local-shell: complete run journal: %w", jerr)
-		}
-	}
-
+	// A finished run cannot be resumed to repair its history, so that comes
+	// first. A crash in between leads to a second entry, not to a missing one.
 	historyDir := rt.HistoryDir
 	if historyDir == "" && rt.WorkDir != "" {
 		historyDir = filepath.Join(rt.WorkDir, ".eusocia", "history")
@@ -274,13 +315,19 @@ func (e *Executor) Execute(ctx context.Context, plan eusocia.Plan, rt eusocia.Ru
 		}
 	}
 
+	if st.runLog != nil && !(status == statusCanceled && st.runLog.State().Status == journal.StatusCanceled) {
+		if jerr := st.runLog.RecordRunCompleted(status, diag.TotalCostMicrosUSD); jerr != nil {
+			return eusocia.Receipt{RunID: st.runID, TargetID: TargetID, PlanHash: hash, Status: status}, fmt.Errorf("local-shell: complete run journal: %w", jerr)
+		}
+	}
+
 	receipt := eusocia.Receipt{
 		RunID:         recorded.RunID,
 		TargetID:      TargetID,
 		PlanHash:      hash,
 		Succeeded:     status == statusOK && recordErr == nil,
 		Status:        status,
-		Outputs:       st.snapshotOutputs(),
+		Outputs:       st.rootResults.snapshot(),
 		Diagnostic:    &recorded,
 		CostMicrosUSD: diag.TotalCostMicrosUSD,
 		CostMicros:    diag.TotalCostMicrosUSD,
@@ -452,29 +499,42 @@ type execState struct {
 	baseVars map[string]eusocia.Value
 	slowWarn *time.Duration
 
-	mu               sync.Mutex
-	outputs          map[string]eusocia.Value
-	nodeOutputs      map[string]map[string]eusocia.Value
-	nodeStatus       map[string]string
-	steps            []eusocia.StepDiagnostic
-	cost             int64
-	firstErr         error
-	activeCells      map[string]eusocia.CellInstance
-	activeCellImages map[string]string
-	cellImages       []string
-	cellCaps         *eusocia.CellCapabilities
-	cellTeardownErr  error
-	actionCache      *cache.ActionCache
-	adapterPool      *stdio.SessionPool
+	rootResults *results
+	names       nameIndex
+	// slots holds one entry for every step with effects that is running.
+	slots chan struct{}
+
+	mu          sync.Mutex
+	steps       []eusocia.StepDiagnostic
+	cost        int64
+	firstErr    error
+	cellImage   string
+	cellCaps    *eusocia.CellCapabilities
+	actionCache *cache.ActionCache
+	adapterPool *stdio.SessionPool
 
 	runLog      *journal.RunLog
 	runID       string
 	replayState journal.RunState
 	isResuming  bool
-	waitNodeID  string
-	waitKind    string
-	waitSignal  string
-	waitUntil   string
+	// replayFailures keeps recorded step failures instead of retrying them.
+	replayFailures bool
+	// releasePauses lets plain pauses end, because a person resumed the run.
+	releasePauses bool
+	// interrupted reports whether the engine is shutting down.
+	interrupted func() bool
+	// token names the run in the environment of its processes.
+	token string
+	// secrets holds the values of the secrets used so far, to mask them, and
+	// secretNames their names, of which the journal has the first few.
+	secrets         map[string]bool
+	secretNames     []string
+	secretsRecorded int
+
+	waitNodeID string
+	waitKind   string
+	waitSignal string
+	waitUntil  string
 }
 
 func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockfile, ir *eusocia.IR, params map[string]eusocia.Value, remoteCache ...cache.RemoteStore) *execState {
@@ -493,10 +553,9 @@ func newExecState(rt eusocia.Runtime, opts LocalOptions, lf eusocia.AdapterLockf
 		ir:          ir,
 		lockfile:    lf,
 		baseVars:    base,
-		outputs:     make(map[string]eusocia.Value),
-		nodeOutputs: make(map[string]map[string]eusocia.Value),
-		nodeStatus:  make(map[string]string),
-		activeCells: make(map[string]eusocia.CellInstance),
+		rootResults: newResults(nil, ""),
+		names:       newNameIndex(ir),
+		slots:       make(chan struct{}, maxParallel(opts)),
 		adapterPool: stdio.NewSessionPool(),
 	}
 	if !opts.NoCache {
@@ -604,188 +663,6 @@ func (st *execState) stepsSnapshot() []eusocia.StepDiagnostic {
 	return out
 }
 
-func (st *execState) setNodeStatus(nodeID, status string) {
-	st.mu.Lock()
-	st.nodeStatus[nodeID] = status
-	st.mu.Unlock()
-}
-
-func (st *execState) nodeStatusOf(nodeID string) (string, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	s, ok := st.nodeStatus[nodeID]
-	return s, ok
-}
-
-func (st *execState) storeNodeOutputs(nodeID string, ports map[string]eusocia.Value, status string) {
-	cp := make(map[string]eusocia.Value, len(ports))
-	for k, v := range ports {
-		cp[k] = v
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.nodeOutputs[nodeID] = cp
-	st.nodeStatus[nodeID] = status
-	m := make(map[string]eusocia.Value, len(cp))
-	for k, v := range cp {
-		m[k] = v
-	}
-	st.outputs[nodeID] = eusocia.Value{Kind: eusocia.ValueMap, Map: m}
-	for k, v := range cp {
-		st.outputs[nodeID+"."+k] = v
-	}
-}
-
-func (st *execState) nodeOutputsCopy(nodeID string) (map[string]eusocia.Value, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	ports, ok := st.nodeOutputs[nodeID]
-	if !ok {
-		return nil, false
-	}
-	out := make(map[string]eusocia.Value, len(ports))
-	for k, v := range ports {
-		out[k] = v
-	}
-	return out, true
-}
-
-func (st *execState) getNodeOutput(nodeID, port string) (eusocia.Value, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	ports, ok := st.nodeOutputs[nodeID]
-	if !ok {
-		return eusocia.Value{}, false
-	}
-	v, ok := ports[port]
-	return v, ok
-}
-
-func (st *execState) getGlobalOutput(key string) (eusocia.Value, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	v, ok := st.outputs[key]
-	return v, ok
-}
-
-func (st *execState) setGlobalOutput(key string, v eusocia.Value) {
-	st.mu.Lock()
-	st.outputs[key] = v
-	st.mu.Unlock()
-}
-
-func (st *execState) findPort(port string) (eusocia.Value, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	ids := make([]string, 0, len(st.nodeOutputs))
-	for id := range st.nodeOutputs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		if v, ok := st.nodeOutputs[id][port]; ok {
-			return v, true
-		}
-	}
-	return eusocia.Value{}, false
-}
-
-func (st *execState) findNodeOutputBySuffix(label, port string) (eusocia.Value, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	suffix := "." + label
-	ids := make([]string, 0, len(st.nodeOutputs))
-	for id := range st.nodeOutputs {
-		if id == label || strings.HasSuffix(id, suffix) {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		if v, ok := st.nodeOutputs[id][port]; ok {
-			return v, true
-		}
-	}
-	return eusocia.Value{}, false
-}
-
-func (st *execState) allNodeOutputs() map[string]map[string]eusocia.Value {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	out := make(map[string]map[string]eusocia.Value, len(st.nodeOutputs))
-	for id, ports := range st.nodeOutputs {
-		cp := make(map[string]eusocia.Value, len(ports))
-		for k, v := range ports {
-			cp[k] = v
-		}
-		out[id] = cp
-	}
-	return out
-}
-
-func (st *execState) snapshotOutputs() map[string]eusocia.Value {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	out := make(map[string]eusocia.Value, len(st.outputs))
-	for k, v := range st.outputs {
-		out[k] = v
-	}
-	return out
-}
-
-// requireSatisfied reports whether a gate requirement name is met by an
-// already-executed node: a bare node ID needs an ok node (whose "ok"
-// output, when present, is true), a "node.port" name needs a truthy port
-// value, and any other name must match an output port carried by some
-// executed node (with no executed node reporting it false).
-func (st *execState) requireSatisfied(name string) bool {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false
-	}
-	if strings.Contains(name, ".") {
-		nodeID, port, _ := strings.Cut(name, ".")
-		if v, ok := st.getNodeOutput(nodeID, port); ok {
-			return truthy(v)
-		}
-		if v, ok := st.getGlobalOutput(name); ok {
-			return truthy(v)
-		}
-		if _, known := st.nodeStatusOf(nodeID); known {
-			return false
-		}
-		name = port
-	}
-	if status, known := st.nodeStatusOf(name); known {
-		if status != statusOK {
-			return false
-		}
-		if v, hasOK := st.getNodeOutput(name, "ok"); hasOK {
-			return truthy(v)
-		}
-		return true
-	}
-	if v, ok := st.getGlobalOutput(name); ok {
-		return truthy(v)
-	}
-	found := false
-	satisfied := false
-	for _, ports := range st.allNodeOutputs() {
-		v, ok := ports[name]
-		if !ok {
-			continue
-		}
-		found = true
-		if v.Kind == eusocia.ValueBool && !v.Bool {
-			return false
-		}
-		if truthy(v) {
-			satisfied = true
-		}
-	}
-	return found && satisfied
-}
-
 // --- region execution ------------------------------------------------------
 
 func copyVars(vars map[string]eusocia.Value) map[string]eusocia.Value {
@@ -801,39 +678,57 @@ func execRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[
 		return statusOK
 	}
 	if r.Kind != eusocia.RegionLoop && r.Controls.Condition != nil {
-		ec := evalCtx{ctx: ctx, st: st, vars: vars}
+		ec := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: r.ID}
 		if v, err := ec.eval(*r.Controls.Condition); err != nil || !truthy(v) {
-			markSubtreeStatus(st, r, statusSkipped)
+			markSubtreeStatus(ctx, st, r, statusSkipped)
 			return statusOK
 		}
 	}
-	rctx := ctx
+	rctx := withBudget(ctx, r.ID, r.Controls.Budget)
 	cancel := context.CancelFunc(func() {})
 	if r.Controls.Timeout != nil && *r.Controls.Timeout > 0 {
-		rctx, cancel = context.WithTimeout(ctx, *r.Controls.Timeout)
+		rctx, cancel = context.WithTimeout(rctx, *r.Controls.Timeout)
 	}
 	defer cancel()
 
-	attempts := 1
-	var backoff time.Duration
-	if r.Controls.Retry != nil {
-		attempts += int(r.Controls.Retry.AdditionalAttempts)
-		backoff = r.Controls.Retry.InitialBackoff
+	if r.Controls.Retry == nil {
+		return execRegionOnce(rctx, r, st, vars)
 	}
+	// Attempts that ended before a crash are over: their steps must not run
+	// again, not even to find out that the attempt fails.
+	id := instanceID(ctx, r.ID)
+	past := st.replayState.RegionTries[id]
+	rctx, spent := withMeter(rctx)
+	st.spend(rctx, past.CostMicros)
+	backoff := r.Controls.Retry.InitialBackoff
+	last := past.Base + int(r.Controls.Retry.AdditionalAttempts)
 	status := statusOK
-	for attempt := 0; attempt < attempts; attempt++ {
-		if attempt > 0 {
-			if err := sleepCtx(rctx, backoffDelay(backoff, attempt)); err != nil {
+	for attempt := past.Done; attempt <= last; attempt++ {
+		if attempt > past.Done {
+			if err := sleepCtx(rctx, backoffDelay(backoff, attempt-past.Base)); err != nil {
 				return statusCanceled
 			}
+			if st.runLog != nil {
+				if err := st.runLog.RecordRegionAttempt(id, attempt, spent.Load()); err != nil {
+					st.noteInfra(err)
+					return statusInfra
+				}
+			}
 		}
-		status = execRegionOnce(rctx, r, st, vars)
+		actx := retryScope(rctx, r.ID, attempt)
+		if attempt < last {
+			actx = context.WithValue(actx, provisionalKey{}, true)
+		}
+		status = execRegionOnce(actx, r, st, vars)
 		if status == statusOK || status == statusSkipped || status == statusCanceled || status == statusWaiting {
 			break
 		}
 	}
 	return status
 }
+
+// provisionalKey marks work in a region that is tried again if it fails.
+type provisionalKey struct{}
 
 func execRegionOnce(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
 	switch r.Kind {
@@ -842,16 +737,16 @@ func execRegionOnce(ctx context.Context, r *eusocia.Region, st *execState, vars 
 	case eusocia.RegionScatter, eusocia.RegionMatrix:
 		if items, ok, err := expansionItems(ctx, r, st, vars); err != nil {
 			st.noteInfra(err)
-			markSubtreeStatus(st, r, statusInfra)
+			markSubtreeStatus(ctx, st, r, statusInfra)
 			return statusInfra
 		} else if ok {
 			return execExpansionRegion(ctx, r, st, vars, items)
 		}
-		return execNormalUnits(ctx, r, st, vars)
+		return execNormalUnits(ctx, r, st, vars, unitLimit(r))
 	case eusocia.RegionLoop:
 		return execLoopRegion(ctx, r, st, vars)
 	default:
-		return execNormalUnits(ctx, r, st, vars)
+		return execNormalUnits(ctx, r, st, vars, unitLimit(r))
 	}
 }
 
@@ -859,32 +754,80 @@ func expansionItems(ctx context.Context, r *eusocia.Region, st *execState, vars 
 	if r.Collection == nil {
 		return nil, false, nil
 	}
-	ec := evalCtx{ctx: ctx, st: st, vars: vars}
+	// Finished items are recorded by position, so a resumed run has to work
+	// through the items it began with, whatever their source says now.
+	id := instanceID(ctx, r.ID)
+	if items, ok := st.replayState.Expansions[id]; ok {
+		return items, true, nil
+	}
+	items, ok, err := evalCollection(ctx, r, st, vars)
+	if err == nil && ok && st.runLog != nil {
+		if jerr := st.runLog.RecordExpansion(id, items); jerr != nil {
+			return nil, false, fmt.Errorf("local-shell: record items of region %q: %w", id, jerr)
+		}
+	}
+	return items, ok, err
+}
+
+func evalCollection(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) ([]eusocia.Value, bool, error) {
+	ec := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: r.ID}
 	v, err := ec.eval(*r.Collection)
 	if err != nil {
 		return nil, false, err
 	}
-	switch v.Kind {
-	case eusocia.ValueList:
+	switch {
+	case v.Kind == eusocia.ValueList:
 		return v.List, true, nil
-	case eusocia.ValueNull, "":
+	case v.Kind == eusocia.ValueNull || v.Kind == "":
 		return nil, false, nil
+	case v.Kind == eusocia.ValueMap && r.Kind == eusocia.RegionMatrix:
+		return combinations(v.Map), true, nil
 	default:
 		return []eusocia.Value{v}, true, nil
 	}
+}
+
+// combinations lists every choice of one value per axis. Axes are taken in
+// name order, and the last one changes fastest.
+func combinations(axes map[string]eusocia.Value) []eusocia.Value {
+	out := []eusocia.Value{{Kind: eusocia.ValueMap}}
+	for _, name := range slices.Sorted(maps.Keys(axes)) {
+		var next []eusocia.Value
+		for _, chosen := range out {
+			for _, v := range axes[name].List {
+				m := map[string]eusocia.Value{name: v}
+				maps.Copy(m, chosen.Map)
+				next = append(next, eusocia.Value{Kind: eusocia.ValueMap, Map: m})
+			}
+		}
+		out = next
+	}
+	return out
 }
 
 func execExpansionRegion(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value, items []eusocia.Value) string {
 	if r.MaxBound > 0 && len(items) > r.MaxBound {
 		err := fmt.Errorf("local-shell: region %q collection has %d items, exceeding max_bound %d", r.ID, len(items), r.MaxBound)
 		st.noteInfra(err)
-		markSubtreeStatus(st, r, statusInfra)
+		markSubtreeStatus(ctx, st, r, statusInfra)
 		return statusInfra
 	}
-	overall := statusOK
+	// Without a limit of their own, no more items run than steps can. The rest
+	// would only start work that others then have to wait for.
+	limit := cap(st.slots)
+	if c := r.Controls.Concurrency; c != nil && *c > 0 {
+		limit = *c
+	}
+	overall, stopped := statusOK, ""
+	var wg sync.WaitGroup
+	running := make(chan struct{}, limit)
+	statuses := make([]string, len(items))
+	produced := make([]*results, len(items))
 	for i, item := range items {
+		running <- struct{}{}
 		if ctrlStatus, stop := st.checkControl(ctx); stop {
-			return combineStatus(overall, ctrlStatus)
+			stopped = ctrlStatus
+			break
 		}
 		ivars := copyVars(vars)
 		ivars["item"] = item
@@ -894,9 +837,29 @@ func execExpansionRegion(ctx context.Context, r *eusocia.Region, st *execState, 
 		if r.BindVar != "" {
 			ivars[r.BindVar] = item
 		}
-		s := execNormalUnits(ctx, r, st, ivars)
-		overall = combineStatus(overall, s)
-		collectRegionExports(ctx, r, st, ivars)
+		if r.Kind == eusocia.RegionMatrix {
+			maps.Copy(ivars, item.Map)
+			ivars["matrix"] = item
+		}
+		wg.Go(func() {
+			defer func() { <-running }()
+			ictx, own := st.ownResults(iterationScope(ctx, r.ID, i), r.ID)
+			defer st.closeCells(own)
+			statuses[i] = execNormalUnits(ictx, r, st, ivars, 0)
+			collectRegionExports(ictx, r, st, ivars)
+			produced[i] = own
+		})
+	}
+	wg.Wait()
+	// Later steps see the results of the last item, whichever finished last.
+	for i, own := range produced {
+		if own != nil {
+			st.results(ctx).add(own)
+			overall = combineStatus(overall, statuses[i])
+		}
+	}
+	if stopped != "" {
+		return stopped
 	}
 	return overall
 }
@@ -907,9 +870,9 @@ func execLoopRegion(ctx context.Context, r *eusocia.Region, st *execState, vars 
 		maxIter = 1
 	}
 	lvars := copyVars(vars)
-	ec := func() evalCtx { return evalCtx{ctx: ctx, st: st, vars: lvars} }
+	ec := func() evalCtx { return evalCtx{ctx: ctx, st: st, vars: lvars, nodeID: barrier.End(r.ID)} }
 	if r.Seed != nil {
-		if v, err := ec().eval(*r.Seed); err == nil {
+		if v, err := (evalCtx{ctx: ctx, st: st, vars: lvars, nodeID: r.ID}).eval(*r.Seed); err == nil {
 			lvars["seed"] = v
 			lvars["value"] = v
 			lvars["state"] = v
@@ -924,9 +887,10 @@ func execLoopRegion(ctx context.Context, r *eusocia.Region, st *execState, vars 
 		if ctrlStatus, stop := st.checkControl(ctx); stop {
 			return combineStatus(overall, ctrlStatus)
 		}
-		s := execNormalUnits(ctx, r, st, lvars)
+		s := execNormalUnits(iterationScope(ctx, r.ID, i), r, st, lvars, unitLimit(r))
 		overall = combineStatus(overall, s)
-		if s == statusDomain || s == statusInfra || s == statusCanceled {
+		// A waiting round is not finished, so the next one cannot begin.
+		if s == statusDomain || s == statusInfra || s == statusCanceled || s == statusWaiting {
 			return s
 		}
 		if r.Yield != nil {
@@ -1110,86 +1074,101 @@ func wireUnits(r *eusocia.Region, units []*unit) {
 	}
 }
 
-func unitWaves(units []*unit) ([][]int, bool) {
-	indeg := make([]int, len(units))
-	succ := make([][]int, len(units))
+// dependents returns, for each unit, the units that wait for it, or false when
+// some units wait for each other.
+func dependents(units []*unit) ([][]int, bool) {
+	left := make([]int, len(units))
+	next := make([][]int, len(units))
+	var order []int
 	for _, u := range units {
-		indeg[u.idx] = len(u.preds)
+		if left[u.idx] = len(u.preds); left[u.idx] == 0 {
+			order = append(order, u.idx)
+		}
 		for from := range u.preds {
-			succ[from] = append(succ[from], u.idx)
+			next[from] = append(next[from], u.idx)
 		}
 	}
-	var current []int
-	for i, d := range indeg {
-		if d == 0 {
-			current = append(current, i)
-		}
-	}
-	var waves [][]int
-	processed := 0
-	for len(current) > 0 {
-		processed += len(current)
-		waves = append(waves, current)
-		var next []int
-		for _, idx := range current {
-			for _, to := range succ[idx] {
-				indeg[to]--
-				if indeg[to] == 0 {
-					next = append(next, to)
-				}
+	for i := 0; i < len(order); i++ {
+		slices.Sort(next[order[i]])
+		for _, to := range next[order[i]] {
+			if left[to]--; left[to] == 0 {
+				order = append(order, to)
 			}
 		}
-		sort.Ints(next)
-		current = next
 	}
-	return waves, processed == len(units)
+	return next, len(order) == len(units)
 }
 
-func execNormalUnits(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value) string {
+// unitLimit returns how many units of a region may run at once, 0 for any number.
+func unitLimit(r *eusocia.Region) int {
+	if c := r.Controls.Concurrency; c != nil && *c > 0 {
+		return *c
+	}
+	return 0
+}
+
+// execNormalUnits runs the steps and child regions of a region. Each starts as
+// soon as everything it depends on is done, up to limit at once.
+func execNormalUnits(ctx context.Context, r *eusocia.Region, st *execState, vars map[string]eusocia.Value, limit int) string {
 	units := buildUnits(r, st)
 	if len(units) == 0 {
 		return statusOK
 	}
 	wireUnits(r, units)
-	waves, acyclic := unitWaves(units)
+	next, acyclic := dependents(units)
 	if !acyclic {
 		err := fmt.Errorf("local-shell: region %q has a dependency cycle", r.ID)
 		st.noteInfra(err)
-		markSubtreeStatus(st, r, statusInfra)
+		markSubtreeStatus(ctx, st, r, statusInfra)
 		return statusInfra
 	}
-	var sem chan struct{}
-	if r.Controls.Concurrency != nil && *r.Controls.Concurrency > 0 {
-		sem = make(chan struct{}, *r.Controls.Concurrency)
+	type readyUnit struct {
+		*unit
+		since time.Time
 	}
+	var ready []readyUnit
+	left := make([]int, len(units))
+	for _, u := range units {
+		if left[u.idx] = len(u.preds); left[u.idx] == 0 {
+			ready = append(ready, readyUnit{u, time.Now()})
+		}
+	}
+	type endedUnit struct {
+		idx    int
+		status string
+	}
+	ended := make(chan endedUnit)
+	// A unit reads the statuses of its predecessors only, and those are final
+	// before it starts.
 	statuses := make([]string, len(units))
-	for _, wave := range waves {
-		if ctrlStatus, stop := st.checkControl(ctx); stop {
-			return ctrlStatus
+	running, stopped := 0, ""
+	for {
+		for len(ready) > 0 && stopped == "" && (limit == 0 || running < limit) {
+			if ctrlStatus, stop := st.checkControl(ctx); stop {
+				stopped = ctrlStatus
+				break
+			}
+			u := ready[0]
+			ready = ready[1:]
+			running++
+			go func() {
+				ended <- endedUnit{u.idx, runUnit(ctx, u.unit, statuses, st, vars, time.Since(u.since).Milliseconds())}
+			}()
 		}
-		predSnapshot := make([]string, len(statuses))
-		copy(predSnapshot, statuses)
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		for _, idx := range wave {
-			u := units[idx]
-			wg.Add(1)
-			go func(u *unit) {
-				defer wg.Done()
-				var queueMS int64
-				if sem != nil {
-					t0 := time.Now()
-					sem <- struct{}{}
-					queueMS = time.Since(t0).Milliseconds()
-					defer func() { <-sem }()
-				}
-				s := runUnit(ctx, u, predSnapshot, st, vars, queueMS)
-				mu.Lock()
-				statuses[u.idx] = s
-				mu.Unlock()
-			}(u)
+		if running == 0 {
+			break
 		}
-		wg.Wait()
+		end := <-ended
+		running--
+		statuses[end.idx] = end.status
+		for _, to := range next[end.idx] {
+			if left[to]--; left[to] == 0 {
+				ready = append(ready, readyUnit{units[to], time.Now()})
+			}
+		}
+	}
+	if stopped != "" {
+		return stopped
 	}
 	overall := statusOK
 	for _, s := range statuses {
@@ -1210,28 +1189,66 @@ func execRaceRegion(ctx context.Context, r *eusocia.Region, st *execState, vars 
 	}
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	id := instanceID(ctx, r.ID)
+	unitID := func(u *unit) string {
+		if u.node != nil {
+			return instanceID(ctx, u.node.ID)
+		}
+		return instanceID(ctx, u.region.ID)
+	}
+	winner := st.replayState.Races[id]
+	if winner == "" {
+		// The engine may have died between the winner's finish and the record
+		// of its victory.
+		first := ^uint64(0)
+		for _, u := range units {
+			if c := st.replayState.Completed[unitID(u)]; u.node != nil && c.Status == statusOK && c.Seq < first {
+				first, winner = c.Seq, unitID(u)
+			}
+		}
+	}
+	decided := winner != ""
 	type result struct {
-		idx    int
+		unit   *unit
 		status string
 	}
 	results := make(chan result, len(units))
 	for _, u := range units {
+		uctx := ctx
+		if !decided || unitID(u) != winner {
+			uctx = rctx
+		}
 		go func(u *unit) {
-			results <- result{idx: u.idx, status: runUnitRaw(rctx, u, st, vars)}
+			results <- result{unit: u, status: runUnitRaw(uctx, u, st, vars)}
 		}(u)
 	}
-	winner := false
+	if decided {
+		// The others have lost already. They only repeat what is on record.
+		cancel()
+	}
 	overall := statusOK
 	for range units {
 		res := <-results
-		overall = combineStatus(overall, res.status)
-		if res.status == statusOK {
-			winner = true
+		if res.status == statusOK && winner == "" {
+			winner = unitID(res.unit)
 			cancel()
+			if st.runLog != nil {
+				if err := st.runLog.RecordRaceWon(id, winner); err != nil {
+					st.noteInfra(err)
+					return statusInfra
+				}
+			}
 		}
-	}
-	if winner {
-		return statusOK
+		if res.status == statusOK && unitID(res.unit) != winner {
+			// It finished too, but too late. Later steps must see one winner.
+			st.results(ctx).forget(res.unit.nodeIDs)
+			res.status = statusCanceled
+		}
+		if unitID(res.unit) == winner {
+			overall = res.status
+		} else if winner == "" {
+			overall = combineStatus(overall, res.status)
+		}
 	}
 	return overall
 }
@@ -1251,18 +1268,22 @@ func runUnit(ctx context.Context, u *unit, predStatuses []string, st *execState,
 	// completed skip, or the next attempt could replay a missing result.
 	if state := dependencyFailure(u, predStatuses); state != "" {
 		if u.node == nil {
-			markSubtreeStatus(st, u.region, state)
+			markSubtreeStatus(ctx, st, u.region, state)
 		} else if state == statusDomain {
 			// Direct gate failures still produce negative evidence. Never
 			// evaluate a guard, cache entry or command instead of that failure.
 			ec := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: u.node.ID}
 			result := gateResult(true, true, gateRequireNames(ec, u.node), "", nil)
-			recordSimpleStep(st, u.node, u.regionID, 1, state, queueMS)
-			st.storeNodeOutputs(u.node.ID, result.outputs, state)
-			st.journalNodeCompletion(u.node, state, result.outputs, 0)
+			recordSimpleStep(ctx, st, u.node, u.regionID, 1, state, queueMS)
+			st.results(ctx).store(u.node.ID, result.outputs, state)
+			result.status = state
+			if err := st.journalOutcome(ctx, nodeRef(ctx, u.node), result, 0, 0); err != nil {
+				st.noteInfra(err)
+				return statusInfra
+			}
 		} else {
-			recordSimpleStep(st, u.node, u.regionID, 1, state, queueMS)
-			st.setNodeStatus(u.node.ID, state)
+			recordSimpleStep(ctx, st, u.node, u.regionID, 1, state, queueMS)
+			st.results(ctx).setStatus(u.node.ID, state)
 		}
 		return state
 	}
@@ -1270,7 +1291,7 @@ func runUnit(ctx context.Context, u *unit, predStatuses []string, st *execState,
 		return runNodeUnit(ctx, u, predStatuses, st, vars, queueMS)
 	}
 	if guardFalse(ctx, u, st, vars, "") {
-		markSubtreeStatus(st, u.region, statusSkipped)
+		markSubtreeStatus(ctx, st, u.region, statusSkipped)
 		return statusSkipped
 	}
 	return execRegion(ctx, u.region, st, vars)
@@ -1279,12 +1300,13 @@ func runUnit(ctx context.Context, u *unit, predStatuses []string, st *execState,
 func runNodeUnit(ctx context.Context, u *unit, predStatuses []string, st *execState, vars map[string]eusocia.Value, queueMS int64) string {
 	node := u.node
 	if guardFalse(ctx, u, st, vars, node.ID) {
-		recordSimpleStep(st, node, u.regionID, 1, statusSkipped, queueMS)
-		st.setNodeStatus(node.ID, statusSkipped)
+		recordSimpleStep(ctx, st, node, u.regionID, 1, statusSkipped, queueMS)
+		st.results(ctx).setStatus(node.ID, statusSkipped)
 		return statusSkipped
 	}
 	preds := make([]predSnapshot, 0, len(u.preds))
-	for _, p := range u.preds {
+	for _, from := range slices.Sorted(maps.Keys(u.preds)) {
+		p := u.preds[from]
 		preds = append(preds, predSnapshot{
 			nodeIDs: p.fromNodeIDs,
 			status:  predStatuses[p.from],
@@ -1340,10 +1362,11 @@ func guardFalse(ctx context.Context, u *unit, st *execState, vars map[string]eus
 	return false
 }
 
-func recordSimpleStep(st *execState, node *eusocia.Node, regionID string, attempt int, status string, queueMS int64) {
+func recordSimpleStep(ctx context.Context, st *execState, node *eusocia.Node, regionID string, attempt int, status string, queueMS int64) {
 	now := time.Now()
 	st.recordStep(eusocia.StepDiagnostic{
 		NodeID:     node.ID,
+		InstanceID: iteratedID(ctx, node),
 		Kind:       kindName(node),
 		RegionID:   regionID,
 		Attempt:    attempt,
@@ -1354,7 +1377,7 @@ func recordSimpleStep(st *execState, node *eusocia.Node, regionID string, attemp
 	})
 }
 
-func markSubtreeStatus(st *execState, r *eusocia.Region, status string) {
+func markSubtreeStatus(ctx context.Context, st *execState, r *eusocia.Region, status string) {
 	now := time.Now()
 	var walk func(reg *eusocia.Region)
 	walk = func(reg *eusocia.Region) {
@@ -1369,6 +1392,7 @@ func markSubtreeStatus(st *execState, r *eusocia.Region, status string) {
 			}
 			st.recordStep(eusocia.StepDiagnostic{
 				NodeID:     n.ID,
+				InstanceID: iteratedID(ctx, n),
 				Kind:       kindName(n),
 				RegionID:   rid,
 				Attempt:    1,
@@ -1376,7 +1400,7 @@ func markSubtreeStatus(st *execState, r *eusocia.Region, status string) {
 				StartedAt:  fmtTime(now),
 				FinishedAt: fmtTime(now),
 			})
-			st.setNodeStatus(n.ID, status)
+			st.results(ctx).setStatus(n.ID, status)
 		}
 		for i := range reg.Children {
 			walk(&reg.Children[i])
@@ -1417,7 +1441,7 @@ func collectRegionExports(ctx context.Context, r *eusocia.Region, st *execState,
 	if r == nil {
 		return
 	}
-	ec := evalCtx{ctx: ctx, st: st, vars: vars}
+	ec := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: barrier.End(r.ID)}
 	for _, out := range r.Exports {
 		if out.Value == nil {
 			continue
@@ -1430,15 +1454,41 @@ func collectRegionExports(ctx context.Context, r *eusocia.Region, st *execState,
 		if name == "" {
 			continue
 		}
-		st.setGlobalOutput(name, v)
+		st.results(ctx).setValue(name, v)
 		if r.ID != "" {
-			st.setGlobalOutput(r.ID+"."+name, v)
+			st.results(ctx).setValue(r.ID+"."+name, v)
 		}
 	}
 	for i := range r.Children {
 		collectRegionExports(ctx, &r.Children[i], st, vars)
 	}
 }
+
+// maxParallel returns the number of steps with effects that may run at once.
+func maxParallel(opts LocalOptions) int {
+	if opts.MaxParallel > 0 {
+		return opts.MaxParallel
+	}
+	return max(16, 2*runtime.NumCPU())
+}
+
+// takeSlot waits until another step with effects may run, and returns how long
+// that took. It fails only when ctx ends first.
+func (st *execState) takeSlot(ctx context.Context) (time.Duration, error) {
+	start := time.Now()
+	select {
+	case st.slots <- struct{}{}:
+	case <-ctx.Done():
+		return time.Since(start), ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		st.freeSlot()
+		return time.Since(start), err
+	}
+	return time.Since(start), nil
+}
+
+func (st *execState) freeSlot() { <-st.slots }
 
 // --- node execution --------------------------------------------------------
 
@@ -1454,9 +1504,12 @@ type nodeResult struct {
 	cost      int64
 	adapter   string
 	evidence  []string
+	signalSeq uint64
 	cacheHit  bool
 	stepError string
 	err       error
+	// cutOff marks a step that was not run again after a crash.
+	cutOff bool
 }
 
 func infraResult(err error) nodeResult {
@@ -1471,14 +1524,24 @@ func infraResult(err error) nodeResult {
 }
 
 func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execState, vars map[string]eusocia.Value, preds []predSnapshot, queueMS int64) string {
-	if replayedStatus, hit := st.tryReplayNode(node); hit {
+	ref := nodeRef(ctx, node)
+	if replayedStatus, hit := st.tryReplayNode(ctx, ref, node); hit {
 		return replayedStatus
 	}
 	nodeID := node.ID
+	skip := func() string {
+		recordSimpleStep(ctx, st, node, regionID, 1, statusSkipped, queueMS)
+		st.results(ctx).setStatus(nodeID, statusSkipped)
+		if err := st.journalOutcome(ctx, ref, nodeResult{status: statusSkipped}, 0, 0); err != nil {
+			st.noteInfra(err)
+			return statusInfra
+		}
+		return statusSkipped
+	}
 	ec0 := evalCtx{ctx: ctx, st: st, vars: vars, nodeID: nodeID}
 	if ctx.Err() != nil {
-		recordSimpleStep(st, node, regionID, 1, statusCanceled, queueMS)
-		st.setNodeStatus(nodeID, statusCanceled)
+		recordSimpleStep(ctx, st, node, regionID, 1, statusCanceled, queueMS)
+		st.results(ctx).setStatus(nodeID, statusCanceled)
 		return statusCanceled
 	}
 	// when / condition gates.
@@ -1487,16 +1550,13 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 			v, err := ec0.eval(expr)
 			if err != nil {
 				res := infraResult(fmt.Errorf("local-shell: node %q %s: %w", nodeID, attr, err))
-				recordAttemptStep(st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
-				st.storeNodeOutputs(nodeID, res.outputs, res.status)
+				recordAttemptStep(ctx, st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
+				st.results(ctx).store(nodeID, res.outputs, res.status)
 				st.noteInfra(res.err)
 				return statusInfra
 			}
 			if !truthy(v) {
-				recordSimpleStep(st, node, regionID, 1, statusSkipped, queueMS)
-				st.setNodeStatus(nodeID, statusSkipped)
-				st.journalNodeCompletion(node, statusSkipped, nil, 0)
-				return statusSkipped
+				return skip()
 			}
 		}
 	}
@@ -1504,17 +1564,27 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 		v, err := ec0.eval(*node.Controls.Condition)
 		if err != nil {
 			res := infraResult(fmt.Errorf("local-shell: node %q condition: %w", nodeID, err))
-			recordAttemptStep(st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
-			st.storeNodeOutputs(nodeID, res.outputs, res.status)
+			recordAttemptStep(ctx, st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
+			st.results(ctx).store(nodeID, res.outputs, res.status)
 			st.noteInfra(res.err)
 			return statusInfra
 		}
 		if !truthy(v) {
-			recordSimpleStep(st, node, regionID, 1, statusSkipped, queueMS)
-			st.setNodeStatus(nodeID, statusSkipped)
-			st.journalNodeCompletion(node, statusSkipped, nil, 0)
-			return statusSkipped
+			return skip()
 		}
+	}
+
+	if res, done := st.interruptPolicy(ec0, ref, node); done {
+		now := time.Now()
+		recordAttemptStep(ctx, st, node, regionID, 1, res, now, now, queueMS)
+		st.results(ctx).store(nodeID, res.outputs, res.status)
+		if res.status != statusWaiting {
+			if err := st.journalOutcome(ctx, ref, res, 0, 0); err != nil {
+				res = infraResult(err)
+			}
+		}
+		st.noteInfra(res.err)
+		return res.status
 	}
 
 	// Node-scoped environment/secrets: resolved once, only in this
@@ -1522,8 +1592,8 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 	_, secretsMap, envPairs, err := ec0.resolveNodeEnv(node)
 	if err != nil {
 		res := infraResult(fmt.Errorf("local-shell: node %q env: %w", nodeID, err))
-		recordAttemptStep(st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
-		st.storeNodeOutputs(nodeID, res.outputs, res.status)
+		recordAttemptStep(ctx, st, node, regionID, 1, res, time.Now(), time.Now(), queueMS)
+		st.results(ctx).store(nodeID, res.outputs, res.status)
 		st.noteInfra(res.err)
 		return statusInfra
 	}
@@ -1534,11 +1604,32 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 	status := statusOK
 	var finalRes nodeResult
 	var totalNodeCost int64
-	for attempt := 0; attempt <= addAttempts; attempt++ {
-		if attempt > 0 {
+	ctx = withBudget(ctx, nodeID, node.Controls.Budget)
+	// What this step did and spent before the run was resumed still counts.
+	past := st.pastTries(ref)
+	totalNodeCost = past.CostMicros
+	st.spend(ctx, totalNodeCost)
+	attempt := min(past.Done, addAttempts)
+	for ; attempt <= addAttempts; attempt++ {
+		if attempt > past.Done {
+			// Between attempts nothing is in flight. If the engine dies now, the
+			// step is not an interrupted one.
+			if err := st.journalAttempt(ref, status, attempt, totalNodeCost); err != nil {
+				st.noteInfra(err)
+				return statusInfra
+			}
 			if serr := sleepCtx(ctx, backoffDelay(backoff, attempt)); serr != nil {
-				recordSimpleStep(st, node, regionID, attempt+1, statusCanceled, 0)
-				st.setNodeStatus(nodeID, statusCanceled)
+				recordSimpleStep(ctx, st, node, regionID, attempt+1, statusCanceled, 0)
+				st.results(ctx).setStatus(nodeID, statusCanceled)
+				return statusCanceled
+			}
+		}
+		var waited time.Duration
+		if hasEffects(st, node) {
+			var serr error
+			if waited, serr = st.takeSlot(ctx); serr != nil {
+				recordSimpleStep(ctx, st, node, regionID, attempt+1, statusCanceled, queueMS+waited.Milliseconds())
+				st.results(ctx).setStatus(nodeID, statusCanceled)
 				return statusCanceled
 			}
 		}
@@ -1549,16 +1640,32 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 		}
 		ec := evalCtx{ctx: attemptCtx, st: st, vars: vars, nodeID: nodeID}
 		start := time.Now()
-		res := execOnceWithCache(attemptCtx, ctx, node, ec, envPairs, secretsMap, preds)
-		finish := time.Now()
-		q := queueMS
-		if attempt > 0 {
-			q = 0
+		var res nodeResult
+		why := overBudget(ctx)
+		if why != "" && hasEffects(st, node) {
+			res = nodeResult{status: statusDomain, stepError: why, outputs: map[string]eusocia.Value{
+				"ok": boolVal(false), "exit_code": intVal(-1), "error": strVal(why),
+			}}
+			attempt = addAttempts
+		} else {
+			res = execOnceWithCache(attemptCtx, ctx, node, ec, envPairs, secretsMap, preds)
 		}
-		recordAttemptStep(st, node, regionID, attempt+1, res, start, finish, q)
-		st.addCost(res.cost)
+		if hasEffects(st, node) {
+			st.freeSlot()
+		}
+		if res.stepError == "" && res.status == statusInfra && res.err != nil {
+			res.stepError = res.err.Error()
+		}
+		st.mask(&res)
+		finish := time.Now()
+		q := waited.Milliseconds()
+		if attempt == 0 {
+			q += queueMS
+		}
+		recordAttemptStep(ctx, st, node, regionID, attempt+1, res, start, finish, q)
+		st.spend(ctx, res.cost)
 		totalNodeCost += res.cost
-		st.storeNodeOutputs(nodeID, res.outputs, res.status)
+		st.results(ctx).store(nodeID, res.outputs, res.status)
 		if res.status == statusInfra && res.err != nil {
 			st.noteInfra(res.err)
 		}
@@ -1569,14 +1676,18 @@ func runNode(ctx context.Context, node *eusocia.Node, regionID string, st *execS
 			break
 		}
 	}
-	st.journalNodeCompletion(node, status, finalRes.outputs, totalNodeCost)
+	if err := st.journalOutcome(ctx, ref, finalRes, min(attempt, addAttempts), totalNodeCost); err != nil {
+		st.noteInfra(err)
+		return statusInfra
+	}
 	return status
 }
 
-func recordAttemptStep(st *execState, node *eusocia.Node, regionID string, attempt int, res nodeResult, start, finish time.Time, queueMS int64) {
+func recordAttemptStep(ctx context.Context, st *execState, node *eusocia.Node, regionID string, attempt int, res nodeResult, start, finish time.Time, queueMS int64) {
 	dur := finish.Sub(start)
 	st.recordStep(eusocia.StepDiagnostic{
 		NodeID:          node.ID,
+		InstanceID:      iteratedID(ctx, node),
 		Kind:            kindName(node),
 		RegionID:        regionID,
 		Attempt:         attempt,
@@ -1672,7 +1783,7 @@ func execKindHandler(ctx context.Context, node *eusocia.Node, handler NodeHandle
 	if ec.st != nil {
 		ir = ec.st.ir
 		runID = ec.st.runID
-		nodeOutputs = ec.st.allNodeOutputs()
+		nodeOutputs = ec.results().all()
 		rt = ec.st.rt
 	}
 	if ir != nil && node != nil {
@@ -1690,6 +1801,9 @@ func execKindHandler(ctx context.Context, node *eusocia.Node, handler NodeHandle
 		NodeOutputs:  nodeOutputs,
 		Env:          append([]string(nil), envPairs...),
 		Runtime:      rt,
+
+		InstanceID:     ec.ref(node).Key(),
+		IdempotencyKey: ec.stepKey,
 	}
 	resp, err := handler(ctx, req)
 	if err != nil {
@@ -1711,9 +1825,9 @@ func execKindHandler(ctx context.Context, node *eusocia.Node, handler NodeHandle
 		if waitKind == "" {
 			waitKind = kindName(node)
 		}
-		ec.st.noteWait(node.ID, waitKind, resp.WaitMessage, resp.WaitSignal, resp.WakeAt)
+		ec.st.noteWait(ec.ref(node), waitKind, resp.WaitMessage, resp.WaitSignal, resp.WakeAt)
 		if strings.TrimSpace(resp.FaultKind) != "" && ec.st.runLog != nil {
-			_ = ec.st.runLog.RecordNodeFaulted(node.ID, resp.FaultKind, resp.WaitMessage, resp.FaultResources, resp.FaultDigest)
+			_ = ec.st.runLog.RecordFaulted(ec.ref(node), resp.FaultKind, resp.WaitMessage, resp.FaultResources, resp.FaultDigest)
 		}
 	}
 	var outputs map[string]eusocia.Value
@@ -1732,8 +1846,34 @@ func execKindHandler(ctx context.Context, node *eusocia.Node, handler NodeHandle
 	}
 }
 
+// hasEffects reports whether running a node can change something outside the
+// engine, which is what makes an interrupted attempt worth knowing about.
+func hasEffects(st *execState, node *eusocia.Node) bool {
+	if _, ok := st.lookupKindHandler(node); ok {
+		return true
+	}
+	name := kindName(node)
+	if _, ok := adapterEntryFor(st, name, node.Kind.Dialect); ok {
+		return true
+	}
+	switch name {
+	case "shell", "worker", "agent", "exec", "verify":
+		return true
+	case "gate", "container", "cell":
+		return hasNodeAttr(node, "command") || hasNodeAttr(node, "argv")
+	}
+	return false
+}
+
 func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
 	st := ec.st
+	if hasEffects(st, node) {
+		key, err := st.beginStep(ec.ref(node))
+		if err != nil {
+			return infraResult(err)
+		}
+		ec.stepKey = key
+	}
 	if h, ok := st.lookupKindHandler(node); ok {
 		return execKindHandler(attemptCtx, node, h, ec, envPairs)
 	}
@@ -1752,7 +1892,7 @@ func execOnce(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 	case "gate":
 		return execGate(attemptCtx, parentCtx, node, ec, envPairs, preds)
 	case "join":
-		return execJoin(node, preds, st)
+		return execJoin(preds, ec)
 	case "route":
 		return execRoute(node, ec)
 	case "approve":
@@ -1819,10 +1959,10 @@ func execProcessNode(attemptCtx, parentCtx context.Context, node *eusocia.Node, 
 	}
 	dir := workingDir(ec, node)
 	stdin := stdinForNode(ec, node, preds)
-	if inst := ec.st.cellForNode(node.ID); inst != nil {
-		return execProcessInCell(attemptCtx, inst, node, shellCmd, argv, dir, envPairs, stdin)
+	if inst := ec.results().cellFor(node.ID).CellInstance; inst != nil {
+		return execProcessInCell(attemptCtx, inst, node, shellCmd, argv, dir, ec.processEnv(envPairs), stdin)
 	}
-	pr := runProcess(parentCtx, attemptCtx, shellCmd, argv, dir, envPairs, stdin)
+	pr := runProcess(parentCtx, attemptCtx, shellCmd, argv, dir, ec.processEnv(envPairs), stdin)
 	outputs := processOutputs(pr)
 	res := nodeResult{status: pr.status, outputs: outputs}
 	if d := processEvidence(pr); d != "" {
@@ -1913,6 +2053,10 @@ func (b *boundedBuffer) String() string {
 	return s
 }
 
+// outputGrace is how long the output of a step may stay open after the step has
+// ended, or was killed, before that counts as an error.
+const outputGrace = 5 * time.Second
+
 func runProcess(parentCtx, attemptCtx context.Context, shellCmd string, argv []string, dir string, envPairs []string, stdin string) procResult {
 	var cmd *exec.Cmd
 	if shellCmd != "" {
@@ -1924,7 +2068,7 @@ func runProcess(parentCtx, attemptCtx context.Context, shellCmd string, argv []s
 		cmd.Dir = dir
 	}
 	configureProcessGroup(cmd)
-	cmd.Env = append(os.Environ(), envPairs...)
+	cmd.Env = append(stepenv.Inherited(), envPairs...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -2007,7 +2151,7 @@ func stdinForNode(ec evalCtx, node *eusocia.Node, preds []predSnapshot) string {
 	for _, p := range preds {
 		if p.kinds[eusocia.EdgePipe] || p.kinds[eusocia.EdgeData] {
 			for _, nid := range p.nodeIDs {
-				if v, ok := ec.st.getNodeOutput(nid, "stdout"); ok {
+				if v, ok := ec.results().port(nid, "stdout"); ok {
 					if s := valueToString(v); s != "" {
 						return s
 					}
@@ -2042,7 +2186,6 @@ func workingDir(ec evalCtx, node *eusocia.Node) string {
 // --- gate ------------------------------------------------------------------
 
 func execGate(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, preds []predSnapshot) nodeResult {
-	st := ec.st
 	fail := false
 	predFailed := false
 	for _, p := range preds {
@@ -2052,7 +2195,7 @@ func execGate(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 	}
 	reqNames := gateRequireNames(ec, node)
 	for _, rn := range reqNames {
-		if !st.requireSatisfied(rn) {
+		if !ec.satisfied(rn) {
 			fail = true
 		}
 	}
@@ -2076,7 +2219,7 @@ func execGate(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec eval
 		}
 		if cmdStr != "" || len(argv) > 0 {
 			dir := workingDir(ec, node)
-			pr := runProcess(parentCtx, attemptCtx, cmdStr, argv, dir, envPairs, "")
+			pr := runProcess(parentCtx, attemptCtx, cmdStr, argv, dir, ec.processEnv(envPairs), "")
 			stdout = pr.stdout
 			if d := processEvidence(pr); d != "" {
 				evidence = []string{d}
@@ -2203,12 +2346,12 @@ func exprRefName(ec evalCtx, el eusocia.Expr) string {
 
 // --- join / route ------------------------------------------------------------
 
-func execJoin(node *eusocia.Node, preds []predSnapshot, st *execState) nodeResult {
+func execJoin(preds []predSnapshot, ec evalCtx) nodeResult {
 	merged := make(map[string]eusocia.Value)
 	result := ""
 	for _, p := range preds {
 		for _, nid := range p.nodeIDs {
-			ports, ok := st.nodeOutputsCopy(nid)
+			ports, ok := ec.results().portsOf(nid)
 			if !ok {
 				continue
 			}
@@ -2263,10 +2406,12 @@ var genericConfigAttrs = map[string]bool{
 	"retry": true, "retries": true, "retry_backoff": true, "backoff": true,
 	"when": true, "condition": true, "working_dir": true, "workdir": true,
 	"dir": true, "cwd": true, "cache": true, "budget": true,
+	"on_interrupt": true,
 }
 
 func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, entry eusocia.AdapterLockEntry, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
 	st := ec.st
+	envPairs = append(slices.Clip(envPairs), st.originVar(adapterOrigin))
 	dir := workingDir(ec, node)
 	kind := node.Kind.Name
 	if kind == "" {
@@ -2323,6 +2468,8 @@ func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec e
 		Secrets:      secretsMap,
 		WorkspaceDir: dir,
 		TimeoutMS:    timeoutMS,
+
+		IdempotencyKey: ec.stepKey,
 	}
 	var (
 		result eusocia.AdapterResult
@@ -2599,6 +2746,16 @@ type evalCtx struct {
 	st     *execState
 	vars   map[string]eusocia.Value
 	nodeID string
+	// stepKey is the idempotency key of the step being run.
+	stepKey string
+}
+
+// processEnv adds what the engine tells every process it starts.
+func (ec evalCtx) processEnv(envPairs []string) []string {
+	if ec.stepKey == "" {
+		return envPairs
+	}
+	return append(slices.Clip(envPairs), idempotencyEnv+"="+ec.stepKey, ec.st.originVar(ec.stepKey))
 }
 
 func (ec evalCtx) resolveSecret(name string) (string, error) {
@@ -2609,7 +2766,11 @@ func (ec evalCtx) resolveSecret(name string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return ec.st.rt.Secrets(ctx, name)
+	value, err := ec.st.rt.Secrets(ctx, name)
+	if err == nil {
+		ec.st.rememberSecret(name, value)
+	}
+	return value, err
 }
 
 func (ec evalCtx) resolveEnv(name string) string {
@@ -3101,7 +3262,7 @@ func (ec evalCtx) lookupIdent(name string) eusocia.Value {
 		if v, ok := ec.st.baseVars[name]; ok {
 			return v
 		}
-		if ports, ok := ec.st.nodeOutputsCopy(name); ok {
+		if ports, ok := ec.results().portsOf(name); ok {
 			if v, has := ports["result"]; has {
 				return v
 			}
@@ -3110,7 +3271,7 @@ func (ec evalCtx) lookupIdent(name string) eusocia.Value {
 			}
 			return eusocia.Value{Kind: eusocia.ValueMap, Map: ports}
 		}
-		if v, ok := ec.st.getGlobalOutput(name); ok {
+		if v, ok := ec.results().value(name); ok {
 			return v
 		}
 	}
@@ -3174,7 +3335,7 @@ func (ec evalCtx) lookupVarOnly(key string) (eusocia.Value, bool) {
 func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 	firstPort, rest, hasRest := strings.Cut(port, ".")
 	if ident != "" && firstPort != "" && ec.st != nil {
-		if v, ok := ec.st.getNodeOutput(ident, firstPort); ok {
+		if v, ok := ec.results().port(ident, firstPort); ok {
 			if !hasRest {
 				return v
 			}
@@ -3182,7 +3343,7 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 				return nested
 			}
 		}
-		if v, ok := ec.st.getGlobalOutput(ident + "." + firstPort); ok {
+		if v, ok := ec.results().value(ident + "." + firstPort); ok {
 			if !hasRest {
 				return v
 			}
@@ -3190,7 +3351,7 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 				return nested
 			}
 		}
-		if v, ok := ec.st.getGlobalOutput(ident + "." + port); ok {
+		if v, ok := ec.results().value(ident + "." + port); ok {
 			return v
 		}
 		// Handle multi-segment ExprPort where the compiler split on the last dot
@@ -3202,12 +3363,12 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 				nodeRef := strings.Join(parts[:split], ".")
 				portName := parts[split]
 				nestedPath := strings.Join(parts[split+1:], ".")
-				if v, ok := ec.st.getNodeOutput(nodeRef, portName); ok {
+				if v, ok := ec.results().port(nodeRef, portName); ok {
 					if nested, ok := walkNestedMap(v, nestedPath); ok {
 						return nested
 					}
 				}
-				if v, ok := ec.st.findNodeOutputBySuffix(nodeRef, portName); ok {
+				if v, ok := ec.findPort(nodeRef, portName); ok {
 					if nested, ok := walkNestedMap(v, nestedPath); ok {
 						return nested
 					}
@@ -3218,7 +3379,7 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 		if nested, ok := walkNestedMap(base, port); ok {
 			return nested
 		}
-		if v, ok := ec.st.findNodeOutputBySuffix(ident, firstPort); ok {
+		if v, ok := ec.findPort(ident, firstPort); ok {
 			if !hasRest {
 				return v
 			}
@@ -3236,7 +3397,7 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 	}
 	if ident == "" && ec.st != nil {
 		if ec.nodeID != "" {
-			if v, ok := ec.st.getNodeOutput(ec.nodeID, firstPort); ok {
+			if v, ok := ec.results().port(ec.nodeID, firstPort); ok {
 				if !hasRest {
 					return v
 				}
@@ -3245,7 +3406,7 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 				}
 			}
 		}
-		if v, ok := ec.st.getGlobalOutput(firstPort); ok {
+		if v, ok := ec.results().value(firstPort); ok {
 			if !hasRest {
 				return v
 			}
@@ -3253,7 +3414,7 @@ func (ec evalCtx) resolvePort(ident, port string) eusocia.Value {
 				return nested
 			}
 		}
-		if v, ok := ec.st.findPort(firstPort); ok {
+		if v, ok := ec.results().anyPort(firstPort); ok {
 			if !hasRest {
 				return v
 			}

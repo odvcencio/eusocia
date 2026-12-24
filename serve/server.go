@@ -118,7 +118,7 @@ func (s *Server) RecoverOnce(ctx context.Context) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return resumed, err
 		}
-		if err := s.center.ResumeRun(c.RunID); err == nil {
+		if err := s.center.RecoverRun(c.RunID); err == nil {
 			resumed++
 			s.recovered.Add(1)
 		}
