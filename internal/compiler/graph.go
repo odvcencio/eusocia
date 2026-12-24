@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,21 +27,14 @@ type compiler struct {
 	lifecycle      *eusocia.LifecycleConfig
 	telemetry      *eusocia.TelemetryConfig
 	idSeen         map[string]eusocia.Span
-	labelsAll      map[string]string
+	root           *scope
+	unresolved     []*regionNames
+	places         map[string]place
 	pipePairs      map[string]eusocia.Span
-}
-
-type pendingEdge struct {
-	dep  string
-	port string
-	to   string
-	span eusocia.Span
-	kind eusocia.EdgeKind
-}
-
-type pendings struct {
-	after []pendingEdge
-	data  []pendingEdge
+	lists          int // the number of lists that were written out item by item
+	// settled holds the names and strings that settle is done with. For a
+	// string it has the text.
+	settled map[ast.Expr]eusocia.Value
 }
 
 // bodyCtx is the lowering context for the direct items of one region.
@@ -48,10 +43,13 @@ type bodyCtx struct {
 	idScope  string
 	env      map[string]ast.Expr
 	defaults []defaultsScope
-	labels   map[string]string
-	pend     *pendings
-	owner    bool
-	lastID   string
+	scope    *scope
+	// definedIn says where the values of let, of template arguments and of list
+	// items stand.
+	definedIn map[string]*scope
+	names     *regionNames
+	owner     bool
+	lastID    string
 }
 
 type loweredPair struct {
@@ -161,21 +159,23 @@ func lower(file *ast.File, opts Options, b *binder) (*eusocia.IR, *compiler) {
 		b:         b,
 		file:      file,
 		idSeen:    make(map[string]eusocia.Span),
-		labelsAll: make(map[string]string),
 		pipePairs: make(map[string]eusocia.Span),
+		settled:   make(map[ast.Expr]eusocia.Value),
 	}
 	root := eusocia.Region{ID: "root", Kind: eusocia.RegionGraph}
+	c.root = newScope(nil, true)
 	bctx := &bodyCtx{
 		reg:     &root,
 		idScope: "root",
 		env:     make(map[string]ast.Expr),
-		labels:  make(map[string]string),
-		pend:    &pendings{},
+		scope:   c.root,
+		names:   &regionNames{regionID: "root"},
 		owner:   true,
 	}
 	if file != nil {
 		c.processItems(file.Items, bctx)
 	}
+	c.resolveNames(&root)
 	ir := &eusocia.IR{
 		Version:   eusocia.IRVersion,
 		Root:      root,
@@ -245,24 +245,35 @@ func (c *compiler) derive(bctx *bodyCtx, delta map[string]ast.Expr, idScope stri
 	for k, v := range delta {
 		nb.env[k] = v
 	}
+	nb.definedIn = maps.Clone(bctx.definedIn)
+	if nb.definedIn == nil {
+		nb.definedIn = make(map[string]*scope)
+	}
+	for k := range delta {
+		nb.definedIn[k] = bctx.scope
+	}
 	nb.defaults = cloneDefaults(bctx.defaults)
 	nb.owner = false
 	if idScope != "" {
+		// An item of a list or a use of a template. Its steps go into the same
+		// region as everything else, but it has names of its own.
 		nb.idScope = idScope
+		nb.lastID = ""
+		nb.scope = newScope(bctx.scope, false)
 	}
-	// labels map and pend pointer are shared with the parent context.
 	return &nb
 }
 
 func (c *compiler) childCtx(parent *bodyCtx, reg *eusocia.Region, env map[string]ast.Expr, defaults []defaultsScope) *bodyCtx {
 	return &bodyCtx{
-		reg:      reg,
-		idScope:  reg.ID,
-		env:      env,
-		defaults: cloneDefaults(defaults),
-		labels:   make(map[string]string),
-		pend:     &pendings{},
-		owner:    true,
+		reg:       reg,
+		idScope:   reg.ID,
+		env:       env,
+		defaults:  cloneDefaults(defaults),
+		scope:     newScope(parent.scope, true),
+		definedIn: maps.Clone(parent.definedIn),
+		names:     &regionNames{regionID: reg.ID},
+		owner:     true,
 	}
 }
 
@@ -276,21 +287,17 @@ func (c *compiler) processItems(items []ast.Item, bctx *bodyCtx) string {
 		case *ast.DefaultsDecl:
 			bctx.defaults = append(cloneDefaults(bctx.defaults), scopeFromDefaults(v))
 		case *ast.LetDecl:
-			if v.Value != nil {
-				bctx.env[v.Name] = v.Value
-			}
+			c.define(bctx, v)
 		case *ast.Attribute:
 			if v.Name == "yield" {
 				c.addYield(bctx, v.Value, v.Span)
+			} else {
+				c.diag("EUS1102", eusocia.SeverityError, fmt.Sprintf("the setting %q has no effect here: give it to a step or a stage", v.Name), v.Span)
 			}
 		case *ast.YieldStmt:
 			c.addYield(bctx, v.Value, v.Span)
 		case *ast.AfterClause:
-			if bctx.lastID != "" {
-				for _, dep := range v.Deps {
-					bctx.pend.after = append(bctx.pend.after, pendingEdge{dep: dep, to: bctx.lastID, span: v.Span, kind: eusocia.EdgeRequiresSuccess})
-				}
-			}
+			c.applyAfterToLast(bctx, v)
 		case *ast.RetryClause:
 			c.applyRetryToLast(bctx, v)
 		default:
@@ -302,7 +309,7 @@ func (c *compiler) processItems(items []ast.Item, bctx *bodyCtx) string {
 		}
 	}
 	if bctx.owner {
-		c.resolvePending(bctx)
+		c.unresolved = append(c.unresolved, bctx.names)
 	}
 	return last
 }
@@ -313,11 +320,37 @@ func (c *compiler) addYield(bctx *bodyCtx, value ast.Expr, span eusocia.Span) {
 	}
 	expr := c.lowerExpr(value, bctx.env)
 	bctx.reg.Yield = &expr
-	_ = span
+	c.collectEnd(bctx, expr, span)
+}
+
+func (c *compiler) define(bctx *bodyCtx, v *ast.LetDecl) {
+	if v.Value == nil {
+		return
+	}
+	bctx.env[v.Name] = c.settle(v.Value, bctx.env)
+	if bctx.definedIn == nil {
+		bctx.definedIn = map[string]*scope{}
+	}
+	bctx.definedIn[v.Name] = bctx.scope
+}
+
+func (bctx *bodyCtx) waitFor(names []string, to string, span eusocia.Span) {
+	for _, name := range names {
+		bctx.names.after = append(bctx.names.after, nameUse{in: bctx.scope, name: name, to: to, span: span})
+	}
+}
+
+func (c *compiler) applyAfterToLast(bctx *bodyCtx, v *ast.AfterClause) {
+	if bctx.lastID == "" {
+		c.diag("EUS1102", eusocia.SeverityError, "after belongs to the step before it, and there is none here: write it inside the step", v.Span)
+		return
+	}
+	bctx.waitFor(v.Deps, bctx.lastID, v.Span)
 }
 
 func (c *compiler) applyRetryToLast(bctx *bodyCtx, rc *ast.RetryClause) {
 	if bctx.lastID == "" {
+		c.diag("EUS1102", eusocia.SeverityError, "retry belongs to the step before it, and there is none here: write it inside the step", rc.Span)
 		return
 	}
 	pol := c.retryPolicy(rc, bctx.env)
@@ -350,17 +383,11 @@ func (c *compiler) processItem(it ast.Item, bctx *bodyCtx) string {
 	case *ast.ForDecl:
 		return c.processFor(v, bctx)
 	case *ast.LetDecl:
-		if v.Value != nil {
-			bctx.env[v.Name] = v.Value
-		}
+		c.define(bctx, v)
 	case *ast.DefaultsDecl:
 		bctx.defaults = append(cloneDefaults(bctx.defaults), scopeFromDefaults(v))
 	case *ast.AfterClause:
-		if bctx.lastID != "" {
-			for _, dep := range v.Deps {
-				bctx.pend.after = append(bctx.pend.after, pendingEdge{dep: dep, to: bctx.lastID, span: v.Span, kind: eusocia.EdgeRequiresSuccess})
-			}
-		}
+		c.applyAfterToLast(bctx, v)
 	case *ast.RetryClause:
 		c.applyRetryToLast(bctx, v)
 	case *ast.Attribute:
@@ -382,35 +409,8 @@ func (c *compiler) registerID(bctx *bodyCtx, id, segment, label string, span eus
 	} else {
 		c.idSeen[id] = span
 	}
-	c.labelsAll[id] = id
-	if label != "" {
-		bctx.labels[label] = id
-		if _, ok := c.labelsAll[label]; !ok {
-			c.labelsAll[label] = id
-		}
-	}
-	if segment != "" {
-		if _, ok := bctx.labels[segment]; !ok {
-			bctx.labels[segment] = id
-		}
-		if _, ok := c.labelsAll[segment]; !ok {
-			c.labelsAll[segment] = id
-		}
-	}
+	bctx.scope.add(id, segment, label)
 	bctx.lastID = id
-}
-
-func (c *compiler) lookupLabel(bctx *bodyCtx, dep string) string {
-	if id, ok := bctx.labels[dep]; ok {
-		return id
-	}
-	if id, ok := c.labelsAll[dep]; ok {
-		return id
-	}
-	if _, ok := c.idSeen[dep]; ok {
-		return dep
-	}
-	return ""
 }
 
 func addEdge(reg *eusocia.Region, e eusocia.Edge) {
@@ -420,84 +420,6 @@ func addEdge(reg *eusocia.Region, e eusocia.Edge) {
 		}
 	}
 	reg.Edges = append(reg.Edges, e)
-}
-
-func (c *compiler) resolvePending(bctx *bodyCtx) {
-	for _, p := range bctx.pend.after {
-		target := c.lookupLabel(bctx, p.dep)
-		if target == "" {
-			continue
-		}
-		edge := eusocia.Edge{
-			From:   eusocia.Endpoint{Node: target, Port: "result"},
-			To:     eusocia.Endpoint{Node: p.to, Port: ""},
-			Kind:   eusocia.EdgeRequiresSuccess,
-			Origin: originFromSpan(p.span),
-		}
-		addEdge(bctx.reg, edge)
-		key := p.to + "\x00" + target
-		if _, contradiction := c.pipePairs[key]; contradiction {
-			c.diag("EUS1303", eusocia.SeverityError, contradictoryMsg(p.to, target), p.span)
-		}
-	}
-	for _, p := range bctx.pend.data {
-		target := c.lookupLabel(bctx, p.dep)
-		if target == "" {
-			continue
-		}
-		edge := eusocia.Edge{
-			From:   eusocia.Endpoint{Node: target, Port: p.port},
-			To:     eusocia.Endpoint{Node: p.to, Port: ""},
-			Kind:   eusocia.EdgeData,
-			Origin: originFromSpan(p.span),
-		}
-		addEdge(bctx.reg, edge)
-	}
-	bctx.pend.after = nil
-	bctx.pend.data = nil
-}
-
-// collectDataRefs queues data edges for every `label.port` reference in
-// expr, deferred until the owning body has registered all siblings.
-func (c *compiler) collectDataRefs(bctx *bodyCtx, expr eusocia.Expr, toID string, span eusocia.Span) {
-	switch expr.Kind {
-	case eusocia.ExprPort:
-		base := expr.Ident
-		if idx := strings.Index(base, "."); idx >= 0 {
-			base = base[:idx]
-		}
-		if base != "" {
-			bctx.pend.data = append(bctx.pend.data, pendingEdge{dep: base, port: expr.Port, to: toID, span: span, kind: eusocia.EdgeData})
-		}
-	}
-	if expr.Left != nil {
-		c.collectDataRefs(bctx, *expr.Left, toID, span)
-	}
-	if expr.Right != nil {
-		c.collectDataRefs(bctx, *expr.Right, toID, span)
-	}
-	for _, a := range expr.Args {
-		c.collectDataRefs(bctx, a, toID, span)
-	}
-	for _, el := range expr.List {
-		c.collectDataRefs(bctx, el, toID, span)
-	}
-	if len(expr.Record) > 0 {
-		rkeys := make([]string, 0, len(expr.Record))
-		for k := range expr.Record {
-			rkeys = append(rkeys, k)
-		}
-		sort.Strings(rkeys)
-		for _, k := range rkeys {
-			c.collectDataRefs(bctx, expr.Record[k], toID, span)
-		}
-	}
-}
-
-func collectDataRefsFromPairs(c *compiler, bctx *bodyCtx, lowered []loweredPair, toID string, span eusocia.Span) {
-	for _, lp := range lowered {
-		c.collectDataRefs(bctx, lp.expr, toID, lp.pair.span)
-	}
 }
 
 // effectiveAttrs merges applicable defaults (in scope order) under the
@@ -662,23 +584,26 @@ func (c *compiler) processRegion(label string, span eusocia.Span, res resolvedKi
 	}
 	id := bctx.idScope + "." + sanitizeSegment(segment)
 	region := eusocia.Region{ID: id, Kind: rkind, Label: label}
+	c.checkAttrTypes(res, lowered)
 	controls := eusocia.Controls{}
 	c.applyControls(&controls, lowered, retry, bctx.env)
+	c.checkRegionControls(controls, lowered, bctx.env)
+	if p, ok := findPair(parts.attrs, "concurrency"); ok && rkind == eusocia.RegionRace {
+		c.diag("EUS1102", eusocia.SeverityError, "a race starts all its steps at once, so it takes no concurrency", p.span)
+	}
 	region.Controls = controls
 	for _, lp := range lowered {
 		region.Config = append(region.Config, eusocia.Attribute{Name: lp.pair.name, Value: lp.expr})
 	}
-	c.checkAttrTypes(res, lowered)
 	c.fillRegionStructural(&region, bare, parts, effective, lowered, bctx, span)
 	c.registerID(bctx, id, segment, label, span)
-	for _, dep := range afterDeps {
-		bctx.pend.after = append(bctx.pend.after, pendingEdge{dep: dep, to: id, span: span, kind: eusocia.EdgeRequiresSuccess})
-	}
-	collectDataRefsFromPairs(c, bctx, lowered, id, span)
+	bctx.waitFor(afterDeps, id, span)
+	c.collectNames(bctx, lowered, id, false)
 	bctx.reg.Children = append(bctx.reg.Children, region)
 	childReg := &bctx.reg.Children[len(bctx.reg.Children)-1]
 	childEnv := maps.Clone(bctx.env)
 	childCtx := c.childCtx(bctx, childReg, childEnv, bctx.defaults)
+	c.collectEnds(childCtx, span)
 	c.processItems(parts.children, childCtx)
 	return id
 }
@@ -735,7 +660,7 @@ func (c *compiler) fillRegionStructural(region *eusocia.Region, bare string, par
 
 func (c *compiler) fillMatrix(region *eusocia.Region, effective []attrPair, lowered []loweredPair, bctx *bodyCtx, span eusocia.Span) {
 	nonAxis := map[string]bool{
-		"description": true, "timeout": true, "budget": true, "condition": true,
+		"after": true, "description": true, "timeout": true, "budget": true, "condition": true,
 		"when": true, "concurrency": true, "yield": true, "cache": true, "retry": true,
 	}
 	count := 0
@@ -1022,6 +947,15 @@ func (c *compiler) processLeaf(label string, span eusocia.Span, res resolvedKind
 	c.checkAttrTypes(res, lowered)
 	controls := eusocia.Controls{}
 	c.applyControls(&controls, lowered, retry, bctx.env)
+	if p, ok := findPair(effective, "budget"); ok && controls.Budget == nil {
+		c.unusableSetting(p, bctx.env)
+	}
+	if p, ok := findPair(parts.attrs, "concurrency"); ok && res.HasSpec {
+		if _, own := res.Spec.Attributes[p.name]; !own {
+			c.diag("EUS1102", eusocia.SeverityError,
+				fmt.Sprintf("a single step (%s) has no concurrency: set it on the stage, parallel or for_each around it", res.display()), p.span)
+		}
+	}
 	node.Controls = controls
 	// Cache blocks nested in a leaf body become the node's cache control.
 	var remainingChildren []ast.Item
@@ -1034,15 +968,13 @@ func (c *compiler) processLeaf(label string, span eusocia.Span, res resolvedKind
 		remainingChildren = append(remainingChildren, child)
 	}
 	c.registerID(bctx, id, segment, label, span)
-	for _, dep := range afterDeps {
-		bctx.pend.after = append(bctx.pend.after, pendingEdge{dep: dep, to: id, span: span, kind: eusocia.EdgeRequiresSuccess})
-	}
-	collectDataRefsFromPairs(c, bctx, lowered, id, span)
+	bctx.waitFor(afterDeps, id, span)
+	c.collectNames(bctx, lowered, id, bare == "gate")
 	bctx.reg.Nodes = append(bctx.reg.Nodes, node)
 	if len(remainingChildren) > 0 {
 		derived := c.derive(bctx, nil, id)
-		derived.labels = make(map[string]string)
-		derived.pend = &pendings{}
+		derived.scope.block = true
+		derived.names = &regionNames{regionID: bctx.reg.ID}
 		derived.owner = true
 		c.processItems(remainingChildren, derived)
 	}
@@ -1073,6 +1005,7 @@ func (c *compiler) processLoop(le *ast.LoopExpr, bctx *bodyCtx) string {
 	region := eusocia.Region{ID: id, Kind: eusocia.RegionLoop, Label: le.Label}
 	controls := eusocia.Controls{}
 	c.applyControls(&controls, lowered, retry, bctx.env)
+	c.checkRegionControls(controls, lowered, bctx.env)
 	region.Controls = controls
 	for _, lp := range lowered {
 		region.Config = append(region.Config, eusocia.Attribute{Name: lp.pair.name, Value: lp.expr})
@@ -1083,13 +1016,12 @@ func (c *compiler) processLoop(le *ast.LoopExpr, bctx *bodyCtx) string {
 		region.ExitCond = &expr
 	}
 	c.registerID(bctx, id, segment, le.Label, le.Span)
-	for _, dep := range afterDeps {
-		bctx.pend.after = append(bctx.pend.after, pendingEdge{dep: dep, to: id, span: le.Span, kind: eusocia.EdgeRequiresSuccess})
-	}
-	collectDataRefsFromPairs(c, bctx, lowered, id, le.Span)
+	bctx.waitFor(afterDeps, id, le.Span)
+	c.collectNames(bctx, lowered, id, false)
 	bctx.reg.Children = append(bctx.reg.Children, region)
 	childReg := &bctx.reg.Children[len(bctx.reg.Children)-1]
 	childCtx := c.childCtx(bctx, childReg, maps.Clone(bctx.env), bctx.defaults)
+	c.collectEnds(childCtx, le.Span)
 	c.processItems(parts.children, childCtx)
 	return id
 }
@@ -1200,7 +1132,7 @@ func callParts(ce *ast.CallExpr) bodyParts {
 func (c *compiler) processIdentItem(ie *ast.IdentExpr, bctx *bodyCtx) string {
 	name := strings.Join(ie.Parts, ".")
 	if len(ie.Parts) == 1 {
-		if id, ok := bctx.labels[name]; ok {
+		if id, ok := bctx.scope.sibling(name); ok {
 			return id
 		}
 		if c.b.isTemplate(name) {
@@ -1211,12 +1143,17 @@ func (c *compiler) processIdentItem(ie *ast.IdentExpr, bctx *bodyCtx) string {
 		}
 	}
 	if len(ie.Parts) >= 2 {
-		if id, ok := bctx.labels[ie.Parts[0]]; ok {
+		if id, ok := bctx.scope.sibling(ie.Parts[0]); ok {
 			return id
 		}
 	}
 	res, ok := c.b.resolveKind(name, ie.Span, false)
 	if !ok {
+		msg := fmt.Sprintf("%q is not a step, template or kind, so it has no effect here", name)
+		if name == "fallback" {
+			msg += "; a retry needs a backoff before its fallback, as in: retry 2 backoff 1s fallback ..."
+		}
+		c.diag("EUS1102", eusocia.SeverityError, msg, ie.Span)
 		return ""
 	}
 	parts := bodyParts{}
@@ -1230,32 +1167,65 @@ func (c *compiler) processIdentItem(ie *ast.IdentExpr, bctx *bodyCtx) string {
 }
 
 func (c *compiler) processFor(fd *ast.ForDecl, bctx *bodyCtx) string {
+	limit, body := c.forSettings(fd, bctx.env)
 	val, ok := c.evalStatic(fd.Collection, bctx.env)
 	if !ok || val.Kind != eusocia.ValueList {
 		if c.canLowerDynamicFor(fd, bctx.env) {
-			return c.processDynamicFor(fd, bctx)
+			return c.processDynamicFor(fd, body, limit, bctx)
 		}
 		c.diag("EUS1402", eusocia.SeverityError,
 			fmt.Sprintf("for loop over %q requires a static collection", fd.Binding), fd.Span)
 		derived := c.derive(bctx, nil, "")
-		return c.processItems(fd.Body, derived)
+		return c.processItems(body, derived)
 	}
 	items := val.List
 	c.addExpand(len(items), fd.Span, "for loop")
-	limit := len(items)
-	if c.opts.MaxExpand > 0 && limit > c.opts.MaxExpand {
-		limit = c.opts.MaxExpand
+	if limit != nil {
+		// Unrolled items are separate steps of the enclosing region. A limit
+		// needs a region of its own to count them in.
+		return c.processDynamicFor(fd, body, limit, bctx)
+	}
+	count := len(items)
+	if c.opts.MaxExpand > 0 && count > c.opts.MaxExpand {
+		count = c.opts.MaxExpand
 	}
 	last := ""
-	for i := 0; i < limit; i++ {
-		delta := map[string]ast.Expr{fd.Binding: valueToAST(items[i])}
+	c.lists++
+	list := c.lists
+	for i := 0; i < count; i++ {
+		delta := map[string]ast.Expr{fd.Binding: c.settle(valueToAST(items[i]), bctx.env)}
 		scope := fmt.Sprintf("%s.%s[%d]", bctx.idScope, fd.Binding, i)
 		derived := c.derive(bctx, delta, scope)
-		if created := c.processItems(fd.Body, derived); created != "" {
+		derived.scope.group, derived.scope.list = fd.Binding, list
+		if created := c.processItems(body, derived); created != "" {
 			last = created
 		}
 	}
 	return last
+}
+
+// forSettings separates the settings of the loop itself from the steps in its
+// body. The only one is concurrency, the number of items that run at once.
+func (c *compiler) forSettings(fd *ast.ForDecl, env map[string]ast.Expr) (limit *int, body []ast.Item) {
+	for _, it := range fd.Body {
+		attr, ok := it.(*ast.Attribute)
+		switch {
+		case !ok || attr.Name == "yield":
+			body = append(body, it)
+		case attr.Name != "concurrency":
+			c.diag("EUS1102", eusocia.SeverityError,
+				fmt.Sprintf("%q is not a setting of %s, which takes only concurrency: give it to the steps, or to a stage around them", attr.Name, fd.Keyword), attr.Span)
+		default:
+			n, ok := c.staticInt(attr.Value, env)
+			if !ok {
+				c.unusableSetting(attrPair{name: attr.Name, value: attr.Value, span: attr.Span}, env)
+				continue
+			}
+			v := int(n)
+			limit = &v
+		}
+	}
+	return limit, body
 }
 
 func (c *compiler) canLowerDynamicFor(fd *ast.ForDecl, env map[string]ast.Expr) bool {
@@ -1285,7 +1255,7 @@ func (c *compiler) canLowerDynamicFor(fd *ast.ForDecl, env map[string]ast.Expr) 
 	return false
 }
 
-func (c *compiler) processDynamicFor(fd *ast.ForDecl, bctx *bodyCtx) string {
+func (c *compiler) processDynamicFor(fd *ast.ForDecl, body []ast.Item, limit *int, bctx *bodyCtx) string {
 	collExpr := c.lowerExpr(fd.Collection, bctx.env)
 	maxBound := c.opts.MaxExpand
 	if maxBound <= 0 {
@@ -1306,13 +1276,16 @@ func (c *compiler) processDynamicFor(fd *ast.ForDecl, bctx *bodyCtx) string {
 		BindVar:    fd.Binding,
 		Collection: &collExpr,
 		MaxBound:   maxBound,
+		Controls:   eusocia.Controls{Concurrency: limit},
 	}
 	c.registerID(bctx, id, fd.Binding, fd.Binding, fd.Span)
+	c.collectListSource(bctx, collExpr, id, fd.Span)
 	bctx.reg.Children = append(bctx.reg.Children, region)
 	childReg := &bctx.reg.Children[len(bctx.reg.Children)-1]
 	childEnv := maps.Clone(bctx.env)
 	childCtx := c.childCtx(bctx, childReg, childEnv, bctx.defaults)
-	c.processItems(fd.Body, childCtx)
+	childCtx.scope.bound, childCtx.scope.boundID = fd.Binding, id
+	c.processItems(body, childCtx)
 	return id
 }
 
@@ -1334,19 +1307,28 @@ func (c *compiler) expandTemplate(name, label string, parts bodyParts, span euso
 	pos := 0
 	for _, p := range decl.Params {
 		if pos < len(parts.positional) {
-			delta[p.Name] = parts.positional[pos]
+			delta[p.Name] = c.settle(parts.positional[pos], bctx.env)
 			pos++
 		}
 	}
 	for _, p := range parts.attrs {
-		delta[p.name] = p.value
+		if !slices.ContainsFunc(decl.Params, func(q ast.ParamSpec) bool { return q.Name == p.name }) {
+			c.diag("EUS1103", eusocia.SeverityError,
+				fmt.Sprintf("%q is not a parameter of template %q: give settings to its steps, or to a stage around them", p.name, name), p.span)
+		}
+		delta[p.name] = c.settle(p.value, bctx.env)
+	}
+	if parts.retry != nil {
+		c.diag("EUS1102", eusocia.SeverityError,
+			fmt.Sprintf("retry has no effect on template %q: give it to its steps, or to a stage around them", name), parts.retry.Span)
 	}
 	segment := label
 	if segment == "" {
 		segment = name
 	}
-	scope := bctx.idScope + "." + sanitizeSegment(segment)
-	derived := c.derive(bctx, delta, scope)
+	idScope := bctx.idScope + "." + sanitizeSegment(segment)
+	derived := c.derive(bctx, delta, idScope)
+	derived.scope.group = segment
 	c.stack = append(c.stack, name)
 	last := c.processItems(decl.Body, derived)
 	if len(parts.children) > 0 {
@@ -1355,6 +1337,9 @@ func (c *compiler) expandTemplate(name, label string, parts bodyParts, span euso
 		}
 	}
 	c.stack = c.stack[:len(c.stack)-1]
+	for _, id := range derived.scope.contents() {
+		bctx.waitFor(parts.after, id, span)
+	}
 	return last
 }
 
@@ -1549,6 +1534,82 @@ func (c *compiler) applyControls(controls *eusocia.Controls, lowered []loweredPa
 	}
 }
 
+// checkRegionControls reports the settings that applyControls could not use.
+// They are fixed when the workflow is compiled, unlike the timeout of a step,
+// which may come from an earlier result.
+func (c *compiler) checkRegionControls(controls eusocia.Controls, lowered []loweredPair, env map[string]ast.Expr) {
+	for _, lp := range lowered {
+		switch name := lp.pair.name; {
+		case name == "timeout" && controls.Timeout == nil,
+			name == "budget" && controls.Budget == nil,
+			name == "concurrency" && controls.Concurrency == nil:
+			c.unusableSetting(lp.pair, env)
+		}
+	}
+}
+
+func (c *compiler) unusableSetting(p attrPair, env map[string]ast.Expr) {
+	for _, d := range c.diags {
+		if d.Severity == eusocia.SeverityError && d.Primary == p.span {
+			return // its type was already refused
+		}
+	}
+	if param := c.paramWithoutValue(p.value, env, 0); param != "" {
+		c.diag("EUS1102", eusocia.SeverityWarning,
+			fmt.Sprintf("%s has no effect until parameter %q has a value", p.name, param), p.span)
+		return
+	}
+	want := map[string]string{
+		"timeout": "a duration such as 30s", "budget": "an amount of money such as $1.50", "concurrency": "a whole number",
+	}[p.name]
+	c.diag("EUS1102", eusocia.SeverityError, fmt.Sprintf("%s must be %s that is known before the run starts", p.name, want), p.span)
+}
+
+// paramWithoutValue names a parameter used by e that has neither a value nor a
+// default, or returns "".
+func (c *compiler) paramWithoutValue(e ast.Expr, env map[string]ast.Expr, depth int) string {
+	if depth > 64 {
+		return ""
+	}
+	var parts []ast.Expr
+	switch v := e.(type) {
+	case *ast.IdentExpr:
+		name := v.Parts[0]
+		if _, ok := c.opts.Params[name]; ok {
+			return ""
+		}
+		if _, ok := c.settled[v]; ok {
+			env = nil
+		}
+		if bound := env[name]; bound != nil {
+			return c.paramWithoutValue(bound, env, depth+1)
+		}
+		if param, ok := c.b.paramMap[name]; ok {
+			if param.Default == nil {
+				return name
+			}
+			parts = []ast.Expr{param.Default}
+		}
+	case *ast.CallExpr:
+		for _, a := range v.Args {
+			parts = append(parts, a.Value)
+		}
+		if fn := c.b.fns[v.Callee]; fn != nil {
+			parts = append(parts, fn.Body)
+		}
+	case *ast.UnaryExpr:
+		parts = []ast.Expr{v.Right}
+	case *ast.BinaryExpr:
+		parts = []ast.Expr{v.Left, v.Right}
+	}
+	for _, part := range parts {
+		if name := c.paramWithoutValue(part, env, depth+1); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 func (c *compiler) applyCacheAttr(controls *eusocia.Controls, lp loweredPair, env map[string]ast.Expr) {
 	expr := lp.expr
 	if expr.Kind == eusocia.ExprRecord {
@@ -1705,7 +1766,12 @@ func (c *compiler) lowerExprDepth(e ast.Expr, env map[string]ast.Expr, depth int
 	}
 	switch v := e.(type) {
 	case *ast.LiteralExpr:
+		if val, ok := c.settled[v]; ok {
+			return literalExpr(val)
+		}
 		if val, ok := decodeLiteralValue(v); ok {
+			val.String = c.fillKnown(val.String, env, depth)
+			val.Command = c.fillKnown(val.Command, env, depth)
 			return literalExpr(val)
 		}
 		return literalExpr(eusocia.Value{Kind: eusocia.ValueString, String: strings.Trim(v.Raw, "\"`")})
@@ -1728,15 +1794,18 @@ func (c *compiler) lowerExprDepth(e ast.Expr, env map[string]ast.Expr, depth int
 		}
 		return out
 	case *ast.IdentExpr:
+		if _, ok := c.settled[v]; ok {
+			env = nil
+		}
 		if len(v.Parts) == 1 {
 			name := v.Parts[0]
 			if sub, ok := env[name]; ok && sub != nil {
-				if subIdent, isIdent := sub.(*ast.IdentExpr); isIdent && len(subIdent.Parts) == 1 && subIdent.Parts[0] == name {
-					return eusocia.Expr{Kind: eusocia.ExprIdent, Ident: name}
-				}
 				return c.lowerExprDepth(sub, env, depth+1)
 			}
 			return eusocia.Expr{Kind: eusocia.ExprIdent, Ident: name}
+		}
+		if field := knownField(v.Parts, env); field != nil {
+			return c.lowerExprDepth(field, env, depth+1)
 		}
 		if len(v.Parts) >= 2 {
 			return eusocia.Expr{
@@ -1786,6 +1855,136 @@ func (c *compiler) lowerExprDepth(e ast.Expr, env map[string]ast.Expr, depth int
 	return eusocia.Expr{Kind: eusocia.ExprIdent}
 }
 
+var nameInString = regexp.MustCompile(`\$\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}`)
+
+// fillKnown puts values that are known now into a string: items of a list in
+// the workflow, let values and template arguments. The run fills in the rest.
+func (c *compiler) fillKnown(s string, env map[string]ast.Expr, depth int) string {
+	if !strings.Contains(s, "${") {
+		return s
+	}
+	return nameInString.ReplaceAllStringFunc(s, func(m string) string {
+		path := strings.Split(nameInString.FindStringSubmatch(m)[1], ".")
+		known := env[path[0]]
+		if len(path) > 1 {
+			known = knownField(path, env)
+		}
+		if known == nil {
+			return m
+		}
+		e := c.lowerExprDepth(known, env, depth+1)
+		switch {
+		case e.Kind == eusocia.ExprPort:
+			return "${" + e.Ident + "." + e.Port + "}"
+		case e.Kind == eusocia.ExprIdent && e.Ident != "":
+			return "${" + e.Ident + "}"
+		case e.Kind != eusocia.ExprLiteral || e.Literal == nil:
+			return m
+		}
+		switch v := *e.Literal; v.Kind {
+		case eusocia.ValueString:
+			return v.String
+		case eusocia.ValuePath:
+			return v.Path
+		case eusocia.ValueInt:
+			return strconv.FormatInt(v.Int, 10)
+		case eusocia.ValueBool:
+			return strconv.FormatBool(v.Bool)
+		case eusocia.ValueDecimal:
+			return v.Decimal
+		case eusocia.ValueDuration:
+			return v.Duration.String()
+		}
+		return m
+	})
+}
+
+// settle looks up the names in the value of a let, an argument or a list item
+// where that is written. The same names can mean something else, or the value
+// itself, where it is read.
+func (c *compiler) settle(e ast.Expr, env map[string]ast.Expr) ast.Expr {
+	switch v := e.(type) {
+	case *ast.LiteralExpr:
+		if _, done := c.settled[v]; done || !strings.Contains(v.Raw, "${") {
+			return e
+		}
+		val, ok := decodeLiteralValue(v)
+		if !ok {
+			return e
+		}
+		val.String = c.fillKnown(val.String, env, 0)
+		val.Command = c.fillKnown(val.Command, env, 0)
+		out := *v
+		c.settled[&out] = val
+		return &out
+	case *ast.IdentExpr:
+		if _, done := c.settled[v]; done || len(v.Parts) == 0 {
+			return e
+		}
+		known := env[v.Parts[0]]
+		if len(v.Parts) > 1 {
+			known = knownField(v.Parts, env)
+		}
+		if known != nil {
+			return known
+		}
+		out := *v
+		c.settled[&out] = eusocia.Value{}
+		return &out
+	case *ast.ListExpr:
+		out := *v
+		out.Elements = slices.Clone(v.Elements)
+		for i := range out.Elements {
+			out.Elements[i] = c.settle(out.Elements[i], env)
+		}
+		return &out
+	case *ast.RecordExpr:
+		out := *v
+		out.Fields = slices.Clone(v.Fields)
+		for i := range out.Fields {
+			out.Fields[i].Value = c.settle(out.Fields[i].Value, env)
+		}
+		return &out
+	case *ast.CallExpr:
+		out := *v
+		out.Args = slices.Clone(v.Args)
+		for i := range out.Args {
+			out.Args[i].Value = c.settle(out.Args[i].Value, env)
+		}
+		return &out
+	case *ast.UnaryExpr:
+		out := *v
+		out.Right = c.settle(v.Right, env)
+		return &out
+	case *ast.BinaryExpr:
+		out := *v
+		out.Left, out.Right = c.settle(v.Left, env), c.settle(v.Right, env)
+		return &out
+	}
+	return e
+}
+
+// knownField returns a field of a record that is known now, or nil.
+func knownField(path []string, env map[string]ast.Expr) ast.Expr {
+	if len(path) < 2 {
+		return nil
+	}
+	e := env[path[0]]
+	for _, name := range path[1:] {
+		rec, ok := e.(*ast.RecordExpr)
+		if !ok {
+			return nil
+		}
+		e = nil
+		for _, f := range rec.Fields {
+			if f.Key == name {
+				e = f.Value
+			}
+		}
+	}
+	return e
+}
+
 func (c *compiler) lowerCall(v *ast.CallExpr, env map[string]ast.Expr, depth int) eusocia.Expr {
 	callee := v.Callee
 	if p, ok := predicates[callee]; ok {
@@ -1811,7 +2010,7 @@ func (c *compiler) lowerCall(v *ast.CallExpr, env map[string]ast.Expr, depth int
 				return eusocia.Expr{Kind: eusocia.ExprCall, Callee: callee}
 			}
 		}
-		env2 := cloneCallEnv(env, decl, v)
+		env2 := c.callEnv(env, decl, v)
 		c.stack = append(c.stack, callee)
 		result := c.lowerExprDepth(decl.Body, env2, depth+1)
 		c.stack = c.stack[:len(c.stack)-1]
@@ -1916,6 +2115,9 @@ func (c *compiler) evalStaticDepth(e ast.Expr, env map[string]ast.Expr, depth in
 	}
 	switch v := e.(type) {
 	case *ast.LiteralExpr:
+		if val, ok := c.settled[v]; ok {
+			return val, true
+		}
 		return decodeLiteralValue(v)
 	case *ast.DurationLiteral:
 		d, err := v.Duration()
@@ -1944,19 +2146,21 @@ func (c *compiler) evalStaticDepth(e ast.Expr, env map[string]ast.Expr, depth in
 		}
 		return val, true
 	case *ast.IdentExpr:
+		if _, ok := c.settled[v]; ok {
+			env = nil
+		}
 		if len(v.Parts) != 1 {
+			if field := knownField(v.Parts, env); field != nil {
+				return c.evalStaticDepth(field, env, depth+1, fnSeen)
+			}
 			return eusocia.Value{}, false
 		}
 		name := v.Parts[0]
 		if override, ok := c.opts.Params[name]; ok {
 			return override, true
 		}
-		if sub, ok := env[name]; ok && sub != nil {
-			if subIdent, isIdent := sub.(*ast.IdentExpr); isIdent && len(subIdent.Parts) == 1 && subIdent.Parts[0] == name {
-				// fall through to param lookup
-			} else {
-				return c.evalStaticDepth(sub, env, depth+1, fnSeen)
-			}
+		if sub := env[name]; sub != nil {
+			return c.evalStaticDepth(sub, env, depth+1, fnSeen)
 		}
 		if param, ok := c.b.paramMap[name]; ok && param.Default != nil {
 			return c.evalStaticDepth(param.Default, env, depth+1, fnSeen)
@@ -1978,7 +2182,7 @@ func (c *compiler) evalStaticDepth(e ast.Expr, env map[string]ast.Expr, depth in
 			if fnSeen[v.Callee] {
 				return eusocia.Value{}, false
 			}
-			env2 := cloneCallEnv(env, decl, v)
+			env2 := c.callEnv(env, decl, v)
 			seen2 := maps.Clone(fnSeen)
 			seen2[v.Callee] = true
 			return c.evalStaticDepth(decl.Body, env2, depth+1, seen2)
@@ -2357,7 +2561,7 @@ func typeFromAST(te ast.TypeExpr) eusocia.Type {
 	return eusocia.Type{Kind: eusocia.TypeNominal, Name: name, Elem: argType(0)}
 }
 
-func cloneCallEnv(env map[string]ast.Expr, decl *ast.FnDecl, v *ast.CallExpr) map[string]ast.Expr {
+func (c *compiler) callEnv(env map[string]ast.Expr, decl *ast.FnDecl, v *ast.CallExpr) map[string]ast.Expr {
 	env2 := maps.Clone(env)
 	if env2 == nil {
 		env2 = make(map[string]ast.Expr)
@@ -2366,11 +2570,11 @@ func cloneCallEnv(env map[string]ast.Expr, decl *ast.FnDecl, v *ast.CallExpr) ma
 	for _, a := range v.Args {
 		if a.Name == "" {
 			if pos < len(decl.Params) {
-				env2[decl.Params[pos].Name] = a.Value
+				env2[decl.Params[pos].Name] = c.settle(a.Value, env)
 			}
 			pos++
 		} else {
-			env2[a.Name] = a.Value
+			env2[a.Name] = c.settle(a.Value, env)
 		}
 	}
 	return env2

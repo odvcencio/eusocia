@@ -93,7 +93,7 @@ Open the private loopback URL printed in your terminal. Select **Run workflow**.
 - The console pins the selected file. It runs commands in the current directory with your operating system permissions. Review the workflow and its dependencies first. Reopen the console after editing the file.
 - **Drain** prevents new starts. **Enable** accepts them again. For a named pause, **Send signal** records the expected signal without a payload. **Cancel run** applies to work started by this console.
 - The console reads the latest 40 matching runs from `.eusocia/runs`. Expand a step to see its source line, wave, retry limit and available timing data. **Download report** saves the same JSON that the `get_run` tool returns. Step time sums individual step durations, including parallel work.
-- Commands, paths, environment values, secret names and values, messages, and step outputs are excluded from the console data. Use `dist/eusocia ui --redact-labels examples/console.eus` to replace workflow and step names before display or export. Run IDs, environment IDs, source and plan digests, step kinds and timings remain visible. Protect the raw local journal and history separately. An ordinary `secret()` reference needs a configured runner provider. The local console has no credential input or reveal action.
+- Commands, paths, environment values, secret names and values, messages, and step outputs are excluded from the console data. Use `dist/eusocia ui --redact-labels examples/console.eus` to replace workflow and step names before display or export. Run IDs, environment IDs, source and plan digests, step kinds and timings remain visible. Protect the raw local journal and history separately. Local runs read `secret()` values [from the environment](docs/language.md#secrets). The local console has no credential input or reveal action.
 
 ### Use WebMCP or a headless client
 
@@ -136,6 +136,22 @@ Jobs run with your user permissions in the installation directory, using the ins
 ## Editor integration
 
 Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotreesitter's `LoadLanguage` and pass the language and query to `NewHighlighter`. In Go, `compile.GrammarBlob()` and `grammar.Highlights()` provide the same pair. After changing the grammar, regenerate the embedded blob and [EBNF](grammar/eusocia.ebnf) with `go run ./cmd/eusocia-gen`. The grammar tests check for conflicts and stale output.
+
+## Stop, crash and resume
+
+A run survives its engine. If you press Ctrl-C, restart the service, or lose the process to `kill -9` or a power cut, continue the run where it was:
+
+```sh
+eusocia runs                 # find the run
+eusocia status <run-id>      # see what it waits for and what was cut off
+eusocia resume <run-id>
+```
+
+Finished steps are not run again, including each item of a `for_each` and each round of a `loop`. A step that was cut off runs again by default. Use [`on_interrupt`](docs/language.md#interrupted-steps) when that is not safe. `eusocia stop <run-id>` ends a run for good.
+
+A resume needs the same secrets in its environment as the first run.
+
+Only one engine can work on a run at a time. A second `resume` is refused while the first is active.
 
 ## Five Invariants
 

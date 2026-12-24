@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	eusocia "github.com/odvcencio/eusocia"
@@ -144,7 +146,16 @@ func cmdApprove(args []string, stdout, stderr io.Writer) int {
 		ensureNewline(stdout, data)
 		return exitOK
 	}
-	fmt.Fprintf(stdout, "RunID: %s\nApproved: %t\nNode: %s\n", state.RunID, approved, state.WaitingNodeID)
+	var latest journal.ApprovalRecord
+	for _, rec := range state.Approvals {
+		if rec.Seq > latest.Seq {
+			latest = rec
+		}
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nApproved: %t\nNode: %s\n", state.RunID, approved, latest.NodeID)
+	if _, waiting := state.Waits[latest.NodeID]; !waiting {
+		fmt.Fprintf(stderr, "Note: no step called %q is waiting yet. The decision is recorded and applies if one is reached.\n", latest.NodeID)
+	}
 	return exitOK
 }
 
@@ -285,9 +296,13 @@ func cmdStop(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failError(stderr, "stop", err)
 	}
-	signaled := false
-	if prev.ActivePID > 0 {
-		signaled, _ = signalRunProcess(prev.ActivePID)
+	// A running engine watches the journal and stops its own steps. Without an
+	// engine, steps that outlived it have to be stopped from here.
+	signaled := store.RunActive(prev, journal.ProcessAlive)
+	if !signaled {
+		if err := local.StopLeftovers(context.Background(), prev); err != nil {
+			return failError(stderr, "stop", err)
+		}
 	}
 	reason := state.CancelReason
 	if reason == "" {
@@ -335,6 +350,44 @@ type statusJSONOutput struct {
 	Approvals       int    `json:"approvals"`
 	Signals         int    `json:"signals"`
 	Events          any    `json:"events,omitempty"`
+
+	Waiting  []statusWait `json:"waiting"`
+	InFlight []string     `json:"in_flight"`
+}
+
+type statusWait struct {
+	Node    string `json:"node"`
+	Kind    string `json:"kind"`
+	Message string `json:"message,omitempty"`
+	Signal  string `json:"signal,omitempty"`
+	Until   string `json:"until,omitempty"`
+}
+
+// openWork lists what a run is waiting for and which steps have started but not
+// finished. After a crash those are the steps that were cut off.
+func openWork(st journal.RunState) (waits []statusWait, inFlight []string) {
+	waits, inFlight = []statusWait{}, []string{}
+	waiting := map[string]bool{}
+	if st.Status == journal.StatusWaiting || st.Status == journal.StatusRunning {
+		for _, w := range st.CurrentWaits() {
+			key := w.Ref().Key()
+			if _, decided := st.Decision(w.Ref()); decided {
+				continue
+			}
+			if _, done := st.Completed[key]; done {
+				continue
+			}
+			waiting[key] = true
+			waits = append(waits, statusWait{Node: key, Kind: w.Kind, Message: w.Message, Signal: w.Signal, Until: w.WakeAt})
+		}
+		for key := range st.Started {
+			if !waiting[key] {
+				inFlight = append(inFlight, key)
+			}
+		}
+	}
+	slices.Sort(inFlight)
+	return waits, inFlight
 }
 
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
@@ -375,8 +428,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		}
 		events = ev
 	}
+	waits, inFlight := openWork(st)
 	if format == "json" {
 		out := statusJSONOutput{
+			Waiting: waits, InFlight: inFlight,
 			RunID: st.RunID, Pipeline: st.PipelineID, PipelineID: st.PipelineID, Status: string(st.Status), SourcePath: st.SourcePath, ActivePID: st.ActivePID, Resumes: st.ResumeCount, ResumeCount: st.ResumeCount, PauseRequested: st.PauseRequested, PauseReason: st.PauseReason, CancelRequested: st.CancelRequested, CancelReason: st.CancelReason, WaitingNodeID: st.WaitingNodeID, WaitKind: st.WaitKind, WaitMessage: st.WaitMessage, WaitSignal: st.WaitSignal, WaitUntil: string(st.WaitUntil), StartedAt: st.StartedAt, UpdatedAt: st.UpdatedAt, FinishedAt: st.FinishedAt, Completed: st.Completed, CompletedNodes: st.Completed, Params: st.Params, TotalCostMicros: int64(st.TotalCostMicros), Waits: len(st.Waits), Approvals: len(st.Approvals), Signals: len(st.Signals), Events: events,
 		}
 		data, merr := json.MarshalIndent(out, "", "  ")
@@ -387,6 +442,12 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	fmt.Fprintf(stdout, "RunID: %s\nPipeline: %s\nStatus: %s\nSourcePath: %s\nActivePID: %d\nResumes: %d\nPauseRequested: %t\nPauseReason: %s\nCancelRequested: %t\nCancelReason: %s\nWaitingNodeID: %s\nWaitKind: %s\nWaitMessage: %s\nWaitSignal: %s\nWaitUntil: %s\nCompleted: %v\n", st.RunID, st.PipelineID, st.Status, st.SourcePath, st.ActivePID, st.ResumeCount, st.PauseRequested, st.PauseReason, st.CancelRequested, st.CancelReason, st.WaitingNodeID, st.WaitKind, st.WaitMessage, st.WaitSignal, st.WaitUntil, st.Completed)
+	for _, w := range waits {
+		fmt.Fprintf(stdout, "Waiting: %s (%s): %s\n", w.Node, w.Kind, cmp.Or(w.Message, w.Signal, w.Until))
+	}
+	for _, key := range inFlight {
+		fmt.Fprintf(stdout, "InFlight: %s\n", key)
+	}
 	if events != nil {
 		fmt.Fprintf(stdout, "Events: %v\n", events)
 	}
@@ -406,6 +467,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		flagSpec{name: "refresh-cache", aliases: []string{"refresh_cache"}},
 		flagSpec{name: "lockfile", hasValue: true},
 		flagSpec{name: "pipeline", hasValue: true},
+		maxParallelSpec,
 	)
 	pf, err := parseFlags(args, specs)
 	if err != nil {
@@ -416,6 +478,10 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	format, err := validateFormat("resume", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "resume", err)
+	}
+	maxParallel, err := maxParallelFlag(pf)
 	if err != nil {
 		return usageError(stderr, "resume", err)
 	}
@@ -439,7 +505,9 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	lockPath, discoveredSchemas := discoverAdapters(workDir, fileOverride, pf.get("lockfile"), copts.AdapterSchemas)
 	copts.AdapterSchemas = discoveredSchemas
 	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
-	receipt, diags, exitCode, execErr := resumeStoredRun(context.Background(), resumeRunRequest{
+	ctx, stop := engineContext()
+	defer stop()
+	receipt, diags, exitCode, execErr := resumeStoredRun(ctx, resumeRunRequest{
 		RunID:               runID,
 		FileOverride:        fileOverride,
 		WorkDir:             workDir,
@@ -454,6 +522,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		RefreshCache:        pf.boolean("refresh-cache"),
 		LockfilePath:        lockPath,
 		PipelineID:          pf.get("pipeline"),
+		MaxParallel:         maxParallel,
 		CompileOpts:         copts,
 	})
 	if len(diags) > 0 && exitCode == exitError {
@@ -464,6 +533,8 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 }
 
 type resumeRunRequest struct {
+	MaxParallel         int
+	Unattended          bool
 	RunID               string
 	FileOverride        string
 	WorkDir             string
@@ -545,12 +616,15 @@ func resumeStoredRun(ctx context.Context, req resumeRunRequest) (eusocia.Receipt
 		RemoteCacheReadOnly: req.RemoteCacheReadOnly,
 		HistoryBackend:      req.HistoryBackend,
 		RunsDir:             req.RunsDir,
+		Unattended:          req.Unattended,
+		MaxParallel:         req.MaxParallel,
 	})
 	receipt, execErr := exec.Resume(ctx, req.RunID, plan, eusocia.Runtime{
 		WorkDir:    req.WorkDir,
 		HistoryDir: req.HistoryDir,
 		RunsDir:    req.RunsDir,
 		Env:        os.Getenv,
+		Secrets:    local.EnvSecrets,
 	})
 	return receipt, nil, exitOK, execErr
 }
@@ -564,6 +638,7 @@ func renderRunReceipt(command string, receipt eusocia.Receipt, execErr error, fo
 		ensureNewline(stdout, data)
 		if execErr != nil {
 			fmt.Fprintf(stderr, "eusocia %s: %v\n", command, execErr)
+			explainInterruption(stderr, receipt.RunID, execErr)
 			return exitError
 		}
 		if receipt.Status == journal.StatusWaiting {
@@ -575,7 +650,9 @@ func renderRunReceipt(command string, receipt eusocia.Receipt, execErr error, fo
 		return exitOK
 	}
 	if execErr != nil {
-		return failError(stderr, command, execErr)
+		code := failError(stderr, command, execErr)
+		explainInterruption(stderr, receipt.RunID, execErr)
+		return code
 	}
 
 	if format == "json" {
@@ -607,6 +684,9 @@ func renderRunReceipt(command string, receipt eusocia.Receipt, execErr error, fo
 			fmt.Fprintf(stdout, "Status: %s\n", receipt.Diagnostic.Status)
 			fmt.Fprintf(stdout, "Duration: %dms\n", receipt.Diagnostic.TotalDurationMS)
 			for _, st := range receipt.Diagnostic.Steps {
+				if st.InstanceID != "" {
+					st.NodeID = st.InstanceID
+				}
 				if st.Error != "" {
 					fmt.Fprintf(stdout, "  step %s (%s): status=%s duration=%dms error=%s\n",
 						st.NodeID, st.Kind, st.Status, st.DurationMS, st.Error)

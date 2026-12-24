@@ -89,6 +89,8 @@ type Capabilities struct {
 	CostAccounting    bool `json:"cost_accounting"`
 	StructuredArgv    bool `json:"structured_argv"`
 	RunTelemetry      bool `json:"run_telemetry"`
+	RetryFallback     bool `json:"retry_fallback"`
+	InterruptPolicy   bool `json:"interrupt_policy"`
 }
 
 // Receipt is the outcome of executing a Plan. CostMicrosUSD is exact

@@ -1,10 +1,10 @@
 package journal
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // SubscriptionReady reads a source journal without opening a writer or
@@ -55,61 +55,64 @@ func SubscriptionReady(store *Store, sourceRunID, sourceNodeID string) (bool, er
 		return false, fmt.Errorf("journal: invalid source run status %q", state.Status)
 	}
 
+	// A line can be read before the writer has synced it. Acting on it is safe
+	// only once it would survive a power failure.
+	if err := syncFile(journalPath); err != nil {
+		return false, fmt.Errorf("journal: sync source journal: %w", err)
+	}
+
+	active := state.Status == StatusRunning || state.Status == StatusWaiting
 	if sourceNodeID != "" {
-		if completed, ok := state.Completed[sourceNodeID]; ok {
-			if completed.NodeID != sourceNodeID {
-				return false, fmt.Errorf("journal: source node identity mismatch for %q", sourceNodeID)
-			}
+		completed, repeated, ok := state.latestOutcome(sourceNodeID)
+		switch {
+		case ok && completed.Status == StatusOK && (!repeated || state.Status == StatusOK):
+			return true, nil
+		case ok && !repeated && !(active && completed.Provisional):
 			switch completed.Status {
-			case StatusOK:
-				return true, nil
 			case "failed", "skipped", StatusDomainFailed, StatusInfraError, StatusCanceled:
 				return false, fmt.Errorf("journal: source node %q did not succeed (status %q)", sourceNodeID, completed.Status)
-			default:
-				return false, fmt.Errorf("journal: invalid source node status %q for %q", completed.Status, sourceNodeID)
 			}
-		}
-
-		switch state.Status {
-		case StatusRunning, StatusWaiting:
+			return false, fmt.Errorf("journal: invalid source node status %q for %q", completed.Status, sourceNodeID)
+		case active:
 			return false, nil
-		default:
-			return false, fmt.Errorf("journal: terminal source run %q has no completion for node %q", sourceRunID, sourceNodeID)
+		case ok && state.Status == StatusOK:
+			// Some rounds or items failed, and the run went on regardless.
+			return true, nil
 		}
+		return false, fmt.Errorf("journal: terminal source run %q has no completion for node %q", sourceRunID, sourceNodeID)
 	}
 
-	switch state.Status {
-	case StatusRunning, StatusWaiting:
+	switch {
+	case active:
 		return false, nil
-	case StatusDomainFailed, StatusInfraError, StatusCanceled:
+	case state.Status != StatusOK:
 		return false, fmt.Errorf("journal: source run %q did not succeed (status %q)", sourceRunID, state.Status)
-	case StatusOK:
-	}
-
-	statePath := filepath.Join(runDir, "state.json")
-	stateInfo, err := os.Lstat(statePath)
-	if err != nil {
-		return false, fmt.Errorf("journal: inspect source state: %w", err)
-	}
-	if stateInfo.Mode()&os.ModeSymlink != 0 || !stateInfo.Mode().IsRegular() {
-		return false, fmt.Errorf("journal: invalid source state %q", statePath)
-	}
-	stateData, err := os.ReadFile(statePath)
-	if err != nil {
-		return false, fmt.Errorf("journal: read source state: %w", err)
-	}
-	var durableState RunState
-	if err := json.Unmarshal(stateData, &durableState); err != nil {
-		return false, fmt.Errorf("journal: decode source state: %w", err)
-	}
-	if durableState.RunID != sourceRunID {
-		return false, fmt.Errorf("journal: durable source run identity mismatch: got %q, want %q", durableState.RunID, sourceRunID)
-	}
-	if durableState.Status == StatusRunning || durableState.Status == StatusWaiting {
-		return false, nil
-	}
-	if durableState.Status != StatusOK {
-		return false, fmt.Errorf("journal: durable source run %q is not successful (status %q)", sourceRunID, durableState.Status)
 	}
 	return true, nil
+}
+
+// latestOutcome returns the newest completion of a node. repeated says that the
+// node runs once for each round or item, so that no single completion settles it.
+func (st RunState) latestOutcome(nodeID string) (latest CompletedNode, repeated, ok bool) {
+	for _, c := range st.Completed {
+		if c.NodeID != nodeID {
+			continue
+		}
+		ref := NodeRef{NodeID: c.NodeID, InstanceID: c.InstanceID}
+		repeated = repeated || strings.Contains(ref.Iteration(), "[")
+		if !ok || c.Seq > latest.Seq {
+			latest, ok = c, true
+		}
+	}
+	return latest, repeated, ok
+}
+
+func syncFile(path string) error {
+	// Windows only syncs files that are open for writing.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }

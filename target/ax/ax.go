@@ -432,7 +432,9 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 	var collect func(*eusocia.Region)
 	collect = func(reg *eusocia.Region) {
 		for _, e := range reg.Edges {
-			addDep(e.To.Node, e.From.Node)
+			if e.Kind != eusocia.EdgeMention {
+				addDep(e.To.Node, e.From.Node)
+			}
 		}
 		for i := range reg.Nodes {
 			n := &reg.Nodes[i]

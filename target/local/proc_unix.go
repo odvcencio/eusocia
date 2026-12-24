@@ -5,7 +5,6 @@ package local
 import (
 	"os/exec"
 	"syscall"
-	"time"
 )
 
 func configureProcessGroup(cmd *exec.Cmd) {
@@ -19,5 +18,5 @@ func configureProcessGroup(cmd *exec.Cmd) {
 		}
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
-	cmd.WaitDelay = 200 * time.Millisecond
+	cmd.WaitDelay = outputGrace
 }
