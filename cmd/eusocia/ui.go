@@ -1,11 +1,8 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"strconv"
 
 	"github.com/odvcencio/eusocia/runui"
@@ -24,6 +21,7 @@ func cmdUI(args []string, stdout, stderr io.Writer) int {
 		{name: "lockfile", hasValue: true},
 		{name: "adapter-schema", aliases: []string{"adapter_schema"}, hasValue: true},
 		{name: "redact-labels"},
+		maxParallelSpec,
 	})
 	if err != nil {
 		return usageError(stderr, "ui", err)
@@ -39,13 +37,17 @@ func cmdUI(args []string, stdout, stderr io.Writer) int {
 			return usageError(stderr, "ui", fmt.Errorf("invalid port"))
 		}
 	}
+	maxParallel, err := maxParallelFlag(pf)
+	if err != nil {
+		return usageError(stderr, "ui", err)
+	}
 	workDir := pf.get("dir")
 	if workDir == "" {
 		workDir = "."
 	}
 	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
+	ctx, stop := engineContext()
+	defer stop()
 	cc, err := runui.NewControlCenter(ctx, runui.ControlOptions{
 		Dir:            workDir,
 		Files:          pf.positionals,
@@ -60,13 +62,17 @@ func cmdUI(args []string, stdout, stderr io.Writer) int {
 			RemoteCacheURL:      remoteURL,
 			RemoteCacheToken:    remoteToken,
 			RemoteCacheReadOnly: remoteRO,
+			MaxParallel:         maxParallel,
 		},
 		Visibility: runui.Visibility{HideLabels: pf.boolean("redact-labels")},
 	})
 	if err != nil {
 		return failError(stderr, "ui", err)
 	}
-	if err = runui.Listen(ctx, cc, port, stdout); err != nil {
+	err = runui.Listen(ctx, cc, port, stdout)
+	stop()
+	cc.Wait()
+	if err != nil {
 		return failError(stderr, "ui", err)
 	}
 	return exitOK

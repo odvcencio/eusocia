@@ -2,7 +2,6 @@ package journal
 
 import (
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -34,15 +33,14 @@ type RecoveryCandidate struct {
 // ScanRecoverable scans all durable runs in Store and returns runs ready to be
 // resumed due to a crashed worker PID, an elapsed sleep/timer, a recorded
 // approval decision, or an arrived named signal. It does not mutate state.
+// aliveFn checks the recorded PID of runs that predate claims; nil uses
+// ProcessAlive.
 func (s *Store) ScanRecoverable(now time.Time, aliveFn func(int) bool) ([]RecoveryCandidate, error) {
 	if s == nil {
 		return nil, nil
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
-	}
-	if aliveFn == nil {
-		aliveFn = ProcessAlive
 	}
 	runs, err := s.ListRuns(ListFilter{})
 	if err != nil {
@@ -51,34 +49,8 @@ func (s *Store) ScanRecoverable(now time.Time, aliveFn func(int) bool) ([]Recove
 
 	var out []RecoveryCandidate
 	for _, st := range runs {
-		if st.CancelRequested {
-			continue
-		}
-		var reason RecoveryReason
-		switch st.Status {
-		case StatusRunning:
-			if st.ActivePID > 0 && !aliveFn(st.ActivePID) {
-				reason = ReasonCrashedPID
-			}
-		case StatusWaiting:
-			if st.PauseRequested || st.WaitKind == "manual_pause" {
-				continue
-			}
-			if st.WaitUntil != "" {
-				if wakeAt, perr := time.Parse(time.RFC3339Nano, st.WaitUntil); perr == nil && !wakeAt.After(now) {
-					reason = ReasonTimerDue
-				}
-			}
-			if reason == "" && st.WaitKind == "approve" && hasRecordedApproval(st) {
-				reason = ReasonApprovalDecide
-			}
-			if reason == "" && (st.WaitKind == "signal" || st.WaitKind == "pause" || st.WaitKind == "") && strings.TrimSpace(st.WaitSignal) != "" {
-				if _, ok := st.Signals[st.WaitSignal]; ok {
-					reason = ReasonSignalReceived
-				}
-			}
-		}
-		if reason == "" {
+		reason, w, ok := st.Recoverable(now, s.RunActive(st, aliveFn))
+		if !ok {
 			continue
 		}
 		out = append(out, RecoveryCandidate{
@@ -88,10 +60,10 @@ func (s *Store) ScanRecoverable(now time.Time, aliveFn func(int) bool) ([]Recove
 			Status:        st.Status,
 			Reason:        reason,
 			ActivePID:     st.ActivePID,
-			WaitingNodeID: st.WaitingNodeID,
-			WaitKind:      st.WaitKind,
-			WaitSignal:    st.WaitSignal,
-			WaitUntil:     st.WaitUntil,
+			WaitingNodeID: w.Ref().Key(),
+			WaitKind:      w.Kind,
+			WaitSignal:    w.Signal,
+			WaitUntil:     w.WakeAt,
 			UpdatedAt:     st.UpdatedAt,
 		})
 	}
@@ -99,21 +71,4 @@ func (s *Store) ScanRecoverable(now time.Time, aliveFn func(int) bool) ([]Recove
 		return out[i].RunID < out[j].RunID
 	})
 	return out, nil
-}
-
-func hasRecordedApproval(st RunState) bool {
-	if len(st.Approvals) == 0 {
-		return false
-	}
-	if st.WaitingNodeID != "" {
-		if _, ok := st.Approvals[st.WaitingNodeID]; ok {
-			return true
-		}
-	}
-	if w, ok := st.Waits[st.WaitingNodeID]; ok && w.NodeID != "" {
-		if _, ok := st.Approvals[w.NodeID]; ok {
-			return true
-		}
-	}
-	return false
 }

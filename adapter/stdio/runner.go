@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/stepenv"
 )
 
 // Runner executes one pinned adapter binary per Run over NDJSON stdio.
@@ -35,7 +35,8 @@ type Runner struct {
 	OnEvent func(eusocia.AdapterEvent)
 
 	// Env holds extra environment entries ("KEY=value") for the adapter
-	// process, appended to os.Environ().
+	// process, added to the inherited ones. Variables that hold
+	// secrets are not inherited.
 	Env []string
 
 	// Dir is the adapter process working directory (empty = inherit).
@@ -292,9 +293,7 @@ func (r *Runner) run(ctx context.Context, req eusocia.AdapterInvokeRequest, onEv
 
 	cmd := exec.CommandContext(runCtx, resolvedCmd, entry.Args...)
 	cmd.Dir = runner.Dir
-	if len(runner.Env) > 0 {
-		cmd.Env = append(os.Environ(), runner.Env...)
-	}
+	cmd.Env = append(stepenv.Inherited(), runner.Env...)
 	if runner.Stderr != nil {
 		cmd.Stderr = runner.Stderr
 	}

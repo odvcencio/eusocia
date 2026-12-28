@@ -189,31 +189,60 @@ func (c *ControlCenter) RecordSignal(runID, signalName, payload string) error {
 	return nil
 }
 
-// ResumeRun resumes an eligible paused or interrupted run through Dispatch.
-func (c *ControlCenter) ResumeRun(runID string) error {
-	c.mu.Lock()
-	_, isActive := c.active[runID]
-	c.mu.Unlock()
-	if isActive {
-		return nil
-	}
+// RecoverRun brings back a run that journal.ScanRecoverable reported. Nobody
+// asked for it, so plain pauses in the run keep waiting for a person.
+func (c *ControlCenter) RecoverRun(runID string) error {
 	envs, err := c.Environments()
 	if err != nil {
 		return err
 	}
 	for _, env := range envs {
-		if r, ok := env.Find(runID); ok {
-			return c.Dispatch(Command{
-				Action:      "resume",
-				Environment: env.ID,
-				Plan:        env.Plan,
-				RunID:       r.ID,
-				Revision:    r.Revision,
-				Node:        r.Node,
-			})
+		r, ok := env.Find(runID)
+		if !ok {
+			continue
 		}
+		if r.Live {
+			return nil
+		}
+		if !env.Online || env.Busy || env.Pending != "" || env.CompileError != "" {
+			return fmt.Errorf("workflow %s cannot run now", env.ID)
+		}
+		c.mu.Lock()
+		mw := c.byID[env.ID]
+		c.mu.Unlock()
+		if mw == nil {
+			return errors.New("unknown workflow environment")
+		}
+		if err := mw.unchanged(env); err != nil {
+			return err
+		}
+		c.resume(runID, mw, true)
+		return nil
 	}
 	return fmt.Errorf("run %s not found in workspace workflows", runID)
+}
+
+// unchanged reports an error if the file no longer holds the plan that the
+// environment was compiled from.
+func (mw *managedWorkflow) unchanged(env Environment) error {
+	data, err := os.ReadFile(mw.file)
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != env.Source {
+		return errors.New("workflow changed on disk, rescan or reopen it")
+	}
+	return nil
+}
+
+func (c *ControlCenter) resume(runID string, mw *managedWorkflow, unattended bool) {
+	plan := mw.plan
+	_, state, err := c.store.OpenRun(runID)
+	if err == nil && len(state.Params) > 0 {
+		if ir, ds, cerr := compile.File(mw.file, compile.Options{TargetName: local.TargetID, Params: state.Params, AdapterSchemas: c.adapterSchemas}); cerr == nil && !eusocia.HasErrors(ds) && ir != nil {
+			if lowered, lds := local.NewTarget().Lower(ir, eusocia.LowerOptions{Params: extraBindings(ir, state.Params)}); !eusocia.HasErrors(lds) && lowered != nil {
+				plan = lowered
+			}
+		}
+	}
+	c.startExecution(runID, mw.id, mw.file, mw.base.Pipeline, plan, func(o *local.LocalOptions) { o.Unattended = unattended }, false, true)
 }
 
 // Rescan discovers workspace `.eus` files (and any explicitly passed files or
@@ -552,7 +581,7 @@ func (c *ControlCenter) Environments() ([]Environment, error) {
 			continue
 		}
 		_, isActive := c.active[st.RunID]
-		r := runFromState(st, isActive, c.latest[st.RunID], mw.aliases, now)
+		r := runFromState(st, isActive || c.store.RunActive(st, nil), c.latest[st.RunID], mw.aliases, now)
 		envs[idx].Runs = append(envs[idx].Runs, r)
 	}
 	for i := range envs {
@@ -611,21 +640,20 @@ func (c *ControlCenter) Dispatch(cmd Command) error {
 		return nil
 	}
 
-	data, err := os.ReadFile(mw.file)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != env.Source {
-		return errors.New("workflow changed on disk, rescan or reopen it")
+	if err := mw.unchanged(env); err != nil {
+		return err
 	}
 
 	switch cmd.Action {
 	case "approve", "reject", "signal":
 		_, state, err := c.store.OpenRun(cmd.RunID)
-		if err != nil || state.ActivePID != 0 || state.Status != journal.StatusWaiting || state.UpdatedAt != cmd.Revision || aliasOrPublic(state.WaitingNodeID, mw.aliases) != cmd.Node {
+		if err != nil || state.Status != journal.StatusWaiting || state.UpdatedAt != cmd.Revision || waitName(state, mw.aliases) != cmd.Node {
 			return errors.New("waiting node changed")
 		}
 		if cmd.Action == "signal" {
 			_, err = c.store.RecordSignal(cmd.RunID, state.WaitSignal, "")
 		} else {
-			_, err = c.store.RecordApproval(cmd.RunID, "", cmd.Action == "approve", "", "console")
+			_, err = c.store.RecordApproval(cmd.RunID, state.WaitingNodeID, cmd.Action == "approve", "", "console")
 		}
 		if err != nil {
 			return errors.New("could not record decision")
@@ -633,23 +661,11 @@ func (c *ControlCenter) Dispatch(cmd Command) error {
 		c.invalidateHistoryCache()
 		c.hub.Publish("run."+cmd.Action, cmd.Environment, cmd.RunID, state.Status)
 		return nil
-	case "start", "resume":
-		runID := cmd.RunID
-		if runID == "" {
-			runID = newRunID()
-		}
-		plan := mw.plan
-		if cmd.Action == "resume" {
-			_, state, err := c.store.OpenRun(runID)
-			if err == nil && len(state.Params) > 0 {
-				if ir, ds, cerr := compile.File(mw.file, compile.Options{TargetName: local.TargetID, Params: state.Params, AdapterSchemas: c.adapterSchemas}); cerr == nil && !eusocia.HasErrors(ds) && ir != nil {
-					if lowered, lds := local.NewTarget().Lower(ir, eusocia.LowerOptions{Params: extraBindings(ir, state.Params)}); !eusocia.HasErrors(lds) && lowered != nil {
-						plan = lowered
-					}
-				}
-			}
-		}
-		c.startExecution(runID, mw.id, mw.file, mw.base.Pipeline, plan, nil, false, cmd.Action == "resume")
+	case "start":
+		c.startExecution(newRunID(), mw.id, mw.file, mw.base.Pipeline, mw.plan, nil, false, false)
+		return nil
+	case "resume":
+		c.resume(cmd.RunID, mw, false)
 		return nil
 	}
 	return errors.New("unknown action")
@@ -703,6 +719,7 @@ func (c *ControlCenter) startExecution(runID, envID, file, pipelineID string, pl
 			RunsDir:    c.store.Root(),
 			HistoryDir: c.historyDir,
 			Env:        os.Getenv,
+			Secrets:    local.EnvSecrets,
 		}
 		var rec eusocia.Receipt
 		var err error
@@ -725,6 +742,20 @@ func (c *ControlCenter) startExecution(runID, envID, file, pipelineID string, pl
 		c.invalidateHistoryCache()
 		c.hub.Publish("run.finished", envID, runID, rec.Status)
 	}()
+}
+
+// Wait blocks until every run that this control center started has ended.
+// Cancel the context given to NewControlCenter first.
+func (c *ControlCenter) Wait() {
+	for {
+		c.mu.Lock()
+		active := len(c.active)
+		c.mu.Unlock()
+		if active == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func newRunID() string {
@@ -1234,7 +1265,7 @@ func (c *ControlCenter) Overview() (Overview, error) {
 			pipeline = "Private workflow"
 		}
 		_, isActive := activeMap[st.RunID]
-		run := runFromState(st, isActive, latestMap[st.RunID], aliases, now)
+		run := runFromState(st, isActive || c.store.RunActive(st, nil), latestMap[st.RunID], aliases, now)
 
 		done := 0
 		hits := 0

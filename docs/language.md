@@ -22,7 +22,13 @@ Whitespace separates tokens. Newlines are not statement terminators, and the gra
 
 Identifiers start with an ASCII letter or underscore. Later characters may also include digits and hyphens. Qualified names join identifiers with dots, as in `std.has_output`.
 
-Double-quoted strings support backslash escapes. Triple double quotes delimit multiline strings. A leading `r` makes a triple-quoted string raw. Single-quoted strings and backtick-delimited raw commands are also available. The parser treats strings as tokens rather than parsing interpolation expressions. At runtime, supported execution paths can interpolate known variables in strings.
+Double-quoted strings support backslash escapes. Triple double quotes delimit multiline strings. A leading `r` makes a triple-quoted string raw. Single-quoted strings and backtick-delimited raw commands are also available.
+
+In a string, Eusocia replaces `${name}` with the value of a parameter, a `let`, a template argument or a list item, and `${step.stdout}` with the output of a step. It leaves other `${...}` text as it is. This also applies to shell scripts in strings: inside `for_each f in [...]`, Eusocia fills in `${f}` before the shell sees it. Write `$f` for a shell variable of the same name.
+
+A `let` value or a template argument is worked out where you write it. The names in it keep that meaning in the place that uses the value. If a step there has the name of a step in the value, the compiler asks you to rename one of them.
+
+The body of a function, a template or a `defaults` block works the other way round: its names take their meaning where it is used. A template argument or a list item there hides a workflow parameter of the same name.
 
 Eusocia recognizes these literal forms.
 
@@ -110,6 +116,24 @@ exec "report" {
 }
 ```
 
+Reading a value also creates a dependency: a step that uses `prepare.stdout`, or `"${prepare.stdout}"` in a string, starts after `prepare`. If the step it waits for is in another block, its whole block waits.
+
+A name means the nearest step that carries it:
+
+1. Eusocia looks in the same list item, template or block first, and then further out, one level at a time.
+2. On each level, a step that stands there directly comes before steps nested in blocks, lists and templates. Of several nested ones, the first in the file counts.
+3. In a list, the step of the last item counts.
+
+If that step is skipped because of a `when`, its value comes from the next one of that name on the same level. So `url.stdout` works after two stages of which only one runs.
+
+A step that has its own name in a string means another step of that name: first one that stands directly in a block around it, then one in another block, but only if that runs before it anyway. If there is none, a step in a `loop` gets its own output from the round before. The same step in another item of a list does not count.
+
+`after` also accepts the variable of a list or the label of a template, and then waits for all their steps.
+
+The compiler refuses `after` with a name that does not exist, and `after` where the order is impossible, such as a step that waits for a later stage or for another part of the same `race`. A value that can never be there in time only gets a warning from `eusocia check`, and is empty.
+
+In a `loop`, a stage can read a value from a later stage. It gets the one from the round before, and nothing in the first round. The exception is a list that has `concurrency` or is read during the run: its items start each round without earlier values from their own steps.
+
 The execution algebra includes pipes and fan-out/join, as well as `stage`, `parallel`, `group`, `matrix`, bounded dynamic `scatter`, speculative `race`, bounded `loop ... until`, `verify` and `gate`, and `approve` and `pause`. These constructs compile into the same typed execution representation. Block-bearing constructs use the language's invocation and block syntax.
 
 A group uses a label followed by a block.
@@ -136,7 +160,7 @@ loop "poll"(max = 3) {
 } until std.has_output(probe.stdout)
 ```
 
-`retry` specifies the number of additional attempts and may specify a duration backoff and fallback. For example, `retry 2` allows one initial attempt plus two retries, for up to three attempts total.
+`retry` specifies the number of additional attempts and may specify a duration backoff and, after the backoff, a fallback. Local runs, GitHub Actions and Slurm reject `fallback` because they cannot honor it. For example, `retry 2` allows one initial attempt plus two retries, for up to three attempts total.
 
 ```eus
 exec "fetch" {
@@ -145,7 +169,96 @@ exec "fetch" {
 }
 ```
 
+`budget` limits spending on a step, a region or the whole pipeline. A step's cost is known when it ends, so a budget never stops a running step. Once the budget is used up, no further step or retry starts, and the run fails with a message that names the budget. Steps that were already running then finish, so parallel steps can take a run over its budget. A loop shares one budget across its rounds, and a resumed run counts what it already spent.
+
+```eus
+stage "review" {
+  budget = $2.00
+  loop "revise"(max = 5) {
+    exec "check" {
+      argv = ["echo", "ready"]
+    }
+  } until check.ok
+}
+```
+
 The compiler checks graph and capability requirements. A capability that is not supported fails statically with `EUS4201` rather than silently changing the recipe's meaning.
+
+## What runs at the same time
+
+A step starts as soon as everything it depends on is done. Steps that do not depend on each other run at the same time.
+
+Blocks such as `stage`, `parallel`, `group`, `matrix` and `loop` are the exception: next to each other, they run one after another in the order you write them. Steps that do not depend on a block run before the first one. Put blocks in a `parallel` block to run them side by side.
+
+The items of a `for`, `for_each` or `scatter` and the combinations of a `matrix` also run at the same time. Each item sees its own results and those of earlier steps, never those of another item. Steps after the loop see the results of its last item.
+
+A list written in the workflow adds its steps straight to the surrounding block, so blocks inside its items run one after another too. Set `concurrency` on the loop to run such items side by side. The loop is then a block of its own and takes its turn among the blocks next to it.
+
+`concurrency` limits how many run at once. It belongs to a `for`, `for_each`, `scatter`, `matrix`, `parallel`, `stage`, `group` or pipeline, not to a single step. Use `concurrency = 1` when items must run in order:
+
+```eus
+param source: string = "orders.csv"
+
+pipeline "import" {
+  for_each row in manifest(source) {
+    concurrency = 1
+    exec "load" {
+      argv = ["echo", row.id]
+    }
+  }
+}
+```
+
+Only local runs apply `concurrency`. The other targets ignore it.
+
+A whole run has a limit too: twice the number of CPUs, but at least 16 steps at once. Change it with `--max-parallel`, for example `eusocia run --max-parallel 4 import.eus`.
+
+A `matrix` runs its body for every combination of its axes. The body reads each axis by name, or as `matrix.<name>`:
+
+```eus
+pipeline "test" {
+  matrix "platforms" {
+    os = ["linux", "macos"]
+    version = ["1.25", "1.26"]
+    exec "unit" {
+      argv = ["echo", os, version]
+    }
+  }
+}
+```
+
+`concurrency`, `budget` and the `timeout` of a block are fixed before the run starts, so they take a literal or a parameter, not the result of a step. The `timeout` of a step can use a result. Apart from `concurrency`, a `for` or `for_each` has no settings: give them to its steps, or to a stage around them. The compiler refuses a setting that would have no effect in these places.
+
+## Interrupted steps
+
+The engine records each step before it starts. If the engine dies during a step, it cannot know whether the step took effect. `on_interrupt` says what a resume does then:
+
+| Value | On resume |
+|---|---|
+| `"rerun"` (default) | Runs the step again |
+| `"ask"` | Waits for `eusocia approve`. Approving runs the step again, rejecting fails it. A later resume asks again |
+| `"fail"` | Fails the step, on this and every later resume |
+
+```eus
+exec "charge" {
+  argv = ["echo", "charge the card"]
+  on_interrupt = "ask"
+}
+```
+
+Each step also gets the environment variable `EUSOCIA_IDEMPOTENCY_KEY`, and adapters get `idempotency_key`. The key stays the same when the step is retried or resumed. It differs for every run, item of a `for_each`, round of a `loop`, and retry of an enclosing region. Pass it to services that accept idempotency keys, and rerunning becomes safe.
+
+On Linux, a resume first stops processes of the interrupted step that are still running. On other systems it cannot find them, so an old process may overlap with its replacement after a hard kill of the engine. Ctrl-C and SIGTERM stop the steps on every system.
+
+## Approvals and signals in loops
+
+Every item and round waits for its own decision. `eusocia status` lists the exact names, such as `root.release.for_row[2].gate`:
+
+```sh
+eusocia approve --node 'root.release.for_row[2].gate' <run-id>
+```
+
+A signal sent to a `pause` in a loop releases one round. Send it again for the next one.
 
 ## Subscribe to another run
 
@@ -166,7 +279,7 @@ pipeline "deploy" {
 }
 ```
 
-Omit `node` to wait for the whole run to succeed. A node can release its subscriber while later steps are still running. Already recorded successes return immediately. The step exposes `ok`, `run_id`, `node_id` (empty for a whole run) and `payload` (the source run ID). Source outputs stay in the source journal. Missing runs, failed or skipped steps, and unknown nodes in a finished run cannot satisfy a subscription.
+Omit `node` to wait for the whole run to succeed. A node can release its subscriber while later steps are still running. A node inside a loop or `for_each` releases its subscriber when the whole run succeeds. Already recorded successes return immediately. The step exposes `ok`, `run_id`, `node_id` (empty for a whole run) and `payload` (the source run ID). Source outputs stay in the source journal. Missing runs, failed or skipped steps, and unknown nodes in a finished run cannot satisfy a subscription.
 
 Run `eusocia resume TARGET_RUN_ID` to check again. Sending a signal cannot satisfy a native subscription. For automatic resume, use the [Linux watcher](../maintenance/README.md#run-continuously-on-linux) and trusted recipe files in the same checkout with its default runs directory. A running watcher can resume these recipes under its user account. Custom journal directories require manual resume. GitHub Actions and Slurm reject subscriptions.
 
@@ -191,6 +304,19 @@ shell "shell-command" {
 ```
 
 The compiler checks types and capabilities at these boundaries. Installing providers or language runtimes does not change the grammar. Unsupported capabilities are errors rather than implicit fallbacks.
+
+## Secrets
+
+`secret("deploy-token")` reads the environment variable `EUSOCIA_SECRET_DEPLOY_TOKEN` in local runs: uppercase, with other characters replaced by `_`.
+
+```eus
+exec "publish" {
+  env = { TOKEN = secret("deploy-token") }
+  argv = ["echo", "publish"]
+}
+```
+
+Only a step that asks for a secret receives it. Values of four or more characters are replaced with `***` in step outputs before they reach the journal, the run history, the cache or later steps. A step that transforms a secret, for example by encoding it, can still reveal it.
 
 ## Standard output predicate
 

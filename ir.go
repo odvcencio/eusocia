@@ -37,6 +37,10 @@ const (
 	EdgeData            EdgeKind = "data"
 	EdgePipe            EdgeKind = "pipe"
 	EdgeConditional     EdgeKind = "conditional"
+	// EdgeMention means that To names an output of From in a string, or in
+	// what a gate requires. From is done first, but its output is not the
+	// input of To. Exports leave these edges out.
+	EdgeMention EdgeKind = "mention"
 )
 
 // DialectRef identifies a dialect and its version.
@@ -88,12 +92,16 @@ type IR struct {
 // bounds scatter/loop cardinality, and Seed/Yield/ExitCond carry loop and
 // reduction expressions.
 type Region struct {
-	ID         string      `json:"id"`
-	Kind       RegionKind  `json:"kind"`
-	Label      string      `json:"label,omitempty"`
-	BindVar    string      `json:"bind_var,omitempty"`
-	Nodes      []Node      `json:"nodes,omitempty"`
-	Edges      []Edge      `json:"edges,omitempty"`
+	ID      string     `json:"id"`
+	Kind    RegionKind `json:"kind"`
+	Label   string     `json:"label,omitempty"`
+	BindVar string     `json:"bind_var,omitempty"`
+	Nodes   []Node     `json:"nodes,omitempty"`
+	Edges   []Edge     `json:"edges,omitempty"`
+	// Reads say which step a value comes from where Edges do not, because
+	// nothing waits for it: a value from the round before in a loop, one that
+	// is never there in time, or one that decides whether a loop ends.
+	Reads      []Edge      `json:"reads,omitempty"`
 	Children   []Region    `json:"children,omitempty"`
 	Controls   Controls    `json:"controls"`
 	Config     []Attribute `json:"config,omitempty"`
@@ -338,6 +346,9 @@ func cloneSemanticRegion(r Region) Region {
 			edges = append(edges, cloneSemanticEdge(e))
 		}
 		out.Edges = sortSemanticByJSON(edges)
+	}
+	for _, e := range r.Reads {
+		out.Reads = append(out.Reads, cloneSemanticEdge(e)) // in order of preference
 	}
 	if len(r.Children) > 0 {
 		children := make([]Region, 0, len(r.Children))

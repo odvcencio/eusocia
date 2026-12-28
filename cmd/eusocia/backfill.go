@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,6 +41,7 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 		flagSpec{name: "skip-completed", aliases: []string{"skip_completed"}},
 		flagSpec{name: "continue-on-error", aliases: []string{"continue_on_error"}},
 		flagSpec{name: "dry-run", aliases: []string{"dry_run"}},
+		maxParallelSpec,
 	)
 	pf, err := parseFlags(args, specs)
 	if err != nil {
@@ -52,6 +52,10 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	format, err := validateFormat("backfill", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "backfill", err)
+	}
+	maxParallel, err := maxParallelFlag(pf)
 	if err != nil {
 		return usageError(stderr, "backfill", err)
 	}
@@ -211,6 +215,8 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 
 	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
 	continueOnErr := pf.boolean("continue-on-error")
+	ctx, stop := engineContext()
+	defer stop()
 	var halt atomic.Bool
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -228,7 +234,7 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 			report.Skipped++
 			continue
 		}
-		if halt.Load() {
+		if halt.Load() || ctx.Err() != nil {
 			report.Partitions[cp.idx] = execution.BackfillPartitionResult{
 				Value:            cp.val,
 				Status:           "skipped",
@@ -245,7 +251,7 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			if halt.Load() {
+			if halt.Load() || ctx.Err() != nil {
 				mu.Lock()
 				report.Partitions[item.idx] = execution.BackfillPartitionResult{
 					Value:            item.val,
@@ -271,12 +277,14 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 				RemoteCacheReadOnly: remoteRO,
 				HistoryBackend:      pf.get("backend"),
 				RunsDir:             runsDir,
+				MaxParallel:         maxParallel,
 			})
-			receipt, execErr := exec.Execute(context.Background(), item.plan, eusocia.Runtime{
+			receipt, execErr := exec.Execute(ctx, item.plan, eusocia.Runtime{
 				WorkDir:    workDir,
 				HistoryDir: pf.get("history-dir"),
 				RunsDir:    runsDir,
 				Env:        os.Getenv,
+				Secrets:    local.EnvSecrets,
 			})
 
 			res := execution.BackfillPartitionResult{

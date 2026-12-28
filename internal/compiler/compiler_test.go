@@ -1,8 +1,10 @@
 package compiler
 
 import (
+	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1406,5 +1408,232 @@ exec "probe" {
 		if d, ok := findDiag(ds, "EUS1201"); !ok || !strings.Contains(d.Message, name) {
 			t.Errorf("expected error for %s, got %v", name, ds)
 		}
+	}
+}
+
+// Settings in a for body apply to the loop itself. Every one must either work
+// or be refused: a dropped limit is worse than an error.
+func TestForSettingsAreAppliedOrRefused(t *testing.T) {
+	const work = `exec "w" { argv = ["true"] }`
+	for _, tc := range []struct{ name, loop, limit, diag string }{
+		{"manifest", `for_each row in manifest("in.csv") { concurrency = 2 ` + work + ` }`, "2", ""},
+		{"literal list", `for_each row in [1, 2, 3] { concurrency = 2 ` + work + ` }`, "2", ""},
+		{"plain for", `for row in [1, 2, 3] { concurrency = 2 ` + work + ` }`, "2", ""},
+		{"list in a param", `for_each row in rows { concurrency = 2 ` + work + ` }`, "2", ""},
+		{"no limit", `for_each row in [1, 2, 3] { ` + work + ` }`, "", ""},
+		{"zero", `for_each row in [1, 2, 3] { concurrency = 0 ` + work + ` }`, "", "must be positive"},
+		{"only known at run time", `for_each row in manifest("in.csv") { concurrency = row.n ` + work + ` }`, "", "concurrency"},
+		{"timeout", `for_each row in manifest("in.csv") { timeout = 5s ` + work + ` }`, "", "timeout"},
+		{"timeout on a list", `for_each row in [1, 2] { timeout = 5s ` + work + ` }`, "", "timeout"},
+		{"misspelled", `for_each row in [1, 2] { concurency = 2 ` + work + ` }`, "", "concurency"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ir, diags := compileSource(t, "param rows: list = [1, 2, 3]\npipeline \"p\" { "+tc.loop+" }", Options{})
+			if tc.diag != "" {
+				if !strings.Contains(formatDiags(diags), tc.diag) || !eusocia.HasErrors(diags) {
+					t.Fatalf("want an error about %q, got:\n%s", tc.diag, formatDiags(diags))
+				}
+				return
+			}
+			if eusocia.HasErrors(diags) {
+				t.Fatalf("unexpected errors:\n%s", formatDiags(diags))
+			}
+			limit := ""
+			var walk func(r *eusocia.Region)
+			walk = func(r *eusocia.Region) {
+				if r.Controls.Concurrency != nil {
+					limit = fmt.Sprint(*r.Controls.Concurrency)
+					if r.Collection == nil {
+						t.Errorf("the limit is on %s, which has no items", r.ID)
+					}
+				}
+				for i := range r.Children {
+					walk(&r.Children[i])
+				}
+			}
+			walk(&ir.Root)
+			if limit != tc.limit {
+				t.Fatalf("limit %q, want %q", limit, tc.limit)
+			}
+		})
+	}
+}
+
+// The engine needs these before the first step runs. A value that it cannot
+// have by then, or a limit on a step with nothing to limit, was once dropped.
+func TestControlsThatCannotWorkAreRefused(t *testing.T) {
+	for _, tc := range []struct{ name, src, diag string }{
+		{"runtime concurrency", `parallel "q" { concurrency = n.stdout exec "a" { argv = ["true"] } }`, "concurrency"},
+		{"runtime timeout of a stage", `stage "q" { timeout = n.stdout exec "a" { argv = ["true"] } }`, "timeout"},
+		{"runtime budget of a stage", `stage "q" { budget = n.stdout exec "a" { argv = ["true"] } }`, "budget"},
+		{"runtime budget of a step", `exec "a" { budget = n.stdout argv = ["true"] }`, "budget"},
+		{"concurrency of a race", `race "q" { concurrency = 2 exec "a" { argv = ["true"] } }`, "concurrency"},
+		{"budget without a currency", `exec "a" { budget = 5 argv = ["true"] }`, "budget"},
+		{"timeout of a loop", `loop "q"(max = 2) { timeout = n.stdout exec "a" { argv = ["true"] } } until n.stdout == "2"`, "timeout"},
+		{"timeout of the wrong type", `stage "q" { timeout = 5 exec "a" { argv = ["true"] } }`, "timeout"},
+		{"concurrency from defaults", `defaults { concurrency = 2 } exec "a" { argv = ["true"] }`, ""},
+		{"concurrency of a step", `exec "a" { concurrency = 2 argv = ["true"] }`, "concurrency"},
+		{"static values", `stage "q" { concurrency = 2 timeout = 5s budget = $1.50 exec "a" { timeout = 1s argv = ["true"] } }`, ""},
+		{"runtime timeout of a step", `exec "a" { timeout = n.stdout argv = ["true"] }`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, diags := compileSource(t, `pipeline "p" { exec "n" { argv = ["echo", "2"] } `+tc.src+` }`, Options{})
+			if got := eusocia.HasErrors(diags); got != (tc.diag != "") || (got && !strings.Contains(formatDiags(diags), tc.diag)) {
+				t.Fatalf("want an error about %q, got:\n%s", tc.diag, formatDiags(diags))
+			}
+		})
+	}
+}
+
+// A setting may come from a parameter that has no value yet when the file is
+// only checked. That is no mistake in the file, but it must not pass unseen.
+func TestSettingsFromParametersWithoutAValue(t *testing.T) {
+	for _, src := range []string{
+		`parallel "q" { concurrency = n exec "a" { argv = ["true"] } }`,
+		`for_each x in ["a", "b"] { concurrency = n exec "a" { argv = [x] } }`,
+		`parallel "q" { concurrency = lim() exec "a" { argv = ["true"] } }`,
+	} {
+		src = `param n: int fn lim() -> int = n pipeline "p" { ` + src + ` }`
+		_, diags := compileSource(t, src, Options{})
+		if eusocia.HasErrors(diags) || !strings.Contains(formatDiags(diags), `parameter "n"`) {
+			t.Errorf("without a value: want a warning that names the parameter, got:\n%s", formatDiags(diags))
+		}
+		_, diags = compileSource(t, src, Options{Params: map[string]eusocia.Value{"n": {Kind: eusocia.ValueInt, Int: 2}}})
+		if len(diags) != 0 {
+			t.Errorf("with a value: got\n%s", formatDiags(diags))
+		}
+	}
+}
+
+// The plan makes a step wait for the step it names in its own item, block or
+// template, not for a step of the same name in another one.
+func TestNamesResolveFromTheInsideOut(t *testing.T) {
+	const two = `exec "two" { after one argv = ["echo", one.stdout] }`
+	for _, tc := range []struct {
+		name, src string
+		want      map[string]string
+	}{
+		{"items", `pipeline "p" { for_each x in ["a", "b"] { exec "one" { argv = ["true"] } ` + two + ` } }`,
+			map[string]string{"root.p.x[0].two": "root.p.x[0].one", "root.p.x[1].two": "root.p.x[1].one"}},
+		{"a block in an item", `pipeline "p" { for_each x in ["a", "b"] { exec "one" { argv = ["true"] } parallel "q" { ` + two + ` } } }`,
+			map[string]string{"root.p.x[0].q.two": "root.p.x[0].one", "root.p.x[1].q.two": "root.p.x[1].one"}},
+		{"a name used before it is defined", `pipeline "p" { for_each x in ["a", "b"] { ` + two + ` exec "one" { argv = ["true"] } } }`,
+			map[string]string{"root.p.x[0].two": "root.p.x[0].one", "root.p.x[1].two": "root.p.x[1].one"}},
+		{"a block before the step", `pipeline "p" { for_each x in ["a", "b"] { parallel "q" { ` + two + ` } exec "one" { argv = ["true"] } } }`,
+			map[string]string{"root.p.x[0].q.two": "root.p.x[0].one", "root.p.x[1].q.two": "root.p.x[1].one"}},
+		{"templates", `template t() { exec "one" { argv = ["true"] } ` + two + ` } pipeline "p" { t "f" {} t "g" {} }`,
+			map[string]string{"root.p.f.two": "root.p.f.one", "root.p.g.two": "root.p.g.one"}},
+		{"after the list", `pipeline "p" { for_each x in ["a", "b"] { exec "one" { argv = ["true"] } } ` + two + ` }`,
+			map[string]string{"root.p.two": "root.p.x[1].one"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ir, diags := compileSource(t, tc.src, Options{})
+			if eusocia.HasErrors(diags) {
+				t.Fatal(formatDiags(diags))
+			}
+			got := map[string][]string{}
+			var walk func(r eusocia.Region)
+			walk = func(r eusocia.Region) {
+				for _, e := range r.Edges {
+					got[e.To.Node] = append(got[e.To.Node], e.From.Node)
+				}
+				for _, c := range r.Children {
+					walk(c)
+				}
+			}
+			walk(ir.Root)
+			for to, from := range tc.want {
+				if !slices.Equal(got[to], []string{from, from}) { // after, and the value
+					t.Errorf("%s waits for %v, want %s", to, got[to], from)
+				}
+			}
+			if len(got) != len(tc.want) {
+				t.Errorf("edges: %v", got)
+			}
+		})
+	}
+}
+
+// Without this error the step would run at once, not after the step it means.
+func TestAfterAnUnknownStepIsRefused(t *testing.T) {
+	for _, src := range []string{
+		`pipeline "p" { exec "one" { argv = ["true"] } exec "two" { after oen argv = ["true"] } }`,
+		`pipeline "p" { exec "one" { argv = ["true"] } exec "two" { after = ["oen"] argv = ["true"] } }`,
+		`pipeline "p" { exec "one" { argv = ["true"] } parallel "q" { after oen exec "two" { argv = ["true"] } } }`,
+	} {
+		_, diags := compileSource(t, src, Options{})
+		if d, ok := findDiag(diags, "EUS1305"); !ok || !strings.Contains(d.Message, `"oen"`) || !strings.Contains(d.Message, `"one"`) {
+			t.Errorf("%s: want an error that suggests one, got:\n%s", src, formatDiags(diags))
+		}
+	}
+}
+
+// Where a dependency cannot hold, the compiler says so. The run would ignore it.
+func TestImpossibleDependenciesAreRefused(t *testing.T) {
+	for _, tc := range []struct{ name, src, diag string }{
+		{"a step in a later stage", `stage "a" { exec "x" { after y argv = ["true"] } } stage "b" { exec "y" { argv = ["true"] } }`, `"b"`},
+		{"a later stage", `stage "a" { after b exec "x" { argv = ["true"] } } stage "b" { exec "y" { argv = ["true"] } }`, "cycle"},
+		{"blocks that wait for each other", `parallel "q" { stage "a" { exec "x" { argv = ["true"] } exec "y" { after z argv = ["true"] } } stage "b" { exec "z" { after x argv = ["true"] } } }`, "cycle"},
+		{"its own block", `stage "a" { exec "x" { after a argv = ["true"] } }`, "inside"},
+		{"after at the top of a list", `exec "x" { argv = ["true"] } for_each i in ["1"] { after x exec "y" { argv = ["true"] } }`, "after"},
+		{"retry at the top of a list", `exec "x" { argv = ["true"] } for_each i in ["1"] { retry 2 exec "y" { argv = ["true"] } }`, "retry"},
+		{"after at the top of a list with a limit", `exec "x" { argv = ["true"] } for_each i in ["1"] { concurrency = 1 after x exec "y" { argv = ["true"] } }`, "after"},
+		{"retry of a template", `t "one" { retry 2 }`, "retry"},
+		{"an unknown setting of a template", `t "one" { budget = $1.00 }`, "budget"},
+		{"a name that means another step inside", `exec "one" { argv = ["true"] } let v = one.stdout stage "s" { exec "one" { argv = ["true"] } exec "two" { argv = ["echo", v] } }`, `"one"`},
+		{"an argument that means another step inside", `exec "x" { argv = ["true"] } u "use" { a = x.stdout }`, `"x"`},
+		{"another part of a race", `race "r" { exec "x" { argv = ["true"] } exec "y" { after x argv = ["true"] } }`, "start together"},
+		{"a stage in another part of a race", `race "r" { stage "a" { exec "x" { argv = ["true"] } } stage "b" { exec "y" { after x argv = ["true"] } } }`, "start together"},
+		{"an earlier stage", `stage "a" { exec "x" { argv = ["true"] } } stage "b" { exec "y" { after x argv = ["true"] } }`, ""},
+		{"a name used twice for one step", `exec "one" { argv = ["true"] } let v = one.stdout stage "s" { exec "two" { argv = ["echo", v, one.stdout] } }`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, diags := compileSource(t, `template t() { exec "e" { argv = ["true"] } } template u(a: string) { exec "x" { argv = ["echo", a] } }
+				pipeline "p" { `+tc.src+` }`, Options{})
+			if got := eusocia.HasErrors(diags); got != (tc.diag != "") || (got && !strings.Contains(formatDiags(diags), tc.diag)) {
+				t.Fatalf("want an error about %q, got:\n%s", tc.diag, formatDiags(diags))
+			}
+		})
+	}
+}
+
+// A value that can never be there is worth a warning, and one from the round
+// before is not. Neither orders anything, so neither belongs in the plan.
+func TestValuesThatDoNotOrderAnything(t *testing.T) {
+	const stages = `stage "a" { exec "x" { argv = ["echo", y.stdout] } } stage "b" { exec "y" { argv = ["echo", x.stdout] } }`
+	for _, tc := range []struct {
+		name, src string
+		warns     bool
+	}{
+		{"a later stage", stages, true},
+		{"the round before", `loop "l"(max = 2) { ` + stages + ` } until false`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ir, diags := compileSource(t, `pipeline "p" { `+tc.src+` }`, Options{})
+			_, warned := findDiag(diags, "EUS1302")
+			if eusocia.HasErrors(diags) || warned != tc.warns {
+				t.Fatalf("warning: %v, want %v, and no errors, got:\n%s", warned, tc.warns, formatDiags(diags))
+			}
+			var walk func(r eusocia.Region)
+			walk = func(r eusocia.Region) {
+				for _, e := range r.Edges {
+					if strings.HasSuffix(e.From.Node, ".y") {
+						t.Errorf("%s waits for %s", e.To.Node, e.From.Node)
+					}
+				}
+				for _, c := range r.Children {
+					walk(c)
+				}
+			}
+			walk(ir.Root)
+		})
+	}
+}
+
+// A list inside another one has no edge from it: it runs in it anyway.
+func TestAListInAListHasNoEdge(t *testing.T) {
+	ir, _ := compileSource(t, `pipeline "p" { for_each a in group_by(manifest("x.csv"), "k") { for_each b in batches(a.rows, 2) { exec "w" { argv = ["true"] } } } }`, Options{})
+	if edges := ir.Root.Children[0].Children[0].Edges; len(edges) > 0 {
+		t.Fatalf("edges = %+v, want none", edges)
 	}
 }

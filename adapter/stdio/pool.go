@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/stepenv"
 )
 
 const maxIdleSessionsPerKey = 4
@@ -263,7 +264,7 @@ func startPreparedSession(
 ) (*preparedSession, error) {
 	cmd := exec.Command(command, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(stepenv.Inherited(), env...)
 	cmd.Stderr = stderr
 
 	stdin, err := cmd.StdinPipe()

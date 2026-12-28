@@ -529,7 +529,8 @@ func addExecAttrs(b *eusocia.KindBuilder) *eusocia.KindBuilder {
 		Optional("timeout", durationType(), nil, "generic timeout control").
 		Optional("retry", intType(), nil, "generic retry control: additional attempts").
 		Optional("cache", boolType(), nil, "generic cache control").
-		Optional("budget", moneyType(), nil, "generic budget control")
+		Optional("budget", moneyType(), nil, "generic budget control").
+		Optional("on_interrupt", stringType(), nil, "what a resume does with a step that a crash cut off: rerun (default), ask for approval, or fail")
 }
 
 // addProcessPorts adds the standard process ports.

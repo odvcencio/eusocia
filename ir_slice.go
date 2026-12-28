@@ -2,6 +2,7 @@ package eusocia
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -75,7 +76,9 @@ func SelectSubgraph(ir *IR, opts SelectOptions) (*IR, error) {
 		cloned.Inputs = make([]Parameter, len(ir.Inputs))
 		for i, p := range ir.Inputs { cloned.Inputs[i] = cloneSemanticParameter(p); cloned.Inputs[i].Origin = p.Origin }
 	}
-	prunedRoot, nonEmpty := pruneRegion(ir.Root, keep)
+	idx.keep = keep
+	idx.markBlocks(&ir.Root)
+	prunedRoot, nonEmpty := idx.pruneRegion(ir.Root)
 	if !nonEmpty {
 		return nil, fmt.Errorf("eusocia: select subgraph: selection produced empty IR")
 	}
@@ -88,6 +91,9 @@ type subgraphIndex struct {
 	idsByLabel map[string][]string
 	up         map[string][]string // node -> direct upstream deps
 	down       map[string][]string // node -> direct downstream dependents
+
+	keep   map[string]bool // the selected nodes
+	blocks map[string]bool // region ID -> whether it holds a selected node
 }
 
 func indexIR(root *Region) *subgraphIndex {
@@ -180,7 +186,7 @@ func (idx *subgraphIndex) collectDeps(r *Region) []string {
 	}
 	allInSubtree := make([]string, 0, len(r.Nodes))
 
-	for _, e := range r.Edges {
+	for _, e := range slices.Concat(r.Edges, r.Reads) {
 		to := idx.resolveTokenToID(e.To.Node)
 		idx.addEdge(idx.resolveTokenToID(e.From.Node), to)
 		idx.collectExprDeps(e.Guard, to)
@@ -275,7 +281,64 @@ func bfsNodes(seeds []string, adj map[string][]string) map[string]bool {
 	return visited
 }
 
-func pruneRegion(r Region, keep map[string]bool) (Region, bool) {
+// markBlocks notes which regions stay, and reports whether r does.
+func (idx *subgraphIndex) markBlocks(r *Region) bool {
+	if idx.blocks == nil {
+		idx.blocks = make(map[string]bool)
+	}
+	stays := slices.ContainsFunc(r.Nodes, func(n Node) bool { return idx.keep[n.ID] })
+	for i := range r.Children {
+		stays = idx.markBlocks(&r.Children[i]) || stays
+	}
+	idx.blocks[r.ID] = stays
+	return stays
+}
+
+// gone reports whether the node or region at an end of an edge is left out.
+func (idx *subgraphIndex) gone(ref string) bool {
+	if id := idx.resolveTokenToID(ref); id != "" {
+		return !idx.keep[id]
+	}
+	stays, isBlock := idx.blocks[ref]
+	return isBlock && !stays
+}
+
+// pruneEdges leaves out the edges and reads of r that lost an end. A value that
+// came from a step that is left out stays a read, so that no other step of the
+// same name takes its place.
+func (idx *subgraphIndex) pruneEdges(r *Region) {
+	edges, reads := r.Edges, r.Reads
+	r.Edges, r.Reads = make([]Edge, 0, len(edges)), nil
+	lost := make(map[string]bool)
+	isValue := func(e Edge) bool { return e.Kind == EdgeData || e.Kind == EdgeMention }
+	for _, e := range edges {
+		switch {
+		case idx.gone(e.To.Node):
+		case !idx.gone(e.From.Node):
+			r.Edges = append(r.Edges, cloneEdge(e))
+		case isValue(e):
+			lost[e.To.Node] = true
+		}
+	}
+	read := make(map[[2]Endpoint]bool)
+	add := func(e Edge) {
+		if ends := [2]Endpoint{e.From, e.To}; !idx.gone(e.To.Node) && !read[ends] {
+			read[ends] = true
+			r.Reads = append(r.Reads, cloneEdge(e))
+		}
+	}
+	for _, e := range reads {
+		add(e)
+	}
+	// The first of several steps counts, so all of them are needed in order.
+	for _, e := range edges {
+		if lost[e.To.Node] && isValue(e) {
+			add(e)
+		}
+	}
+}
+
+func (idx *subgraphIndex) pruneRegion(r Region) (Region, bool) {
 	// Clone region-owned mutable data while traversing only retained descendants.
 	r.Controls = cloneSemanticControls(r.Controls)
 	r.Collection = cloneSemanticExprPtr(r.Collection)
@@ -290,7 +353,7 @@ func pruneRegion(r Region, keep map[string]bool) (Region, bool) {
 	for i, o := range exports { r.Exports[i] = cloneSemanticOutput(o) }
 	keptNodes := make([]Node, 0, len(r.Nodes))
 	for _, n := range r.Nodes {
-		if keep[n.ID] {
+		if idx.keep[n.ID] {
 			cloned := cloneSemanticNode(n)
 			cloned.Origin = n.Origin
 			keptNodes = append(keptNodes, cloned)
@@ -300,27 +363,16 @@ func pruneRegion(r Region, keep map[string]bool) (Region, bool) {
 
 	keptChildren := make([]Region, 0, len(r.Children))
 	for _, ch := range r.Children {
-		if prunedChild, ok := pruneRegion(ch, keep); ok {
+		if prunedChild, ok := idx.pruneRegion(ch); ok {
 			keptChildren = append(keptChildren, prunedChild)
 		}
 	}
 	r.Children = keptChildren
-
-	// Collect all kept node IDs/labels within this subtree for edge/export filtering.
-	localKept := make(map[string]bool)
-	markSubtreeNodes(&r, localKept)
-
-	keptEdges := make([]Edge, 0, len(r.Edges))
-	for _, e := range r.Edges {
-		if localKept[e.From.Node] && localKept[e.To.Node] {
-			cloned := cloneSemanticEdge(e)
-			cloned.Origin = e.Origin
-			keptEdges = append(keptEdges, cloned)
-		}
-	}
-	r.Edges = keptEdges
+	idx.pruneEdges(&r)
 
 	if len(r.Exports) > 0 {
+		localKept := make(map[string]bool)
+		markSubtreeNodes(&r, localKept)
 		keptExports := make([]Output, 0, len(r.Exports))
 		for _, exp := range r.Exports {
 			if exp.Value == nil || !exprReferencesMissingNode(exp.Value, localKept) {
@@ -408,6 +460,12 @@ func cloneFullIR(ir *IR) IR {
 	return out
 }
 
+func cloneEdge(e Edge) Edge {
+	out := cloneSemanticEdge(e)
+	out.Origin = e.Origin
+	return out
+}
+
 func cloneFullRegion(r Region) Region {
 	out := Region{
 		ID:         r.ID,
@@ -431,9 +489,11 @@ func cloneFullRegion(r Region) Region {
 	if len(r.Edges) > 0 {
 		out.Edges = make([]Edge, len(r.Edges))
 		for i, e := range r.Edges {
-			out.Edges[i] = cloneSemanticEdge(e)
-			out.Edges[i].Origin = e.Origin
+			out.Edges[i] = cloneEdge(e)
 		}
+	}
+	for _, e := range r.Reads {
+		out.Reads = append(out.Reads, cloneEdge(e))
 	}
 	if len(r.Children) > 0 {
 		out.Children = make([]Region, len(r.Children))

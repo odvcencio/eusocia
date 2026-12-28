@@ -73,6 +73,8 @@ pipeline "fast" {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A run that is still writing would make removing the directory fail.
+	t.Cleanup(srv.center.Wait)
 	return srv, dir
 }
 

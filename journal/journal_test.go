@@ -468,28 +468,27 @@ func TestStoreTornTailTruncationDoesNotGlueNextAppend(t *testing.T) {
 			if state.TotalCostMicros != 100 {
 				t.Fatalf("TotalCostMicros after torn tail = %d, want 100", state.TotalCostMicros)
 			}
+			// Opening must not change the file: another process may still be
+			// writing those bytes.
 			infoAfter, err := os.Stat(jpath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if infoAfter.Size() != infoBefore.Size() {
-				t.Fatalf("OpenRun journal size = %d, want truncated to %d", infoAfter.Size(), infoBefore.Size())
+			if want := infoBefore.Size() + int64(len(tc.torn)); infoAfter.Size() != want {
+				t.Fatalf("journal size after OpenRun = %d, want it unchanged at %d", infoAfter.Size(), want)
+			}
+
+			// The next append via the returned handle must land on its own
+			// clean line, not glue onto the torn bytes.
+			if err := rl2.RecordNodeCompleted("test", "ok", outputs, eusocia.StepDiagnostic{NodeID: "test", Kind: "shell", Status: "ok"}, 50); err != nil {
+				t.Fatalf("RecordNodeCompleted after torn tail: %v", err)
 			}
 			raw, err := os.ReadFile(jpath)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if strings.Contains(string(raw), `"seq":99`) {
-				t.Fatalf("torn tail still present after OpenRun: %q", string(raw))
-			}
-			if !strings.HasSuffix(string(raw), "\n") {
-				t.Fatalf("truncated journal does not end with newline: %q", string(raw))
-			}
-
-			// The next append via the returned handle must land on its own
-			// clean line, not glue onto the torn bytes.
-			if err := rl2.RecordNodeCompleted("test", "ok", outputs, eusocia.StepDiagnostic{NodeID: "test", Kind: "shell", Status: "ok"}, 50); err != nil {
-				t.Fatalf("RecordNodeCompleted after truncation: %v", err)
+				t.Fatalf("append kept the torn tail: %q", string(raw))
 			}
 			events, err := st.ReadEvents("run-torn-1")
 			if err != nil {

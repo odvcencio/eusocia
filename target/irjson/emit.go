@@ -55,6 +55,8 @@ func (*IRTarget) Capabilities() eusocia.Capabilities {
 		CostAccounting:    true,
 		StructuredArgv:    true,
 		RunTelemetry:      true,
+		RetryFallback:     true,
+		InterruptPolicy:   true,
 	}
 }
 

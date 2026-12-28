@@ -34,9 +34,9 @@ func (LocalTarget) ID() string {
 }
 
 // Capabilities reports what the local executor honestly supports. The
-// executor runs regions as topological waves (stage barriers, parallel
-// and race concurrency, bounded scatter/matrix expansion and bounded
-// loops), honours structured argv, retry with backoff, node-scoped
+// executor starts every step as soon as its own dependencies are done
+// (stage barriers, parallel and race concurrency, bounded scatter/matrix
+// expansion and bounded loops), honours structured argv, retry with backoff, node-scoped
 // secret/env resolution, typed process outputs and run telemetry via
 // the history store. It does not provide human approval, entity-claim
 // enforcement, or an isolated workspace.
@@ -56,6 +56,8 @@ func (LocalTarget) Capabilities() eusocia.Capabilities {
 		CostAccounting:    true,
 		StructuredArgv:    true,
 		RunTelemetry:      true,
+		RetryFallback:     false,
+		InterruptPolicy:   true,
 	}
 }
 
@@ -179,6 +181,12 @@ type NodeRequest struct {
 	NodeOutputs  map[string]map[string]eusocia.Value
 	Env          []string
 	Runtime      eusocia.Runtime
+
+	// InstanceID is the node ID plus the item, round or retry it runs for.
+	InstanceID string
+	// IdempotencyKey stays the same when this step is retried or run again
+	// after a crash. Pass it to services that can recognize repeated work.
+	IdempotencyKey string
 }
 
 // NodeResponse is the result returned by a NodeHandler. An empty Status
@@ -243,9 +251,16 @@ type LocalOptions struct {
 	RunID string
 	// ResumeRunID resumes an existing durable execution from its journal without re-running completed nodes.
 	ResumeRunID string
+	// Unattended marks a resume that no person asked for, such as recovery
+	// after a timer or a crash. Plain pauses then keep waiting for a person.
+	Unattended bool
 	// AllowPlanPatch permits resuming with an updated IR SemanticPlanHash while
 	// still replaying already-completed nodes verbatim.
 	AllowPlanPatch bool
+	// MaxParallel limits how many steps of a run execute at once. Zero means
+	// twice the number of CPUs, and at least 16, because many steps mostly wait
+	// for something else.
+	MaxParallel int
 	// Now optionally supplies the wall-clock time used for durable timers. Defaults to time.Now.
 	Now func() time.Time
 	// OnEvent, when set, receives events streamed by BYO adapters.
@@ -314,11 +329,17 @@ func mergeLocalOptions(opts []LocalOptions) LocalOptions {
 		if o.RunsDir != "" {
 			out.RunsDir = o.RunsDir
 		}
+		if o.MaxParallel != 0 {
+			out.MaxParallel = o.MaxParallel
+		}
 		if o.RunID != "" {
 			out.RunID = o.RunID
 		}
 		if o.ResumeRunID != "" {
 			out.ResumeRunID = o.ResumeRunID
+		}
+		if o.Unattended {
+			out.Unattended = true
 		}
 		if o.AllowPlanPatch {
 			out.AllowPlanPatch = true

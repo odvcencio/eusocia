@@ -58,6 +58,7 @@ type Run struct {
 	Revision    string            `json:"revision"`
 	Resumes     int               `json:"resumes"`
 	Node        string            `json:"node"`
+	Live        bool              `json:"live,omitempty"`
 	Wait        string            `json:"wait,omitempty"`
 	WaitUntil   string            `json:"wait_until,omitempty"`
 	Decision    string            `json:"decision,omitempty"`
@@ -310,6 +311,9 @@ func (e Environment) Actions(r Run) []string {
 		}
 		if r.Wait == "signal" && r.Decision == "" {
 			return []string{"signal"}
+		}
+		if r.Live {
+			return nil
 		}
 	case "domain_failed", "infra_error":
 		if r.Decision == "rejected" {

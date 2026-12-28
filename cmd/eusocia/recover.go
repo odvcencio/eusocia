@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,6 +41,7 @@ func cmdRecover(args []string, stdout, stderr io.Writer) int {
 		{name: "resume"},
 		{name: "allow-sunset", aliases: []string{"allow_sunset"}},
 		{name: "format", hasValue: true},
+		maxParallelSpec,
 	})
 	if err != nil {
 		return usageError(stderr, "recover", err)
@@ -54,6 +54,11 @@ func cmdRecover(args []string, stdout, stderr io.Writer) int {
 		return usageError(stderr, "recover", fmt.Errorf("unexpected argument %q", pf.positionals[0]))
 	}
 	format, err := validateFormat("recover", pf.get("format"), "text", "text", "json")
+	if err != nil {
+		return usageError(stderr, "recover", err)
+	}
+
+	maxParallel, err := maxParallelFlag(pf)
 	if err != nil {
 		return usageError(stderr, "recover", err)
 	}
@@ -90,10 +95,14 @@ func cmdRecover(args []string, stdout, stderr io.Writer) int {
 		Runs:       make([]recoverEntry, 0, len(filtered)),
 	}
 
+	ctx, stop := engineContext()
+	defer stop()
 	for _, c := range filtered {
 		entry := recoverEntry{Candidate: c}
-		if doResume {
-			receipt, diags, _, rerr := resumeStoredRun(context.Background(), resumeRunRequest{
+		if doResume && ctx.Err() == nil {
+			receipt, diags, _, rerr := resumeStoredRun(ctx, resumeRunRequest{
+				Unattended:          true,
+				MaxParallel:         maxParallel,
 				RunID:               c.RunID,
 				WorkDir:             workDir,
 				RunsDir:             runsDir,

@@ -240,6 +240,8 @@ func TestIRTargetIdentityAndCapabilities(t *testing.T) {
 		CostAccounting:    true,
 		StructuredArgv:    true,
 		RunTelemetry:      true,
+		RetryFallback:     true,
+		InterruptPolicy:   true,
 	}
 	if got := target.Capabilities(); got != want {
 		t.Fatalf("Capabilities() = %+v, want %+v", got, want)

@@ -177,7 +177,7 @@ func (Target) Lower(ir *eusocia.IR, opts eusocia.LowerOptions) (eusocia.Plan, []
 	var collectEdges func(r *eusocia.Region)
 	collectEdges = func(r *eusocia.Region) {
 		for _, e := range r.Edges {
-			if e.To.Node == "" || e.From.Node == "" {
+			if e.To.Node == "" || e.From.Node == "" || e.Kind == eusocia.EdgeMention {
 				continue
 			}
 			m := depsByTarget[e.To.Node]

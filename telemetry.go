@@ -90,6 +90,7 @@ type EnvironmentSnapshot struct {
 // StepDiagnostic is the recorded outcome of a single step attempt.
 type StepDiagnostic struct {
 	NodeID          string   `json:"node_id"`
+	InstanceID      string   `json:"instance_id,omitempty"` // set when the node runs once per item, round or region retry
 	Kind            string   `json:"kind"`
 	RegionID        string   `json:"region_id,omitempty"`
 	Model           string   `json:"model,omitempty"`

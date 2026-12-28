@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +33,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		{name: "ui"},
 		{name: "ui-port", aliases: []string{"ui_port"}, hasValue: true},
 		{name: "redact-labels", aliases: []string{"redact_labels"}},
+		maxParallelSpec,
 	})
 	if err != nil {
 		return usageError(stderr, "serve", err)
@@ -48,8 +47,8 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usageError(stderr, "serve", err)
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
+	ctx, stop := engineContext()
+	defer stop()
 	srv, err := serve.New(ctx, opts)
 	if err != nil {
 		return failError(stderr, "serve", err)
@@ -57,7 +56,10 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	if opts.WebhookAddr != "" {
 		_, _ = fmt.Fprintf(stdout, "Eusocia webhooks (HMAC)    http://%s\n", opts.WebhookAddr)
 	}
-	if err := srv.Run(ctx, stdout); err != nil {
+	err = srv.Run(ctx, stdout)
+	stop()
+	srv.ControlCenter().Wait()
+	if err != nil {
 		return failError(stderr, "serve", err)
 	}
 	return exitOK
@@ -92,6 +94,10 @@ func buildServeOptions(pf parsedFlags) (serve.Options, error) {
 		}
 		uiPort = p
 	}
+	maxParallel, err := maxParallelFlag(pf)
+	if err != nil {
+		return serve.Options{}, err
+	}
 	watches, err := parseWatchFlags(pf.getAll("watch"))
 	if err != nil {
 		return serve.Options{}, err
@@ -112,7 +118,7 @@ func buildServeOptions(pf parsedFlags) (serve.Options, error) {
 		HistoryDir:            pf.get("history-dir"),
 		HistoryBackend:        pf.get("backend"),
 		AdapterSchemas:        pf.getAll("adapter-schema"),
-		LocalOpts:             local.LocalOptions{HistoryBackend: pf.get("backend"), RunsDir: pf.get("runs-dir"), LockfilePath: pf.get("lockfile"), RemoteCacheURL: remoteURL, RemoteCacheToken: remoteToken, RemoteCacheReadOnly: remoteRO},
+		LocalOpts:             local.LocalOptions{HistoryBackend: pf.get("backend"), RunsDir: pf.get("runs-dir"), LockfilePath: pf.get("lockfile"), RemoteCacheURL: remoteURL, RemoteCacheToken: remoteToken, RemoteCacheReadOnly: remoteRO, MaxParallel: maxParallel},
 		Visibility:            runui.Visibility{HideLabels: pf.boolean("redact-labels")},
 		WebhookAddr:           webhookAddr,
 		WebhookSecret:         secret,
