@@ -6,6 +6,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/odvcencio/eusocia/internal/kudamoney"
 )
 
 // TypeKind identifies the kind of a Type.
@@ -89,56 +92,26 @@ func ParseMoneyUSD(input string) (Money, error) {
 	if s == "" {
 		return Money{}, fmt.Errorf("eusocia: parse money USD %q: empty amount", input)
 	}
-	if strings.Count(s, ".") > 1 {
+	parsed := kudamoney.PureGoParseMicros(s, negative, kudamoney.Syntax_Amount)
+	switch parsed.Status {
+	case kudamoney.Status_OK:
+		return Money{Micros: parsed.Micros, Currency: "USD"}, nil
+	case kudamoney.Status_MultiplePoints:
 		return Money{}, fmt.Errorf("eusocia: parse money USD %q: multiple decimal points", input)
-	}
-
-	intPart, fracPart, _ := strings.Cut(s, ".")
-	if intPart == "" && fracPart == "" {
+	case kudamoney.Status_MissingDigits:
 		return Money{}, fmt.Errorf("eusocia: parse money USD %q: missing digits", input)
-	}
-	for _, r := range intPart {
-		if r < '0' || r > '9' {
-			return Money{}, fmt.Errorf("eusocia: parse money USD %q: invalid character %q", input, r)
-		}
-	}
-	for _, r := range fracPart {
-		if r < '0' || r > '9' {
-			return Money{}, fmt.Errorf("eusocia: parse money USD %q: invalid character %q", input, r)
-		}
-	}
-	if len(fracPart) > 6 {
+	case kudamoney.Status_InvalidCharacter:
+		r, _ := utf8.DecodeRuneInString(s[parsed.Offset:])
+		return Money{}, fmt.Errorf("eusocia: parse money USD %q: invalid character %q", input, r)
+	case kudamoney.Status_ExcessPrecision:
 		return Money{}, fmt.Errorf("eusocia: parse money USD %q: more than six fractional digits cannot be represented exactly in micro-USD", input)
-	}
-	if intPart == "" {
-		intPart = "0"
-	}
-
-	dollars, err := strconv.ParseInt(intPart, 10, 64)
-	if err != nil {
+	case kudamoney.Status_IntegerOverflow:
+		// Preserve the wrapped error clients receive for an oversized whole part.
+		err := &strconv.NumError{Func: "ParseInt", Num: s[:parsed.Offset], Err: strconv.ErrRange}
 		return Money{}, fmt.Errorf("eusocia: parse money USD %q: %w", input, err)
-	}
-	const microsPerDollar = 1_000_000
-	if dollars > (int64(^uint64(0)>>1))/microsPerDollar {
+	default:
 		return Money{}, fmt.Errorf("eusocia: parse money USD %q: amount out of range", input)
 	}
-
-	micros := dollars * microsPerDollar
-	if fracPart != "" {
-		padded := fracPart + strings.Repeat("0", 6-len(fracPart))
-		frac, err := strconv.ParseInt(padded, 10, 64)
-		if err != nil {
-			return Money{}, fmt.Errorf("eusocia: parse money USD %q: %w", input, err)
-		}
-		if frac > (int64(^uint64(0)>>1))-micros {
-			return Money{}, fmt.Errorf("eusocia: parse money USD %q: amount out of range", input)
-		}
-		micros += frac
-	}
-	if negative {
-		micros = -micros
-	}
-	return Money{Micros: micros, Currency: "USD"}, nil
 }
 
 // String renders Money in exact decimal form, e.g. "$0.50". The fractional

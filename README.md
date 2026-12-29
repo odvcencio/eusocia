@@ -101,6 +101,10 @@ Anyone with the session URL can run the selected workflow and decide its approva
 
 Open **WebMCP** to inspect the session's `webmcp.json` manifest. Supporting browsers can register the tools directly. A client can also send JSON-RPC to `mcp` relative to the same session URL with `Content-Type: application/json`.
 
+The manifest includes argument examples, required result fields and write
+preconditions for your role. Replace placeholders with fields from a live
+read. Keep the manifest private because its endpoint includes the session path.
+
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_workflow","arguments":{"environment":"local"}}}
 ```
@@ -137,6 +141,16 @@ Jobs run with your user permissions in the installation directory, using the ins
 
 Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotreesitter's `LoadLanguage` and pass the language and query to `NewHighlighter`. In Go, `compile.GrammarBlob()` and `grammar.Highlights()` provide the same pair. After changing the grammar, regenerate the embedded blob and [EBNF](grammar/eusocia.ebnf) with `go run ./cmd/eusocia-gen`. The grammar tests check for conflicts and stale output.
 
+### Native Kuda parser
+
+Run `scripts/build-kuda.sh` to build `dist/eusocia-kuda` from the checked-in grammar. The build uses Kuda’s `cmd/kuda-grammar` converter and needs no Go toolchain. Set `KUDA_ROOT` to your Kuda checkout (default `../kuda`) and `KUDA` to the compiler executable if it is outside your path and the checkout’s `dist` directory.
+
+```sh
+dist/eusocia-kuda parse --format json examples/pipeline.eus
+```
+
+Use `--format sexpr` for a syntax tree or `--format units` for exact unit values. Parsing does not execute the recipe.
+
 ## Stop, crash and resume
 
 A run survives its engine. If you press Ctrl-C, restart the service, or lose the process to `kill -9` or a power cut, continue the run where it was:
@@ -149,9 +163,26 @@ eusocia resume <run-id>
 
 Finished steps are not run again, including each item of a `for_each` and each round of a `loop`. A step that was cut off runs again by default. Use [`on_interrupt`](docs/language.md#interrupted-steps) when that is not safe. `eusocia stop <run-id>` ends a run for good.
 
-A resume needs the same secrets in its environment as the first run.
+Resume as the same user with the original secrets. Linux and macOS check
+for surviving workers before retrying an interrupted step. On macOS, keep
+`~/Library/Caches/eusocia/workers` intact until the run ends. A retry
+can repeat an external write, so pass `EUSOCIA_IDEMPOTENCY_KEY` to services
+that accept one.
 
 Only one engine can work on a run at a time. A second `resume` is refused while the first is active.
+
+Use `eusocia status --follow <run-id>` to watch the run from a second
+terminal. Ctrl-C stops the watcher and leaves the run alone. Add
+`--format json` for one compact JSON summary per observed change. Use
+`status --events` separately when you need the full event history.
+
+Inside Rex, `run`, `resume` and the watcher send OSC 7501 status to terminal
+stderr when `REX_BLOCK` is set. The watcher reports pending approvals as
+permission requests. It omits commands, reasons and signal payloads.
+`status --format osc` explicitly writes the terminal protocol to stdout.
+
+Run `eusocia guide recovery` or `eusocia guide adapters` for instructions
+and examples bundled with your installed version.
 
 ## Five Invariants
 

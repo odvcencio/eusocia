@@ -1,0 +1,14 @@
+[package]
+name = "kudac"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+kudamoney = { path = "kudamoney" }
+kudaunits = { path = "kudaunits" }
+
+[capabilities]
+allow = ["/fs:ro", "/io/stdout:wo", "/io/stderr:wo"]
+
+[targets]
+enabled = ["c23"]

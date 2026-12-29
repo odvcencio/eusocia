@@ -248,7 +248,11 @@ exec "charge" {
 
 Each step also gets the environment variable `EUSOCIA_IDEMPOTENCY_KEY`, and adapters get `idempotency_key`. The key stays the same when the step is retried or resumed. It differs for every run, item of a `for_each`, round of a `loop`, and retry of an enclosing region. Pass it to services that accept idempotency keys, and rerunning becomes safe.
 
-On Linux, a resume first stops processes of the interrupted step that are still running. On other systems it cannot find them, so an old process may overlap with its replacement after a hard kill of the engine. Ctrl-C and SIGTERM stop the steps on every system.
+On Linux and macOS, `resume` checks for workers from the interrupted step before retrying it. A `stop` after an engine crash uses the same check. Processes left behind by completed steps can keep running.
+
+Linux matches the step's origin in the process environment. On macOS, workers inherit a locked file under the current user's `~/Library/Caches/eusocia/workers`. Recovery uses `/usr/sbin/lsof` to find the workers that hold it. Resume as the same user and keep these files while a run is active. If a lock remains held and recovery cannot identify or stop the worker, resume returns an error.
+
+An old process can overlap with a retry if it discarded its origin or closed the inherited file, if the macOS run predates this tracking, or if the platform lacks process recovery. Stopping a worker cannot undo an external write. Use the step's idempotency key or `on_interrupt = "ask"` for work that must not repeat.
 
 ## Approvals and signals in loops
 
@@ -391,3 +395,37 @@ Follow these steps to try an out-of-process adapter.
 For Go integrations, package `compile` provides `compile.Source(filename string, src []byte, opts Options) (*eusocia.IR, []eusocia.Diagnostic, error)`. `compile.Options` accepts `Dialects []eusocia.Dialect` and `AdapterSchemas []string`, as well as target, parameter, and compilation settings. Adapter schema paths are loaded as manifests and registered as dialects. `compile.Source` compiles to IR without executing adapters.
 
 A Go dialect can provide a `eusocia.Schema`, whose `Types` and `Kinds` maps describe named types and kinds. `eusocia.KindSpec` describes a kind's attributes, children, ports, effects, and supported controls. `eusocia.NewKind(name)` starts a fluent kind builder, with the supplied name used as the schema key. Adapter manifests provide another extension mechanism for out-of-process implementations, with kind attributes, ports, and capabilities declared in `adapter.schema.json`.
+
+### Declared effects, caching and retries
+
+An adapter that publishes a result can declare `"effects": ["external.write", "idempotent"]` on its kind in `adapter.schema.json`. Declare `idempotent` only when repeating the step with the same key is safe. For example, a service can record the adapter's `idempotency_key` and ignore a second request with that key. A Go dialect supplies the same names through `KindSpec.Effects`.
+
+The table shows which controls the effects allow. A step still needs an explicit cache or retry setting. `eusocia explain` shows the rules for each step with declared effects in text and in the JSON field `effect_policies`.
+
+| Declared effects | Local cache | Step retry | Enclosing retry |
+| --- | --- | --- | --- |
+| `pure`, `execute`, or no declaration | Allowed | Allowed | Allowed |
+| `clock`, `random`, `filesystem.read`, `network.read`, `external.read` | Bypass | Allowed | Allowed |
+| `network`, `network.write`, `filesystem.write`, `external.write`, `write` | Bypass | Requires `idempotent` | Rejected |
+| `approve`, `pause`, `subscribe`, or an unknown effect | Bypass | Rejected | Rejected |
+
+The most restrictive rule applies. Adding `pure` never overrides another effect. `idempotent` permits a step retry for a known write and always bypasses the cache. Retrying a region gives its steps new keys, so a service can treat a repeated write as a new request. The compiler warns when effects prevent local caching (`EUS1505`) and rejects unsafe retries (`EUS1506`). [Interruption handling](#interrupted-steps) is separate.
+
+The engine trusts these declarations. It does not inspect shell commands or restrict their access to the network or filesystem. For opaque commands and legacy kinds, enable caching only when the declared inputs cover everything the step reads and reuse can safely skip execution.
+
+The local cache checks an adapter's executable against its pin before reuse. Its key includes the ordered lockfile arguments, the compiled kind schema, evaluated configuration, explicit step environment, platform, inputs, direct dependency outputs and piped data. A fixed user key cannot override those inputs. Steps with secret references, unpinned in-process handlers, and adapters missing a compiled schema digest bypass this cache. Pass secrets through the secret mechanism, never through lockfile arguments.
+
+### Check fixture coverage without running a pipeline
+
+Run `eusocia explain --fixtures fixtures.json demo.eus` to check which steps have a test double described in a fixture file. For example, this file covers a shell step and an adapter that declares `external.write`.
+
+```json
+[
+  {"node_id":"root.demo.build","effects":["execute"],"status":"ok","outputs":["stdout"]},
+  {"node_id":"root.demo.send","effects":["external.write"],"status":"domain_failed"}
+]
+```
+
+Use the full step IDs shown by `eusocia explain`. Give each selected step one entry, including steps inside loops and conditional branches. List its declared effects in any order, using `[]` when the kind declares none. The status must be `ok`, `domain_failed` or `infra_error`. The optional `outputs` array lists declared output names only. The JSON file can be up to 1 MiB.
+
+The preview checks metadata. It never runs steps, evaluates branches, checks output values or accesses the action cache. With `--format json`, read `fixture_preview.steps` and the count in `fixture_preview.missing`. Missing entries appear with status `missing` and cause exit code 1. Invalid entries also fail. A declared failure status is a test case and counts toward coverage.

@@ -1,11 +1,53 @@
 package runui
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestStreamWatermarkAndReconnect(t *testing.T) {
+	h := NewEventHub(2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveStream(w, r, h)
+	}))
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 3 * time.Second
+	for _, seq := range []int{1, 3} {
+		h.Publish("run.updated", "a", "r", "waiting")
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Last-Event-ID", "999")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(resp.Body)
+		read := func(want string) {
+			t.Helper()
+			got, err := reader.ReadString('\n')
+			if err != nil || got != want+"\n" {
+				t.Fatalf("stream line %q, %v, want %q", got, err, want)
+			}
+		}
+		read(fmt.Sprintf("id: %d", seq))
+		read("event: ready")
+		read(fmt.Sprintf(`data: {"status":"ok","seq":%d}`, seq))
+		read("")
+		h.Publish("run.updated", "a", "r", "running")
+		read(fmt.Sprintf("id: %d", seq+1))
+		read("event: update")
+		resp.Body.Close()
+	}
+}
 
 func TestEventHubSubscribePublishUnsubscribe(t *testing.T) {
 	h := NewEventHub(1)
@@ -75,6 +117,26 @@ func TestEventHubSlowSubscriberDoesNotBlockPublish(t *testing.T) {
 	}
 	if len(ch) != cap(ch) {
 		t.Fatalf("slow subscriber buffer should be full: len=%d cap=%d", len(ch), cap(ch))
+	}
+	if h.SubscriberCount() != 0 {
+		t.Fatal("overflow must detach the subscriber so it knows to resynchronize")
+	}
+	for seq := 1; seq <= streamBufferSize; seq++ {
+		if ev := <-ch; ev.Seq != uint64(seq) {
+			t.Fatalf("sequence gap: got %d, want %d", ev.Seq, seq)
+		}
+	}
+	if _, ok := <-ch; ok {
+		t.Fatal("overflowed stream still open")
+	}
+	fresh, seq, stop, err := h.subscribe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	h.Publish("run.updated", "", "", "")
+	if ev := <-fresh; seq != 100000 || ev.Seq != seq+1 {
+		t.Fatalf("resubscribe got watermark %d and event %d", seq, ev.Seq)
 	}
 }
 

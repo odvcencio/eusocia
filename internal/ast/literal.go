@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/internal/kudamoney"
+	"github.com/odvcencio/eusocia/internal/kudaunits"
 	"github.com/odvcencio/gotreesitter"
-	"math"
-	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -39,121 +39,32 @@ func allSpaceOrTab(s string) bool {
 // values, unknown units, empty strings, and values that overflow
 // time.Duration are rejected.
 func DecodeDuration(raw string) (time.Duration, error) {
-	if raw == "" {
+	parsed := kudaunits.PureGoParseDuration(raw)
+	switch parsed.Status {
+	case kudaunits.UnitStatus_OK:
+		return time.Duration(parsed.Value), nil
+	case kudaunits.UnitStatus_Empty:
 		return 0, fmt.Errorf("duration: empty string")
-	}
-	if raw[0] == '-' {
+	case kudaunits.UnitStatus_Negative:
 		return 0, fmt.Errorf("duration %q: negative durations are not allowed", raw)
+	case kudaunits.UnitStatus_MissingValue:
+		return 0, fmt.Errorf("duration %q: missing duration value", raw)
+	case kudaunits.UnitStatus_ExpectedNumber:
+		// This diagnostic counts bytes after the optional leading plus.
+		offset := int(parsed.Offset)
+		if raw[0] == '+' {
+			offset--
+		}
+		return 0, fmt.Errorf("duration %q: expected a number at offset %d", raw, offset)
+	case kudaunits.UnitStatus_MissingFraction:
+		return 0, fmt.Errorf("duration %q: expected digits after decimal point", raw)
+	case kudaunits.UnitStatus_MissingUnit:
+		return 0, fmt.Errorf("duration %q: missing unit", raw)
+	case kudaunits.UnitStatus_UnknownUnit:
+		return 0, fmt.Errorf("duration %q: unknown unit %q", raw, raw[parsed.Offset:])
+	default:
+		return 0, fmt.Errorf("duration %q: value overflows time.Duration", raw)
 	}
-	s := raw
-	if s[0] == '+' {
-		s = s[1:]
-		if s == "" {
-			return 0, fmt.Errorf("duration %q: missing duration value", raw)
-		}
-	}
-	if s == "0" {
-		return 0, nil
-	}
-
-	var total int64
-	i := 0
-	for i < len(s) {
-		// Integer part of one component.
-		var intPart uint64
-		digits := 0
-		for i < len(s) && isDigitByte(s[i]) {
-			d := uint64(s[i] - '0')
-			if intPart > (uint64(math.MaxInt64)-d)/10 {
-				return 0, fmt.Errorf("duration %q: value overflows time.Duration", raw)
-			}
-			intPart = intPart*10 + d
-			i++
-			digits++
-		}
-		if digits == 0 {
-			return 0, fmt.Errorf("duration %q: expected a number at offset %d", raw, i)
-		}
-
-		// Optional fractional part of the component.
-		frac := ""
-		if i < len(s) && s[i] == '.' {
-			i++
-			start := i
-			for i < len(s) && isDigitByte(s[i]) {
-				i++
-			}
-			if start == i {
-				return 0, fmt.Errorf("duration %q: expected digits after decimal point", raw)
-			}
-			frac = s[start:i]
-		}
-
-		// Unit of the component. Two-rune units must be tried before
-		// the one-rune units they start with.
-		rest := s[i:]
-		var unit int64
-		unitLen := 0
-		switch {
-		case strings.HasPrefix(rest, "ns"):
-			unit, unitLen = int64(time.Nanosecond), len("ns")
-		case strings.HasPrefix(rest, "us"):
-			unit, unitLen = int64(time.Microsecond), len("us")
-		case strings.HasPrefix(rest, "µs"):
-			unit, unitLen = int64(time.Microsecond), len("µs")
-		case strings.HasPrefix(rest, "μs"):
-			unit, unitLen = int64(time.Microsecond), len("μs")
-		case strings.HasPrefix(rest, "ms"):
-			unit, unitLen = int64(time.Millisecond), len("ms")
-		case strings.HasPrefix(rest, "s"):
-			unit, unitLen = int64(time.Second), len("s")
-		case strings.HasPrefix(rest, "m"):
-			unit, unitLen = int64(time.Minute), len("m")
-		case strings.HasPrefix(rest, "h"):
-			unit, unitLen = int64(time.Hour), len("h")
-		case strings.HasPrefix(rest, "d"):
-			unit, unitLen = int64(24*time.Hour), len("d")
-		case rest == "":
-			return 0, fmt.Errorf("duration %q: missing unit", raw)
-		default:
-			return 0, fmt.Errorf("duration %q: unknown unit %q", raw, rest)
-		}
-		i += unitLen
-
-		if intPart > uint64(math.MaxInt64)/uint64(unit) {
-			return 0, fmt.Errorf("duration %q: value overflows time.Duration", raw)
-		}
-		component := int64(intPart) * unit
-		if frac != "" {
-			contrib, err := fractionOfUnit(frac, unit)
-			if err != nil {
-				return 0, fmt.Errorf("duration %q: %w", raw, err)
-			}
-			if component > math.MaxInt64-contrib {
-				return 0, fmt.Errorf("duration %q: value overflows time.Duration", raw)
-			}
-			component += contrib
-		}
-		if total > math.MaxInt64-component {
-			return 0, fmt.Errorf("duration %q: value overflows time.Duration", raw)
-		}
-		total += component
-	}
-	return time.Duration(total), nil
-}
-
-// fractionOfUnit returns floor(0.frac * unit) exactly, using big
-// integers only on the fractional path so that the integer path stays
-// allocation-free.
-func fractionOfUnit(frac string, unit int64) (int64, error) {
-	num, ok := new(big.Int).SetString(frac, 10)
-	if !ok {
-		return 0, fmt.Errorf("invalid fractional digits %q", frac)
-	}
-	num.Mul(num, big.NewInt(unit))
-	denom := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(frac))), nil)
-	num.Quo(num, denom)
-	return num.Int64(), nil
 }
 
 // DecodeByteSize decodes a byte-size literal into an exact byte count.
@@ -162,58 +73,22 @@ func fractionOfUnit(frac string, unit int64) (int64, error) {
 // values, negative values, unknown suffixes, and values that overflow
 // int64 are rejected.
 func DecodeByteSize(raw string) (int64, error) {
-	if raw == "" {
+	parsed := kudaunits.PureGoParseByteSize(raw)
+	switch parsed.Status {
+	case kudaunits.UnitStatus_OK:
+		return parsed.Value, nil
+	case kudaunits.UnitStatus_Empty:
 		return 0, fmt.Errorf("byte size: empty string")
-	}
-	if raw[0] == '-' {
+	case kudaunits.UnitStatus_Negative:
 		return 0, fmt.Errorf("byte size %q: negative values are not allowed", raw)
-	}
-	var n uint64
-	i := 0
-	for i < len(raw) && isDigitByte(raw[i]) {
-		d := uint64(raw[i] - '0')
-		if n > (uint64(math.MaxInt64)-d)/10 {
-			return 0, fmt.Errorf("byte size %q: value overflows int64", raw)
-		}
-		n = n*10 + d
-		i++
-	}
-	if i == 0 {
+	case kudaunits.UnitStatus_ExpectedNumber:
 		return 0, fmt.Errorf("byte size %q: expected a number", raw)
-	}
-	var mult int64
-	switch suffix := raw[i:]; suffix {
-	case "":
-		mult = 1
-	case "Ki":
-		mult = 1 << 10
-	case "Mi":
-		mult = 1 << 20
-	case "Gi":
-		mult = 1 << 30
-	case "Ti":
-		mult = 1 << 40
-	case "KB":
-		mult = 1000
-	case "MB":
-		mult = 1000 * 1000
-	case "GB":
-		mult = 1000 * 1000 * 1000
-	case "TB":
-		mult = 1000 * 1000 * 1000 * 1000
+	case kudaunits.UnitStatus_UnknownUnit:
+		return 0, fmt.Errorf("byte size %q: unknown suffix %q", raw, raw[parsed.Offset:])
 	default:
-		return 0, fmt.Errorf("byte size %q: unknown suffix %q", raw, suffix)
-	}
-	if n > uint64(math.MaxInt64)/uint64(mult) {
 		return 0, fmt.Errorf("byte size %q: value overflows int64", raw)
 	}
-	return int64(n) * mult, nil
 }
-
-// microUSDPerDollar is the number of micro-USD in one US dollar.
-// Eusocia money values are exact integer micro-USD; no float64 is ever
-// involved in decoding them.
-const microUSDPerDollar int64 = 1_000_000
 
 // DecodeMoneyUSD decodes a money literal such as "$12", "$0.50", or
 // "$0.000001" into exact micro-USD: "$0.50" is 500000, "$12" is
@@ -239,48 +114,21 @@ func DecodeMoneyUSD(raw string) (int64, error) {
 		return 0, fmt.Errorf("money %q: negative values are not allowed", raw)
 	}
 
-	var dollars uint64
-	i := 0
-	for i < len(rest) && isDigitByte(rest[i]) {
-		d := uint64(rest[i] - '0')
-		if dollars > (uint64(math.MaxInt64)-d)/10 {
-			return 0, fmt.Errorf("money %q: value overflows int64 micro-USD", raw)
-		}
-		dollars = dollars*10 + d
-		i++
-	}
-	if i == 0 {
+	parsed := kudamoney.PureGoParseMicros(rest, false, kudamoney.Syntax_Literal)
+	switch parsed.Status {
+	case kudamoney.Status_OK:
+		return parsed.Micros, nil
+	case kudamoney.Status_MissingDigits:
 		return 0, fmt.Errorf("money %q: expected digits after '$'", raw)
-	}
-
-	var micros uint64
-	if i < len(rest) && rest[i] == '.' {
-		i++
-		start := i
-		var frac uint64
-		for i < len(rest) && isDigitByte(rest[i]) {
-			frac = frac*10 + uint64(rest[i]-'0')
-			i++
-		}
-		count := i - start
-		if count == 0 {
-			return 0, fmt.Errorf("money %q: expected digits after decimal point", raw)
-		}
-		if count > 6 {
-			return 0, fmt.Errorf("money %q: more than 6 fractional digits precision is below one micro-USD", raw)
-		}
-		micros = frac
-		for j := count; j < 6; j++ {
-			micros *= 10
-		}
-	}
-	if i != len(rest) {
-		return 0, fmt.Errorf("money %q: unexpected character %q", raw, rest[i:])
-	}
-	if dollars > (uint64(math.MaxInt64)-micros)/uint64(microUSDPerDollar) {
+	case kudamoney.Status_MissingFraction:
+		return 0, fmt.Errorf("money %q: expected digits after decimal point", raw)
+	case kudamoney.Status_ExcessPrecision:
+		return 0, fmt.Errorf("money %q: more than 6 fractional digits precision is below one micro-USD", raw)
+	case kudamoney.Status_InvalidCharacter:
+		return 0, fmt.Errorf("money %q: unexpected character %q", raw, rest[parsed.Offset:])
+	default:
 		return 0, fmt.Errorf("money %q: value overflows int64 micro-USD", raw)
 	}
-	return int64(dollars)*microUSDPerDollar + int64(micros), nil
 }
 
 // DecodeInt decodes a decimal integer literal into an int64. An

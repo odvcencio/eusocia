@@ -265,7 +265,7 @@ func (s Surface) Handler(b Backend, host, prefix string) http.Handler {
 		case r.Method != "GET":
 			http.Error(w, "Method not allowed", 405)
 		case path == "webmcp.json":
-			agent.ServeManifest(w, r, struct{}{}, s.Role)
+			writeJSON(w, http.StatusOK, operationManifest(prefix+"mcp", s.Role, agent.ToolsFor(struct{}{})))
 		case path == "surface.css" && s.CSS != "":
 			w.Header().Set("Content-Type", "text/css; charset=utf-8")
 			io.WriteString(w, s.CSS)
@@ -399,7 +399,7 @@ func serveStream(w http.ResponseWriter, r *http.Request, hub *EventHub) {
 		http.Error(w, "stream unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	ch, unsubscribe, err := hub.Subscribe()
+	ch, seq, unsubscribe, err := hub.subscribe()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -413,8 +413,11 @@ func serveStream(w http.ResponseWriter, r *http.Request, hub *EventHub) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, "event: ready\ndata: {\"status\":\"ok\"}\n\n")
-	_ = rc.Flush()
+	// Request a fresh view on every attachment, including a reconnect with
+	// Last-Event-ID from a previous server process.
+	if _, err := fmt.Fprintf(w, "id: %d\nevent: ready\ndata: {\"status\":\"ok\",\"seq\":%d}\n\n", seq, seq); err != nil || rc.Flush() != nil {
+		return
+	}
 
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
@@ -430,11 +433,13 @@ func serveStream(w http.ResponseWriter, r *http.Request, hub *EventHub) {
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", raw)
-			_ = rc.Flush()
+			if _, err := fmt.Fprintf(w, "id: %d\nevent: update\ndata: %s\n\n", ev.Seq, raw); err != nil || rc.Flush() != nil {
+				return
+			}
 		case <-keepalive.C:
-			_, _ = io.WriteString(w, ": heartbeat\n\n")
-			_ = rc.Flush()
+			if _, err := io.WriteString(w, ": heartbeat\n\n"); err != nil || rc.Flush() != nil {
+				return
+			}
 		}
 	}
 }

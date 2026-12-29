@@ -41,9 +41,10 @@ func newCLIRig(t *testing.T, src string) *cliRig {
 	r := &cliRig{t: t, dir: t.TempDir()}
 	r.write("w.eus", src)
 	r.write("rows.csv", "id\na\nb\nc\nd\ne\n")
-	// Logs a row after processing it. Row c takes until "release" exists.
-	r.write("work.sh", `echo $$ > pid
-if test $1 = c; then
+	// Only the blocked row publishes a PID. Earlier rows can finish before
+	// the next process has even started.
+	r.write("work.sh", `if test $1 = c; then
+  echo $$ > pid
   for i in $(seq 3000); do test -f release && break; sleep 0.01; done
 fi
 echo $1 >> done.log
@@ -130,9 +131,8 @@ func TestEngineProcessCanDieAtAnyMomentWithoutLosingRows(t *testing.T) {
 			r.waitFor("two rows", func() bool { return len(r.lines("done.log")) == 2 })
 			r.waitFor("row c to start", func() bool {
 				data, _ := os.ReadFile(filepath.Join(r.dir, ".eusocia", "runs", r.onlyRun(), "journal.jsonl"))
-				return bytes.Contains(data, []byte(`for_row[2]`))
+				return bytes.Contains(data, []byte(`for_row[2]`)) && len(r.lines("pid")) == 1 && r.stepAlive()
 			})
-			time.Sleep(50 * time.Millisecond)
 			id := r.onlyRun()
 			if err := cmd.Process.Signal(tc.sig); err != nil {
 				t.Fatal(err)
@@ -277,8 +277,8 @@ func TestStoppingOneRunLeavesTheDaemonRunning(t *testing.T) {
 }
 
 func TestStopEndsStepsThatOutlivedTheEngine(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("leftover steps can be identified on Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("process recovery requires Linux or macOS")
 	}
 	r := newCLIRig(t, rowsWorkflow)
 	cmd := r.start("run", "--dir", r.dir, filepath.Join(r.dir, "w.eus"))
@@ -363,8 +363,8 @@ pipeline "p" {
 // adapter processes, and the steps of an eusocia run inside a step. The resume
 // has to end those too, or the work is done twice.
 func TestResumeEndsEveryKindOfLeftover(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("leftover steps can be identified on Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("process recovery requires Linux or macOS")
 	}
 	const charge = `echo $$ >> started; for i in $(seq 1500); do test -f release && break; sleep 0.01; done; echo charged >> done.log`
 	for _, tc := range []struct {

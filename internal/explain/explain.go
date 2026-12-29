@@ -11,13 +11,16 @@ package explain
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/internal/barrier"
+	"github.com/odvcencio/eusocia/internal/effects"
 )
 
 // Cost kinds reported in CostSummary.Kind.
@@ -75,8 +78,18 @@ type Report struct {
 	Regions        []RegionSummary      `json:"regions"`
 	ResourceClaims []string             `json:"resource_claims"`
 	Effects        []string             `json:"effects"`
+	EffectPolicies []EffectPolicy       `json:"effect_policies,omitempty"`
+	FixturePreview *FixturePreview      `json:"fixture_preview,omitempty"`
 	Cost           CostSummary          `json:"cost"`
 	CriticalPathMS int64                `json:"critical_path_ms"`
+}
+
+// EffectPolicy lists the controls a step's effects allow. A step still
+// needs explicit controls and a complete identity to use the local cache.
+type EffectPolicy struct {
+	NodeID  string           `json:"node_id"`
+	Effects []eusocia.Effect `json:"effects"`
+	effects.Policy
 }
 
 // LifecycleSummary mirrors the lifecycle configuration declared on the
@@ -141,6 +154,11 @@ type CostSummary struct {
 // for an IR whose semantic hash cannot be computed, and for an IR
 // whose edges (combined with stage barriers) form a cycle.
 func Explain(ir *eusocia.IR) (Report, error) {
+	return ExplainWithFixtures(ir, nil)
+}
+
+// ExplainWithFixtures also checks static fixture coverage when fixtures is supplied.
+func ExplainWithFixtures(ir *eusocia.IR, fixtures io.Reader) (Report, error) {
 	if ir == nil {
 		return Report{}, fmt.Errorf("eusocia explain: nil IR")
 	}
@@ -188,10 +206,18 @@ func Explain(ir *eusocia.IR) (Report, error) {
 		return Report{}, err
 	}
 
+	var preview *FixturePreview
+	if fixtures != nil {
+		preview, err = previewFixtures(fixtures, c.nodeByID)
+		if err != nil {
+			return Report{}, err
+		}
+	}
 	claims := sortedKeys(c.claimSet)
 	if claims == nil {
 		claims = []string{}
 	}
+	sort.Slice(c.policies, func(i, j int) bool { return c.policies[i].NodeID < c.policies[j].NodeID })
 	effects := sortedKeys(c.effectSet)
 	if effects == nil {
 		effects = []string{}
@@ -215,6 +241,8 @@ func Explain(ir *eusocia.IR) (Report, error) {
 		Regions:        regions,
 		ResourceClaims: claims,
 		Effects:        effects,
+		EffectPolicies: c.policies,
+		FixturePreview: preview,
 		Cost:           costSummary(ir),
 		CriticalPathMS: regionCriticalPath(&ir.Root),
 	}, nil
@@ -327,6 +355,18 @@ func RenderText(r Report) string {
 		b.WriteString("Effects:\n")
 		for _, e := range r.Effects {
 			b.WriteString("  - " + e + "\n")
+		}
+	}
+	if len(r.EffectPolicies) > 0 {
+		b.WriteString("Controls allowed by declared effects:\n")
+		for _, p := range r.EffectPolicies {
+			fmt.Fprintf(&b, "  - %s %v  cache=%t  retry=%t  region_retry=%t\n", p.NodeID, p.Effects, p.Cache, p.Retry, p.RegionRetry)
+		}
+	}
+	if p := r.FixturePreview; p != nil {
+		fmt.Fprintf(&b, "Fixture preview (static, %d missing)\n", p.Missing)
+		for _, f := range p.Steps {
+			fmt.Fprintf(&b, "  - %s  effects=%v  fixture=%s  output names=%v\n", f.NodeID, f.Effects, f.Status, f.Outputs)
 		}
 	}
 	if len(r.Regions) > 0 {
@@ -484,6 +524,7 @@ type collector struct {
 	subtreeIDsByName map[string][]string
 	claimSet         map[string]bool
 	effectSet        map[string]bool
+	policies         []EffectPolicy
 	depthExceeded    bool
 }
 
@@ -525,6 +566,11 @@ func (c *collector) walk(r *eusocia.Region, depth int) int {
 		}
 		for _, cl := range n.Claims {
 			c.claimSet[formatClaim(cl)] = true
+		}
+		if len(n.Effects) > 0 {
+			declared := slices.Clone(n.Effects)
+			slices.Sort(declared)
+			c.policies = append(c.policies, EffectPolicy{NodeID: n.ID, Effects: declared, Policy: effects.For(&n)})
 		}
 		for _, e := range n.Effects {
 			if e != "" {

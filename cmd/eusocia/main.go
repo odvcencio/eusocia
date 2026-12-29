@@ -31,6 +31,7 @@ import (
 	"github.com/odvcencio/eusocia/compile"
 	"github.com/odvcencio/eusocia/examples"
 	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/internal/explain"
 	"github.com/odvcencio/eusocia/target/local"
 )
 
@@ -62,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, "eusocia v"+eusocia.Version)
 		return exitOK
+	case "guide":
+		return cmdGuide(args[1:], stdout, stderr)
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
@@ -123,6 +126,7 @@ func printUsage(w io.Writer) {
 
 Commands:
   version                                   Print the release version
+  guide [recovery|adapters]                 Read a bundled guide offline
   init [file.eus]                           Create a starter (default pipeline.eus)
   cron install|status|run|pause|resume|remove  Schedule a local recipe (Linux user timers)
   parse [--format sexpr|json] <file.eus>
@@ -130,12 +134,13 @@ Commands:
   fmt [--check|-w] <file.eus>
   ui [--port PORT] [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--max-parallel N] [--redact-labels] [file.eus]...  Open the Eusocia control center
   serve [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--lockfile FILE] [--adapter-schema FILE]... [--webhook-addr ADDR] [--webhook-secret SECRET] [--max-concurrent N] [--recover-interval DUR] [--recover-crashed] [--watch PATH=FILE]... [--ui] [--ui-port PORT] [--max-parallel N] [--redact-labels] [file.eus]...  Run webhook, watch, recovery, and UI daemon
-  explain [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--target-node NAME]... [--from-node NAME]... [--format text|json] <file.eus>
+  explain [--fixtures FILE] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [--target-node NAME]... [--from-node NAME]... [--format text|json] <file.eus>
   emit [--target eusocia-ir-json|github-actions|slurm|ax] [--allow-sunset] [--param K=V]... [--adapter-schema FILE]... [-o FILE] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--max-parallel N] [--target-node NAME]... [--from-node NAME]... [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <file.eus>
   backfill --partition KEY (--range START..END [--step STEP] | --values A,B) [--concurrency N] [--max-parallel N] [--skip-completed] [--continue-on-error] [--dry-run] [--dir DIR] [--runs-dir DIR] [--cache-dir DIR] [--remote-cache URL] [--format text|json] <file.eus>
   recover [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--pipeline NAME] [--max-parallel N] [--resume] [--format text|json]
   runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
+  status [--dir DIR] [--runs-dir DIR] [--events | --follow] [--format text|json|osc] <run-id>
   resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--remote-cache URL] [--remote-cache-readonly] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--max-parallel N] [--param K=V]... [--allow-sunset] [--adapter-schema FILE]... [--format text|json] <run-id> [file.eus]
   approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
   signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
@@ -666,6 +671,7 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 
 func cmdExplain(args []string, stdout, stderr io.Writer) int {
 	specs := append(append([]flagSpec{}, commonCompileFlags...),
+		flagSpec{name: "fixtures", hasValue: true},
 		flagSpec{name: "target-node", aliases: []string{"target_node"}, hasValue: true},
 		flagSpec{name: "from-node", aliases: []string{"from_node"}, hasValue: true},
 	)
@@ -709,19 +715,34 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 		return failError(stderr, "explain", err)
 	}
 
+	var fixtures io.Reader
+	if paths := pf.getAll("fixtures"); len(paths) > 0 {
+		if len(paths) != 1 || paths[0] == "" {
+			return usageError(stderr, "explain", fmt.Errorf("use --fixtures once with a file path"))
+		}
+		f, err := os.Open(paths[0])
+		if err != nil {
+			return failError(stderr, "explain", err)
+		}
+		defer f.Close()
+		fixtures = f
+	}
+	report, err := explain.ExplainWithFixtures(ir, fixtures)
+	if err != nil {
+		return failError(stderr, "explain", err)
+	}
 	if format == "json" {
-		data, err := compile.ExplainJSON(ir)
+		data, err := explain.RenderJSON(report)
 		if err != nil {
 			return failError(stderr, "explain", err)
 		}
 		ensureNewline(stdout, data)
-		return exitOK
+	} else {
+		ensureNewlineString(stdout, explain.RenderText(report))
 	}
-	text, err := compile.ExplainText(ir)
-	if err != nil {
-		return failError(stderr, "explain", err)
+	if report.FixturePreview != nil && report.FixturePreview.Missing > 0 {
+		return exitError
 	}
-	ensureNewlineString(stdout, text)
 	return exitOK
 }
 
@@ -1716,6 +1737,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	})
 	ctx, stop := engineContext()
 	defer stop()
+	finish := startTerminalStatus(stderr)
 	receipt, execErr := exec.Execute(ctx, plan, eusocia.Runtime{
 		WorkDir:    workDir,
 		HistoryDir: pf.get("history-dir"),
@@ -1723,6 +1745,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		Env:        os.Getenv,
 		Secrets:    local.EnvSecrets,
 	})
+	finish(receipt, execErr)
 	return renderRunReceipt("run", receipt, execErr, format, stdout, stderr)
 }
 

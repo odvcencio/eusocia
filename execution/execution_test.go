@@ -165,3 +165,30 @@ func TestWorkspaceDigestModesAndScopedPaths(t *testing.T) {
 		t.Fatalf("git dirty edit did not change digest: %q vs %q (err=%v)", gd1, gd2, err)
 	}
 }
+
+func TestAdapterDigest(t *testing.T) {
+	entry := eusocia.AdapterLockEntry{Name: "demo", Dialect: "fk", Command: "runner", Args: []string{"red", "blue"}, SHA256: "abc"}
+	digest := AdapterDigest(entry, "/bin/runner", "schema")
+	if digest == "" || digest != AdapterDigest(entry, "/bin/runner", "schema") {
+		t.Fatal("unstable adapter digest")
+	}
+	for _, tc := range []struct {
+		change string
+		modify func(*eusocia.AdapterLockEntry)
+	}{
+		{"argument order", func(e *eusocia.AdapterLockEntry) { e.Args = []string{"blue", "red"} }},
+		{"empty argument", func(e *eusocia.AdapterLockEntry) { e.Args = []string{"red", "blue", ""} }},
+		{"pin", func(e *eusocia.AdapterLockEntry) { e.SHA256 = "def" }},
+		{"sandbox", func(e *eusocia.AdapterLockEntry) { e.Sandbox = "isolated" }},
+		{"schema file", func(e *eusocia.AdapterLockEntry) { e.Schema = "other.schema.json" }},
+	} {
+		changed := entry
+		tc.modify(&changed)
+		if digest == AdapterDigest(changed, "/bin/runner", "schema") {
+			t.Errorf("ignored %s", tc.change)
+		}
+	}
+	if digest == AdapterDigest(entry, "/usr/bin/runner", "schema") || digest == AdapterDigest(entry, "/bin/runner", "changed") {
+		t.Error("ignored resolved command or compiled schema")
+	}
+}

@@ -3,7 +3,6 @@ package runui
 import (
 	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -44,14 +43,21 @@ func NewEventHub(maxSubscribers int) *EventHub {
 // Subscribe adds a buffered subscriber and returns an idempotent unsubscribe
 // function. A full hub rejects new subscriptions rather than evicting clients.
 func (h *EventHub) Subscribe() (<-chan StreamEvent, func(), error) {
+	ch, _, stop, err := h.subscribe()
+	return ch, stop, err
+}
+
+// Capture the watermark while subscribing. The first event on ch is the
+// next sequence, even when a publisher is racing the initial view read.
+func (h *EventHub) subscribe() (<-chan StreamEvent, uint64, func(), error) {
 	if h == nil {
-		return nil, nil, errors.New("event hub is nil")
+		return nil, 0, nil, errors.New("event hub is nil")
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.subscribers) >= h.maxSubscribers {
-		return nil, nil, errors.New("too many stream subscribers")
+		return nil, 0, nil, errors.New("too many stream subscribers")
 	}
 
 	h.nextSubscriber++
@@ -63,23 +69,29 @@ func (h *EventHub) Subscribe() (<-chan StreamEvent, func(), error) {
 	unsubscribe := func() {
 		once.Do(func() {
 			h.mu.Lock()
-			delete(h.subscribers, id)
-			close(ch)
+			if _, ok := h.subscribers[id]; ok {
+				delete(h.subscribers, id)
+				close(ch)
+			}
 			h.mu.Unlock()
 		})
 	}
-	return ch, unsubscribe, nil
+	return ch, h.seq, unsubscribe, nil
 }
 
 // Publish broadcasts metadata without waiting for slow subscribers. Events
-// that cannot fit in a subscriber's buffer are dropped for that subscriber.
+// arrive in order. A subscriber that falls behind receives EOF after its
+// last contiguous event and must subscribe again and read a fresh view.
 func (h *EventHub) Publish(topic, envID, runID, status string) {
 	if h == nil {
 		return
 	}
 
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seq++
 	ev := StreamEvent{
-		Seq:    atomic.AddUint64(&h.seq, 1),
+		Seq:    h.seq,
 		Topic:  topic,
 		EnvID:  envID,
 		RunID:  runID,
@@ -87,14 +99,12 @@ func (h *EventHub) Publish(topic, envID, runID, status string) {
 		At:     time.Now().UTC().Format(time.RFC3339Nano),
 	}
 
-	// Keep the lock across non-blocking sends so unsubscribe cannot close a
-	// channel while a publisher is sending to it.
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, ch := range h.subscribers {
+	for id, ch := range h.subscribers {
 		select {
 		case ch <- ev:
 		default:
+			delete(h.subscribers, id)
+			close(ch)
 		}
 	}
 }

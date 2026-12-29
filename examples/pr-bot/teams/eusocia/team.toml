@@ -1,0 +1,36 @@
+# The team that maintains this repository. Its rules come from AGENTS.md.
+
+name = "eusocia"
+extends = "../base"
+
+[bot]
+handle = "@eusocia-bot"
+login = "eusocia-bot[bot]"
+
+[repo]
+default = "odvcencio/eusocia"
+
+[intake.jira]
+projects = ["EUS"]
+
+[agents.implement]
+tier = "deep"          # parser and scheduler work needs the stronger model
+bash = ["go test *", "go vet *", "go build *", "gofmt *", "go run ./cmd/eusocia-gen", "go run ./cmd/eusocia check *"]
+
+[verify]
+commands = [["go", "vet", "./..."], ["go", "test", "./..."]]
+timeout = "20m"
+
+[converge]
+max_rounds = 5         # invariants are subtle, so one more round before a person
+
+[review.lenses]
+invariants = "Take the core invariants in AGENTS.md one by one. For each, find the changed code that could break it and work out whether it does."
+
+[paths]
+# Replaces the base list, so it repeats the entries it keeps.
+deny = [".github/**", "**/.env*", "**/CLAUDE.md", "**/AGENTS.md", "examples/pr-bot/teams/**", "LICENSE"]
+ignore = ["**/go.sum", "internal/parser/eusocia.bin", "grammar/eusocia.ebnf"]
+
+[commit]
+argv = ["buckley", "commit", "--yes", "--minimal-output", "--push=false"]

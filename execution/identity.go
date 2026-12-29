@@ -406,6 +406,15 @@ func EnvironmentDigest(in EnvIdentityInput) string {
 	return canonicalSHA256("eusocia.environment/v1", norm)
 }
 
+// AdapterDigest identifies a pinned invocation without storing command arguments
+// in cache metadata. Argument order and empty arguments are significant.
+func AdapterDigest(entry eusocia.AdapterLockEntry, resolvedCommand, schemaDigest string) string {
+	return canonicalSHA256("eusocia.adapter-action/v1", struct {
+		ABI, Command, Schema string
+		Entry                eusocia.AdapterLockEntry
+	}{eusocia.AdapterVersion, resolvedCommand, schemaDigest, entry})
+}
+
 // StepKeyInput captures the normalized inputs defining one cacheable node computation.
 type StepKeyInput struct {
 	NodeSemantics     any                      `json:"node_semantics"`

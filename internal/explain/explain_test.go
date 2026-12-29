@@ -611,3 +611,27 @@ func TestExplainRejectsExcessiveNestingDepth(t *testing.T) {
 		t.Fatalf("Explain(depth 600) = %v, want max nesting depth error", err)
 	}
 }
+
+func TestExplainEffectPolicies(t *testing.T) {
+	n := explainTestNode("send", 0, -1)
+	n.Effects = []eusocia.Effect{"idempotent", "external.write"}
+	report, err := explain.Explain(explainBaseIR(explainStage("s", []eusocia.Node{n})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := explain.RenderText(report)
+	if !strings.Contains(text, "send [external.write idempotent]  cache=false  retry=true  region_retry=false") {
+		t.Fatalf("missing effect restrictions: %s", text)
+	}
+	data, err := explain.RenderJSON(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded explain.Report
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.EffectPolicies) != 1 || decoded.EffectPolicies[0].Cache || !decoded.EffectPolicies[0].Retry || decoded.EffectPolicies[0].RegionRetry {
+		t.Fatalf("wrong policy in JSON: %s", data)
+	}
+}

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"runtime"
+	"slices"
 	"strings"
 
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/cache"
 	"github.com/odvcencio/eusocia/execution"
+	"github.com/odvcencio/eusocia/internal/effects"
 )
 
 func preflightIR(ctx context.Context, root *eusocia.Region, rt eusocia.Runtime) error {
@@ -16,22 +19,26 @@ func preflightIR(ctx context.Context, root *eusocia.Region, rt eusocia.Runtime) 
 		return nil
 	}
 	var needsCell []eusocia.Node
-	var walk func(r *eusocia.Region) error
-	walk = func(r *eusocia.Region) error {
+	var walk func(r *eusocia.Region, retrying bool) error
+	walk = func(r *eusocia.Region, retrying bool) error {
+		retrying = retrying || effects.Retries(r.Controls)
 		for _, n := range r.Nodes {
+			if why := effects.For(&n).RetryConflict(&n, retrying); why != "" {
+				return fmt.Errorf("local-shell: preflight: EUS1506: %s", why)
+			}
 			switch kindName(&n) {
 			case "container", "cell":
 				needsCell = append(needsCell, n)
 			}
 		}
 		for i := range r.Children {
-			if err := walk(&r.Children[i]); err != nil {
+			if err := walk(&r.Children[i], retrying); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := walk(root); err != nil {
+	if err := walk(root, false); err != nil {
 		return err
 	}
 	if len(needsCell) == 0 {
@@ -400,11 +407,12 @@ func execProcessInCell(ctx context.Context, inst eusocia.CellInstance, node *eus
 
 func execOnceWithCache(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
 	st := ec.st
-	if st == nil || st.actionCache == nil || node.Controls.Cache == nil || st.opts.NoCache || len(secretsMap) > 0 || nodeHasSecrets(node) {
+	if st == nil || st.actionCache == nil || node.Controls.Cache == nil || st.opts.NoCache || len(secretsMap) > 0 ||
+		!effects.For(node).Cache || effects.NodeContainsSecret(node) || hasNodeAttr(node, "secrets") || effects.SecretBindings(ec.vars) {
 		return execOnce(attemptCtx, parentCtx, node, ec, envPairs, secretsMap, preds)
 	}
 
-	stepKey, treeDigest, envDigest, ok := computeStepCacheKey(ec, node, envPairs)
+	stepKey, treeDigest, envDigest, ok := computeStepCacheKey(ec, node, envPairs, preds)
 	if ok && !st.opts.RefreshCache {
 		if cached, hit, err := st.actionCache.Get(stepKey); err == nil && hit {
 			if st.rt.WorkDir == "" || st.actionCache.Restore(cached, st.rt.WorkDir) == nil {
@@ -423,7 +431,7 @@ func execOnceWithCache(attemptCtx, parentCtx context.Context, node *eusocia.Node
 
 	res := execOnce(attemptCtx, parentCtx, node, ec, envPairs, secretsMap, preds)
 	st.mask(&res)
-	if ok && res.status == statusOK {
+	if ok && res.status == statusOK && !effects.SecretBindings(res.outputs) {
 		outPaths := nodeCacheOutputPaths(ec, node)
 		_ = st.actionCache.Put(stepKey, cache.CachedResult{
 			NodeID:      node.ID,
@@ -435,12 +443,16 @@ func execOnceWithCache(attemptCtx, parentCtx context.Context, node *eusocia.Node
 	return res
 }
 
-func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (string, string, string, bool) {
-	if node == nil || node.Controls.Cache == nil {
+func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string, preds []predSnapshot) (string, string, string, bool) {
+	if node == nil || node.Controls.Cache == nil || ec.st == nil {
+		return "", "", "", false
+	}
+	// An in-process handler can inspect the entire run and has no pinned identity.
+	if _, custom := ec.st.lookupKindHandler(node); custom {
 		return "", "", "", false
 	}
 	var wsDigest string
-	if ec.st != nil && ec.st.rt.WorkDir != "" {
+	if ec.st.rt.WorkDir != "" {
 		var d string
 		var err error
 		if scoped := nodeCacheInputPaths(ec, node); len(scoped) > 0 {
@@ -461,78 +473,99 @@ func computeStepCacheKey(ec evalCtx, node *eusocia.Node, envPairs []string) (str
 		}
 		resolvedKeys = append(resolvedKeys, valueToString(v))
 	}
-	shellCmd, argv, _ := commandForNode(ec, node, modeShell)
 	envMap := make(map[string]string, len(envPairs))
 	for _, kv := range envPairs {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			envMap[k] = v
 		}
 	}
-	params := make(map[string]string, len(ec.vars))
-	for k, v := range ec.vars {
-		params[k] = valueToString(v)
+	inputs := make(map[string]eusocia.Value)
+	for _, binding := range node.Inputs {
+		v, err := ec.eval(binding.Value)
+		if err != nil {
+			return "", "", "", false
+		}
+		inputs[binding.Port] = v
 	}
-	envDigest := execution.EnvironmentDigest(execution.EnvIdentityInput{
-		TargetOS:        "local",
+	deps := make(map[string]string)
+	for _, pred := range preds {
+		for _, id := range pred.nodeIDs {
+			outputs, ok := ec.results().portsOf(id)
+			if !ok || effects.SecretBindings(outputs) {
+				return "", "", "", false
+			}
+			deps[id] = execution.BindingHash(outputs)
+		}
+	}
+	declared := slices.Clone(node.Effects)
+	slices.Sort(declared)
+	in := execution.StepKeyInput{
+		SchemaVersion: "2",
+		NodeSemantics: struct {
+			ID                    string
+			Kind                  eusocia.KindRef
+			Effects               []eusocia.Effect
+			Params, Inputs, Stdin string
+			TimeoutMS             int64
+		}{
+			ID:        node.ID,
+			Kind:      node.Kind,
+			Effects:   declared,
+			Params:    execution.BindingHash(ec.vars),
+			Inputs:    execution.BindingHash(inputs),
+			Stdin:     stdinForNode(ec, node, preds),
+			TimeoutMS: nodeTimeout(ec, node).Milliseconds(),
+		},
+		WorkingDir:       workingDir(ec, node),
+		Env:              envMap,
+		InputTreeDigest:  wsDigest,
+		DepOutputDigests: deps,
+		CacheKeys:        resolvedKeys,
+	}
+	environment := execution.EnvIdentityInput{
+		TargetOS:        runtime.GOOS,
+		TargetArch:      runtime.GOARCH,
 		CellImageDigest: ec.results().cellFor(node.ID).image,
-	})
-	var adapterSHA256 string
-	var adapterConfig map[string]eusocia.Value
-	if ec.st != nil {
-		if entry, ok := adapterEntryFor(ec.st, kindName(node), node.Kind.Dialect); ok {
-			adapterSHA256 = entry.SHA256
-			cfg := make(map[string]eusocia.Value)
-			for _, a := range node.Config {
-				if genericConfigAttrs[a.Name] || len(exprSecretNames(a.Value)) > 0 {
-					continue
-				}
-				if v, evalErr := ec.eval(a.Value); evalErr == nil {
-					cfg[a.Name] = v
-				}
-			}
-			if len(cfg) > 0 {
-				adapterConfig = cfg
-			}
+	}
+	name := kindName(node)
+	if entry, ok := adapterEntryFor(ec.st, name, node.Kind.Dialect); ok {
+		if node.SchemaDigest == "" || ec.st.adapterPool == nil {
+			return "", "", "", false
+		}
+		resolved, err := ec.st.adapterPool.VerifiedCommand(entry)
+		if err != nil {
+			return "", "", "", false
+		}
+		in.AdapterDigest = execution.AdapterDigest(entry, resolved, node.SchemaDigest)
+		environment.AdapterDigests = []string{in.AdapterDigest}
+		environment.RuntimeABI = eusocia.AdapterVersion
+		var complete bool
+		in.AdapterConfig, complete = adapterConfig(ec, node)
+		if !complete {
+			return "", "", "", false
+		}
+	} else {
+		mode := modeShell
+		switch name {
+		case "exec":
+			mode = modeExec
+		case "verify":
+			mode = modeVerify
+		case "shell", "worker", "agent":
+		default:
+			// A cache hit cannot create a cell, wait for approval, or route a run.
+			return "", "", "", false
+		}
+		var err error
+		in.Command, in.Argv, err = commandForNode(ec, node, mode)
+		if err != nil {
+			return "", "", "", false
 		}
 	}
-	key := execution.StepKey(execution.StepKeyInput{
-		NodeSemantics:     node.Kind,
-		Command:           shellCmd,
-		Argv:              argv,
-		WorkingDir:        workingDir(ec, node),
-		Params:            params,
-		Env:               envMap,
-		InputTreeDigest:   wsDigest,
-		EnvironmentDigest: envDigest,
-		AdapterSHA256:     adapterSHA256,
-		AdapterConfig:     adapterConfig,
-		CacheKeys:         resolvedKeys,
-	})
+	envDigest := execution.EnvironmentDigest(environment)
+	in.EnvironmentDigest = envDigest
+	key := execution.StepKey(in)
 	return key, wsDigest, envDigest, true
-}
-
-func nodeHasSecrets(n *eusocia.Node) bool {
-	if n == nil {
-		return false
-	}
-	for _, a := range n.Config {
-		if len(exprSecretNames(a.Value)) > 0 {
-			return true
-		}
-	}
-	for _, in := range n.Inputs {
-		if len(exprSecretNames(in.Value)) > 0 {
-			return true
-		}
-	}
-	if n.Controls.Cache != nil {
-		for _, k := range n.Controls.Cache.Key {
-			if len(exprSecretNames(k)) > 0 {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func nodeCacheOutputPaths(ec evalCtx, node *eusocia.Node) []string {

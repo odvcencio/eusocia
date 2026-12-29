@@ -160,6 +160,19 @@ func TestScopedSurface(t *testing.T) {
 		t.Fatal("custom surface missing")
 	}
 	manifest := call("webmcp.json", "")
+	var catalog struct {
+		Role        string
+		MCPEndpoint string
+		Tools       []operation
+	}
+	if err := json.Unmarshal([]byte(manifest), &catalog); err != nil || catalog.Role != "reader" || catalog.MCPEndpoint != "/view-only/mcp" || len(catalog.Tools) != 4 {
+		t.Fatalf("manifest: %v %s", err, manifest)
+	}
+	for _, op := range catalog.Tools {
+		if !op.Annotations.ReadOnlyHint || op.OutputSchema["type"] != "object" || len(op.Examples) != 1 || len(op.Requirements) > 0 {
+			t.Fatalf("reader operation: %+v", op)
+		}
+	}
 	if strings.Contains(manifest, `"name":"approve"`) || !strings.Contains(manifest, "get_run") {
 		t.Fatal("wrong manifest scope")
 	}

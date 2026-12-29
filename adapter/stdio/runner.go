@@ -294,6 +294,11 @@ func (r *Runner) run(ctx context.Context, req eusocia.AdapterInvokeRequest, onEv
 	cmd := exec.CommandContext(runCtx, resolvedCmd, entry.Args...)
 	cmd.Dir = runner.Dir
 	cmd.Env = append(stepenv.Inherited(), runner.Env...)
+	release, err := stepenv.TrackWorker(cmd)
+	if err != nil {
+		return infra(fmt.Errorf("eusocia stdio: track adapter %q: %w", adapterName, err))
+	}
+	defer release()
 	if runner.Stderr != nil {
 		cmd.Stderr = runner.Stderr
 	}

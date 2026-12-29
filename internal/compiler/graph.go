@@ -1,6 +1,8 @@
 package compiler
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -927,6 +929,11 @@ func (c *compiler) processLeaf(label string, span eusocia.Span, res resolvedKind
 		Origin:   originFromSpan(span),
 	}
 	if res.HasSpec {
+		if res.Dialect != "core" {
+			if data, err := json.Marshal(res.Spec); err == nil {
+				node.SchemaDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+			}
+		}
 		for _, out := range res.Spec.Outputs {
 			node.Outputs = append(node.Outputs, eusocia.Output{Name: out.Name, Type: out.Type})
 		}

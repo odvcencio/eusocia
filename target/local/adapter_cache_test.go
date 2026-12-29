@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	eusocia "github.com/odvcencio/eusocia"
@@ -55,8 +56,7 @@ while IFS= read -r line; do
       ;;
     *'"type":"invoke"'*)
       printf x >> "` + counterFile + `"
-      code=$(printf '%s' "$line" | sed -n 's/.*"string":"\([^"]*\)".*/\1/p' | head -n 1)
-      printf '{"type":"result","result":{"status":"ok","outputs":{"result":{"kind":"string","string":"%s"}}}}\n' "$code"
+      printf '{"type":"result","result":{"status":"ok","outputs":{"result":{"kind":"string","string":"%s"}}}}\n' "$1"
       ;;
   esac
 done
@@ -122,20 +122,84 @@ pipeline "cache_demo" {
 		return rec
 	}
 
-	r1 := runCode("alpha")
-	if r1.Diagnostic.Steps[0].CacheHit {
-		t.Fatalf("first run unexpectedly hit cache")
+	for i, tc := range []struct {
+		arg, code string
+		hit       bool
+	}{
+		{"red", "alpha", false},
+		{"blue", "alpha", false},
+		{"blue", "alpha", true},
+		{"blue", "beta", false},
+	} {
+		lf.Adapters[0].Args = []string{tc.arg}
+		rec := runCode(tc.code)
+		got := rec.Outputs["root.cache_demo.step.result"].String
+		hit := rec.Diagnostic.Steps[0].CacheHit
+		t.Logf("run %d arg=%s code=%s result=%s hit=%t", i+1, tc.arg, tc.code, got, hit)
+		if got != tc.arg || hit != tc.hit {
+			t.Errorf("want result=%s hit=%t", tc.arg, tc.hit)
+		}
 	}
-	r2 := runCode("alpha")
-	if !r2.Diagnostic.Steps[0].CacheHit {
-		t.Fatalf("second identical run missed cache")
+	// The dialect version and configuration stay fixed as the schema changes.
+	schema = strings.Replace(schema, `"required": true`, `"required": false`, 1)
+	if err := os.WriteFile(schemaPath, []byte(schema), 0644); err != nil {
+		t.Fatal(err)
 	}
-	r3 := runCode("beta")
-	if r3.Diagnostic.Steps[0].CacheHit {
-		t.Fatalf("changed adapter config erroneously hit cache")
+	for _, want := range []bool{false, true} {
+		if got := runCode("beta").Diagnostic.Steps[0].CacheHit; got != want {
+			t.Errorf("changed schema hit=%t, want %t", got, want)
+		}
+	}
+	schema = strings.Replace(schema, `"name": "eval",`, `"name": "eval", "effects": ["pure","clock"],`, 1)
+	if err := os.WriteFile(schemaPath, []byte(schema), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if runCode("beta").Diagnostic.Steps[0].CacheHit {
+			t.Error("clock effect served from cache")
+		}
 	}
 	raw, _ := os.ReadFile(counterFile)
-	if len(raw) != 2 {
-		t.Fatalf("adapter invoked %d times, want 2", len(raw))
+	if len(raw) != 6 {
+		t.Fatalf("adapter invoked %d times, want 6", len(raw))
+	}
+}
+
+func TestAdapterPipeCacheIdentity(t *testing.T) {
+	lf, schema := writeFakeEchoAdapter(t, t.TempDir())
+	rt := eusocia.Runtime{WorkDir: t.TempDir(), HistoryDir: t.TempDir()}
+	exec := local.NewExecutor(local.LocalOptions{Lockfile: &lf, CacheDir: t.TempDir()})
+	run := func(payload string) (eusocia.Receipt, error) {
+		t.Helper()
+		src := `use ec
+pipeline "p" {
+    exec "producer" { argv = ["printf", "` + payload + `"] } |> ec.run "consume" {
+        cache = { key = ["fixed"] }
+    }
+}`
+		ir, diags, err := compile.Source("pipe.eus", []byte(src), compile.Options{AdapterSchemas: []string{schema}, TargetName: local.TargetID})
+		if err != nil || eusocia.HasErrors(diags) {
+			t.Fatalf("compile: %v %v", err, diags)
+		}
+		plan, diags := local.NewTarget().Lower(ir, eusocia.LowerOptions{})
+		if eusocia.HasErrors(diags) {
+			t.Fatalf("lower: %v", diags)
+		}
+		return exec.Execute(context.Background(), plan, rt)
+	}
+	for i, payload := range []string{"green", "orange", "orange"} {
+		rec, err := run(payload)
+		if err != nil || !rec.Succeeded {
+			t.Fatalf("execute: %v %v", err, rec.Diagnostic)
+		}
+		if got := rec.Outputs["root.p.consume.result"].String; got != payload || rec.Diagnostic.Steps[1].CacheHit != (i == 2) {
+			t.Fatalf("input %q, output %q, steps %+v", payload, got, rec.Diagnostic.Steps)
+		}
+	}
+	if err := os.WriteFile(lf.Adapters[0].Command, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := run("orange"); err == nil || rec.Succeeded || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("cached result bypassed pin check: err=%v succeeded=%t", err, rec.Succeeded)
 	}
 }

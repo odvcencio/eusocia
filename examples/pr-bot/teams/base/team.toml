@@ -1,0 +1,140 @@
+# Defaults for every team, and the reference for every key.
+#
+# A team is a directory. Its team.toml sets only what differs from the team it
+# extends, and any prompt file it contains replaces the one here with the same
+# name. Unknown keys are errors. Check a team with: prbot check --team DIR
+
+name = "base"
+
+[bot]
+handle = "@pr-bot"     # what people type to call it
+login = "pr-bot[bot]"  # its GitHub account; its own comments are ignored
+
+[repo]
+default = ""           # owner/name for tickets that no component maps
+base = "main"
+branch = "bot/{key}"   # {key} is the ticket key in lower case
+
+# --- Who can start work, and how -------------------------------------------
+
+[intake.github]
+allow = ["OWNER", "MEMBER", "COLLABORATOR"]  # author associations
+auto_address = true    # a review on the bot's own PR starts the fix route
+
+[intake.jira]
+url = ""               # https://your-site.atlassian.net
+projects = []          # project keys the bot may work on
+trigger_label = "bot"  # adding this label starts a build
+trigger_status = ""    # or moving a ticket to this status
+
+[intake.jira.components]
+# "Checkout" = "acme/checkout"
+
+[intake.slack]
+channels = []          # channel IDs where a mention counts
+
+# --- Models and money --------------------------------------------------------
+
+[engine]
+use = "claude"         # claude or buckley; an agent can override it
+run_budget_usd = 15.0  # one run never spends more than this
+parallel = 5           # model processes at once; lower it on a machine with little memory
+# Credential-looking variables are removed from every model process except:
+keep_env = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY", "OPENAI_API_KEY"]
+
+[engine.claude]
+deep = "claude-opus-5-6"
+standard = "claude-sonnet-5-6"
+fast = "claude-haiku-5-5"
+
+[engine.buckley]
+deep = "openai/gpt-6.2-sol"
+standard = "openai/gpt-6-luna"
+fast = "qwen/qwen3.8-flash"
+
+# Prompts are joined in order. repo_instructions lets the agent read CLAUDE.md
+# from the branch. It is off for the agents that judge a change, because the
+# branch under review must not instruct its reviewer.
+
+[agents.plan]
+tier = "deep"
+effort = "high"
+budget_usd = 2.0
+timeout = "15m"
+prompts = ["ground-rules.md", "plan.md"]
+repo_instructions = true
+
+[agents.triage]
+tier = "standard"
+effort = "medium"
+budget_usd = 1.0
+timeout = "10m"
+prompts = ["ground-rules.md", "triage.md", "voice.md"]
+
+[agents.implement]     # writes the code, for builds and for fixes
+tier = "standard"
+effort = "high"
+budget_usd = 4.0
+timeout = "40m"
+prompts = ["ground-rules.md", "implement.md", "voice.md"]
+bash = []              # shell commands it may run, such as "go test *"
+repo_instructions = true
+
+[agents.review]        # runs once per lens, side by side, then looks for gaps
+tier = "standard"      # five readers on this tier found what five on deep did, for less
+effort = "high"
+budget_usd = 1.5
+timeout = "15m"        # a call that gets stuck is tried once more, unless it writes
+prompts = ["ground-rules.md", "review.md", "severity.md", "voice.md"]
+
+[agents.confirm]       # rules on every finding before a person sees it
+tier = "deep"
+effort = "high"
+budget_usd = 1.5
+timeout = "20m"
+prompts = ["ground-rules.md", "confirm.md", "severity.md"]
+
+# --- What a review looks for -------------------------------------------------
+
+[review]
+# The repository's own rules for agents, read from the base branch. A nit has
+# to quote one of these files, so a repository without them gets no nits.
+guidance = ["**/AGENTS.md", "**/CLAUDE.md", "CONTRIBUTING.md"]
+max_passes = 3         # the lenses are pass 1; then look for gaps until a pass finds no P0 or P1
+
+# One reviewer per lens. Add your own by name, or set one to "" to drop it.
+[review.lenses]
+correctness = "Wrong results. Try zero, negative, empty, huge and repeated input on every changed function. Check arithmetic, overflow, and that the change does all of what was asked."
+failure = "What happens when things go wrong. Take every call that can fail and work out what state is left behind when it does. Look for ignored errors, retries, races, lost updates and half-finished work."
+security = "Who can do this, and with what input. Look for missing permission checks, trusted input, injection, and secrets or personal data in logs and errors."
+contract = "Promises. Compare the change with the repository guidance, rule by rule, and with the documented behavior of what it calls. Look for tests that would still pass if the new behavior broke."
+
+# --- When a review is finished ----------------------------------------------
+
+[verify]
+commands = []          # run before every review; a failure is a P0
+timeout = "15m"
+on_review = false      # also run them on other people's PRs (this runs their code)
+
+[converge]
+stop_at = "nit"        # findings at or below this never hold up a change
+max_rounds = 4         # review rounds inside one fix, before a person takes over; at most 6
+max_attempts = 2       # tries one finding gets before a person takes over
+late_severity = "P0"   # lesser findings in code that was already reviewed do not block
+max_nits = 5
+
+[paths]
+deny = [".github/**", "**/.env*", "**/CLAUDE.md", "**/AGENTS.md"]  # the bot never changes these
+ignore = ["**/go.sum", "**/package-lock.json", "**/*.min.js"]      # left out of reviews
+max_diff_bytes = 400000
+
+# --- What the outside world sees ---------------------------------------------
+
+[commit]
+argv = ["git", "commit", "--quiet", "-m", "{message}"]
+
+[publish]
+labels = []
+reviewers = []         # asked only once the change is clean
+jira_comment = true
+slack_channel = ""     # channel ID told about each build
