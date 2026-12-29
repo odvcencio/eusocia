@@ -127,4 +127,4 @@ Kudanetes proves that a **259–350 KB static Kuda binary** can orchestrate root
 
 ## Verified Cross-Compilation Win Today
 
-Even before these enhancements land, Kuda `0.16.0` already statically cross-compiles standalone `dist/kudanetes` to **both** `linux/amd64` and `linux/arm64` (`ELF 64-bit LSB executable, ARM aarch64, statically linked`) with zero external C cross-compiler toolchain in under 2 seconds. See [package-release.sh](../scripts/package-release.sh).
+Even before these enhancements land, Kuda `0.18.0` already statically cross-compiles standalone `dist/kudanetes`, `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` to **both** `linux/amd64` and `linux/arm64` (`ELF 64-bit LSB executable, ARM aarch64, statically linked`) with zero external C cross-compiler toolchain in under 2 seconds. See [build.kd](../build.kd).

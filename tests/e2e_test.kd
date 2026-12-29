@@ -1,0 +1,676 @@
+// Pure-Kuda end-to-end CLI, durable execution, adapter, pr-bot, Shimu UI,
+// WebMCP, HMAC webhook, and Kudanetes cluster verification suite.
+// Replaces tests/e2e_parity_test.py (zero Python, zero Go, zero CGO).
+pkg main
+
+import (
+    kudanetes.cluster
+    std.crypto
+    std.json
+    std.text
+)
+
+var g_out: [262144]u8
+var g_out2: [262144]u8
+var g_http: [131072]u8
+var g_body: [65536]u8
+var g_tmp: [256]u8
+var g_bin: [512]u8
+var g_prbot: [512]u8
+var g_keval: [512]u8
+var g_k8d: [512]u8
+var g_port_cursor: u16 = 23000u16
+
+func b_copy(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func b_has(hay: []u8, needle: []u8) -> bool {
+    return cluster.BytesHasSub(hay, needle)
+}
+
+func join_p(dir: str, rel: []u8, mut dst: []mut u8) -> str {
+    var p = b_copy(dst, dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + b_copy(dst[p..dst.len], rel)
+    return str.from_bytes(dst[0..p])
+}
+
+func dirname_of(path: []u8) -> []u8 {
+    var last = 0usize
+    var found = false
+    for i in 0usize..path.len {
+        if path[i] == 47u8 { last = i; found = true }
+    }
+    if !found { return b"." }
+    if last == 0 { return b"/" }
+    return path[0..last]
+}
+
+func make_abs(path: str, mut dst: []mut u8) -> str uses /env:ro {
+    if path.len > 0 && path.as_bytes()[0] == 47u8 {
+        return path
+    }
+    let pwd = os.env("PWD") ?? "."
+    var rel = path
+    if str.starts_with(rel, "./") { rel = str.slice(rel, 2, rel.len) }
+    return join_p(pwd, rel.as_bytes(), dst)
+}
+
+func read_file_all(path: str, mut dst: []mut u8) -> i64 uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return -1 }
+    let sz = fs.fsize(fd) ?? (dst.len as u64 + 1u64)
+    if sz > (dst.len as u64) { fs.close(fd); return -2 }
+    var off = 0usize
+    let n = sz as usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, dst[off..n]) ?? 0usize
+        if got == 0 { fs.close(fd); return -1 }
+        off = off + got
+    }
+    fs.close(fd)
+    return n as i64
+}
+
+func json_str(obj: []u8, key: []u8) -> []u8 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return b"" }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func run_cmd(bin: str, args: []str, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    *out_len = 0
+    return proc.run(bin, args, b"", g_out[0..g_out.len], out_len, 60000) ?? -1i32
+}
+
+func fail(msg: str, got: []u8) -> i32 uses /io/stderr:wo {
+    eprintln("FAIL: {}", msg)
+    if got.len > 0 {
+        var lim = got.len
+        if lim > 1000 { lim = 1000 }
+        eprintln("  output: {}", str.from_bytes(got[0..lim]))
+    }
+    return 1
+}
+
+func must_ok(label: str, bin: str, args: []str, mut out_len: &mut usize) -> bool uses /proc:exec, /io/stderr:wo {
+    let rc = run_cmd(bin, args, out_len)
+    if rc != 0 {
+        eprintln("FAIL: {} (rc={})", label, rc)
+        var lim = *out_len
+        if lim > 1000 { lim = 1000 }
+        if lim > 0 { eprintln("  output: {}", str.from_bytes(g_out[0..lim])) }
+        return false
+    }
+    return true
+}
+
+func next_addr(mut dst: []mut u8) -> str {
+    g_port_cursor = g_port_cursor + 1u16
+    var pb: [16]u8
+    let ps = text.FormatU64(g_port_cursor as u64, pb[0..16]) ?? b"23001"
+    var p = b_copy(dst, b"127.0.0.1:")
+    p = p + b_copy(dst[p..dst.len], ps)
+    return str.from_bytes(dst[0..p])
+}
+
+// TODO(v0.4-phase2): replace daemon spawn/kill helpers with native proc.spawn/proc.kill once available.
+func spawn_bg(pid_file: str, bin: str, args: []str) -> bool uses /proc:exec {
+    var full: [24]str
+    var fc = 0usize
+    full[fc] = "-c"; fc = fc + 1
+    full[fc] = "pidf=\"$1\"; shift; \"$@\" </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$pidf\""; fc = fc + 1
+    full[fc] = "_"; fc = fc + 1
+    full[fc] = pid_file; fc = fc + 1
+    full[fc] = bin; fc = fc + 1
+    for i in 0usize..args.len {
+        if fc < 24 { full[fc] = args[i]; fc = fc + 1 }
+    }
+    var n = 0usize
+    let rc = proc.run("/bin/sh", full[0..fc], b"", g_out2[0..1024], &mut n, 5000) ?? -1i32
+    return rc == 0
+}
+
+func kill_bg(pid_file: str) uses /fs:rw, /proc:exec {
+    var pbuf: [64]u8
+    let pn = read_file_all(pid_file, pbuf[0..64])
+    if pn > 0 {
+        let pid_s = str.from_bytes(pbuf[0..pn as usize])
+        var kargs: [2]str
+        kargs[0] = "-TERM"
+        kargs[1] = pid_s
+        var n = 0usize
+        let _ = proc.run("/bin/kill", kargs[0..2], b"", g_out2[0..256], &mut n, 3000)
+    }
+    fs.unlink(pid_file)
+}
+
+func wait_http(addr: str, path: []u8, mut status_out: &mut i32) -> usize uses /net:rw, /clock:ro {
+    for _ in 0usize..60 {
+        var st = 0i32
+        let n = cluster.HttpCall(addr, b"GET", path, b"", b"", b"", g_http[0..g_http.len], &mut st)
+        if st > 0 {
+            *status_out = st
+            return n
+        }
+        let deadline = clock.mono_ns() + 50000000u64
+        while clock.mono_ns() < deadline {}
+    }
+    *status_out = 0
+    return 0
+}
+
+func hmac_sha256_sig_header(secret: []u8, body: []u8, mut dst: []mut u8) -> usize {
+    var dig: crypto.Sha256Digest
+    crypto.HmacSha256(secret, body, &mut dig)
+    let hex = b"0123456789abcdef"
+    var p = b_copy(dst, b"sha256=")
+    for i in 0usize..32 {
+        let b = dig.bytes[i]
+        dst[p] = hex[(b >> 4) as usize]
+        dst[p + 1] = hex[(b & 15u8) as usize]
+        p = p + 2
+    }
+    return p
+}
+
+func count_json_array_objects(arr: []u8) -> usize {
+    if arr.len < 2 || arr[0] != 91u8 { return 0 }
+    var pos = json.SkipWs(arr, 1)
+    var cnt = 0usize
+    while pos < arr.len && arr[pos] != 93u8 {
+        if arr[pos] == 44u8 { pos = json.SkipWs(arr, pos + 1); continue }
+        let vs = json.ReadValue(arr, pos)
+        if vs.err != 0 { break }
+        if arr[vs.val.start] == 123u8 { cnt = cnt + 1 }
+        pos = json.SkipWs(arr, vs.val.end)
+    }
+    return cnt
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var bin_arg = "./dist/eusocia"
+    var k8d_arg = ""
+    let argc = os.argc()
+    var ai = 1usize
+    while ai < argc {
+        let a = os.argv(ai)
+        if a == "--binary" { ai = ai + 1; if ai < argc { bin_arg = os.argv(ai) } }
+        else if str.starts_with(a, "--binary=") { bin_arg = str.slice(a, 9, a.len) }
+        else if a == "--kudanetes" { ai = ai + 1; if ai < argc { k8d_arg = os.argv(ai) } }
+        else if str.starts_with(a, "--kudanetes=") { k8d_arg = str.slice(a, 12, a.len) }
+        ai = ai + 1
+    }
+
+    let b = make_abs(bin_arg, g_bin[0..512])
+    let bdir = str.from_bytes(dirname_of(b.as_bytes()))
+    let prbot = join_p(bdir, b"prbot", g_prbot[0..512])
+    let keval = join_p(bdir, b"kuda-eval", g_keval[0..512])
+    var k8d = ""
+    if k8d_arg.len > 0 && fs.exists(k8d_arg) {
+        k8d = make_abs(k8d_arg, g_k8d[0..512])
+    } else if fs.exists("/home/draco/work/kudanetes/dist/kudanetes") {
+        k8d = "/home/draco/work/kudanetes/dist/kudanetes"
+    }
+
+    // Create temp directory /tmp/eusocia-e2e-<pid>
+    var pid_b: [32]u8
+    let pid_s = text.FormatU64(os.pid() as u64, pid_b[0..32]) ?? b"0"
+    var tp = b_copy(g_tmp[0..256], b"/tmp/eusocia-e2e-")
+    tp = tp + b_copy(g_tmp[tp..256], pid_s)
+    let tmp = str.from_bytes(g_tmp[0..tp])
+    let _ = fs.mkdir_all(tmp)
+
+    var out_n = 0usize
+
+    // 1. Version, guide, init
+    var a1: [1]str; a1[0] = "version"
+    if !must_ok("version", b, a1[0..1], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"eusocia v") { return fail("version prefix", g_out[0..out_n]) }
+    var ag: [2]str; ag[0] = "guide"; ag[1] = "recovery"
+    if !must_ok("guide recovery", b, ag[0..2], &mut out_n) { return 1 }
+    ag[1] = "adapters"
+    if !must_ok("guide adapters", b, ag[0..2], &mut out_n) { return 1 }
+
+    var pbuf: [512]u8
+    let init_path = join_p(tmp, b"starter.eus", pbuf[0..512])
+    var ain: [2]str; ain[0] = "init"; ain[1] = init_path
+    if !must_ok("init", b, ain[0..2], &mut out_n) { return 1 }
+    if run_cmd(b, ain[0..2], &mut out_n) == 0 { return fail("double init should fail", g_out[0..out_n]) }
+    var ach: [2]str; ach[0] = "check"; ach[1] = init_path
+    if !must_ok("check starter", b, ach[0..2], &mut out_n) { return 1 }
+
+    // 2. Parse, fmt, check, explain, emit across core recipes + examples/release.eus
+    var recipes: [6]str
+    recipes[0] = "examples/pipeline.eus"
+    recipes[1] = "examples/approval.eus"
+    recipes[2] = "examples/retry.eus"
+    recipes[3] = "examples/partitions.eus"
+    recipes[4] = "examples/release.eus"
+    recipes[5] = "examples/pr-bot/pr-bot.eus"
+    for ri in 0usize..6 {
+        let rf = recipes[ri]
+        var ap: [3]str; ap[0] = "parse"; ap[1] = "--format=units"; ap[2] = rf
+        if !must_ok("parse units", b, ap[0..3], &mut out_n) { return 1 }
+        var af: [2]str; af[0] = "fmt"; af[1] = rf
+        if !must_ok("fmt", b, af[0..2], &mut out_n) { return 1 }
+        var ac: [2]str; ac[0] = "check"; ac[1] = rf
+        if !must_ok("check", b, ac[0..2], &mut out_n) { return 1 }
+        var ae: [3]str; ae[0] = "explain"; ae[1] = "--format=json"; ae[2] = rf
+        if !must_ok("explain", b, ae[0..3], &mut out_n) { return 1 }
+        var aem: [3]str; aem[0] = "emit"; aem[1] = "--target=eusocia-ir-json"; aem[2] = rf
+        if !must_ok("emit ir-json", b, aem[0..3], &mut out_n) { return 1 }
+        if ri == 0 || ri == 1 || ri == 4 {
+            aem[1] = "--target=kudanetes"
+            if !must_ok("emit kudanetes", b, aem[0..3], &mut out_n) { return 1 }
+            if !b_has(g_out[0..out_n], b"kudanetes.io/v1alpha1") {
+                return fail("emit kudanetes missing apiVersion", g_out[0..out_n])
+            }
+        }
+    }
+    // Verify honest EUS4201 for retry backoff on target kudanetes
+    var k8d_retry: [3]str; k8d_retry[0] = "emit"; k8d_retry[1] = "--target=kudanetes"; k8d_retry[2] = "examples/retry.eus"
+    if run_cmd(b, k8d_retry[0..3], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS4201") {
+        return fail("expected EUS4201 retry backoff on kudanetes", g_out[0..out_n])
+    }
+
+    // Verify kuda dialect check/explain on examples/release.eus
+    var rel_em: [3]str; rel_em[0] = "emit"; rel_em[1] = "--target"; rel_em[2] = "kudanetes"
+    var rel_em4: [4]str; rel_em4[0] = "emit"; rel_em4[1] = "--target"; rel_em4[2] = "kudanetes"; rel_em4[3] = "examples/release.eus"
+    if !must_ok("release emit k8d", b, rel_em4[0..4], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"kuda\",\"check\",\"./cmd/eusocia\"") || !b_has(g_out[0..out_n], b"\"kuda\",\"build\",\"-o\",\"dist/eusocia\"") {
+        return fail("release.eus kuda dialect lowering", g_out[0..out_n])
+    }
+    let _ = rel_em
+
+    // Verify static-list for_each scatter expansion & approval gate on kudanetes target
+    let sc_path = join_p(tmp, b"scatter_k8d.eus", pbuf[0..512])
+    let _ = fs.write_file(sc_path, b"pipeline \"sc\" {\n  for t in [\"amd64\", \"arm64\"] {\n    exec \"build\" { argv = [\"echo\", t] }\n  }\n  approve \"ship\" { message = \"ok?\" }\n}\n")
+    rel_em4[3] = sc_path
+    if !must_ok("scatter emit k8d", b, rel_em4[0..4], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"build__0") || !b_has(g_out[0..out_n], b"build__1") || !b_has(g_out[0..out_n], b"\"gate\":true") {
+        return fail("scatter/gate kudanetes emit", g_out[0..out_n])
+    }
+
+    // 3. EUS1203 cycle rejection & EUS4201 honest capability rejection
+    let cyc = join_p(tmp, b"cycle.eus", pbuf[0..512])
+    let _ = fs.write_file(cyc, b"exec \"a\" { after b\n argv = [\"echo\"] }\nexec \"b\" { after a\n argv = [\"echo\"] }\n")
+    ach[1] = cyc
+    if run_cmd(b, ach[0..2], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS1203") {
+        return fail("expected EUS1203 cycle rejection", g_out[0..out_n])
+    }
+    let app_gha = join_p(tmp, b"app_gha.eus", pbuf[0..512])
+    let _ = fs.write_file(app_gha, b"approve \"gate\" { message = \"ship?\" }\n")
+    var ag_chk: [4]str; ag_chk[0] = "check"; ag_chk[1] = "--target"; ag_chk[2] = "github-actions"; ag_chk[3] = app_gha
+    if run_cmd(b, ag_chk[0..4], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS4201") {
+        return fail("expected EUS4201 capability rejection", g_out[0..out_n])
+    }
+
+    // 4. Local DAG run (pipeline.eus, partitions.eus, race, loop..until, idempotency key)
+    var rpipe: [6]str; rpipe[0] = "run"; rpipe[1] = "--dir"; rpipe[2] = tmp; rpipe[3] = "--format"; rpipe[4] = "json"; rpipe[5] = "examples/pipeline.eus"
+    if !must_ok("run pipeline.eus", b, rpipe[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") || !b_has(g_out[0..out_n], b"Hello, Eusocia!") {
+        return fail("pipeline.eus output", g_out[0..out_n])
+    }
+
+    var ocsv_b: [512]u8
+    let ocsv = make_abs("examples/orders.csv", ocsv_b[0..512])
+    var psrc_b: [540]u8
+    var pn = b_copy(psrc_b[0..540], b"source=")
+    pn = pn + b_copy(psrc_b[pn..540], ocsv.as_bytes())
+    var rpart: [6]str; rpart[0] = "run"; rpart[1] = "--dir"; rpart[2] = tmp; rpart[3] = "--param"; rpart[4] = str.from_bytes(psrc_b[0..pn]); rpart[5] = "examples/partitions.eus"
+    if !must_ok("run partitions.eus", b, rpart[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"west batch 0: 2 orders") || !b_has(g_out[0..out_n], b"east batch 0: 1 orders") {
+        return fail("partitions.eus output", g_out[0..out_n])
+    }
+
+    var race_buf: [512]u8
+    let race_eus = join_p(tmp, b"race.eus", race_buf[0..512])
+    let _ = fs.write_file(race_eus, b"race \"r\" {\n  exec \"win\" { argv = [\"echo\", \"won\"] }\n  exec \"lose\" { argv = [\"false\"] }\n}\n")
+    rpipe[5] = race_eus
+    if !must_ok("run race.eus", b, rpipe[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") { return fail("race failed", g_out[0..out_n]) }
+
+    let loop_eus = join_p(tmp, b"loop.eus", pbuf[0..512])
+    let _ = fs.write_file(loop_eus, b"pipeline \"lp\" {\n  loop \"l\"(max = 3) {\n    exec \"tick\" { argv = [\"printf\", \"done\"] }\n  } until tick.stdout == \"done\"\n}\n")
+    rpipe[5] = loop_eus
+    if !must_ok("run loop.eus", b, rpipe[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") { return fail("loop failed", g_out[0..out_n]) }
+
+    let idemp_eus = join_p(tmp, b"idemp.eus", pbuf[0..512])
+    let _ = fs.write_file(idemp_eus, b"exec \"k\" { command = \"echo key=$EUSOCIA_IDEMPOTENCY_KEY\" }\n")
+    rpipe[5] = idemp_eus
+    if !must_ok("run idemp.eus", b, rpipe[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"key=") { return fail("idempotency key missing", g_out[0..out_n]) }
+
+    // 5. Durable wait -> approve -> resume -> ok + status --events + OSC 7501
+    let ap_rec = join_p(tmp, b"approve_ok.eus", pbuf[0..512])
+    let _ = fs.write_file(ap_rec, b"pipeline \"p\" {\n  exec \"step1\" { argv = [\"echo\", \"prep\"] }\n  approve \"gate\" { after step1\n message = \"ok?\" }\n}\n")
+    rpipe[5] = ap_rec
+    if !must_ok("run approve_ok.eus", b, rpipe[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"status\":\"waiting\"") { return fail("expected waiting", g_out[0..out_n]) }
+    var rid_b: [128]u8
+    let rid_raw = json_str(g_out[0..out_n], b"run_id")
+    let rid_len = b_copy(rid_b[0..128], rid_raw)
+    let rid = str.from_bytes(rid_b[0..rid_len])
+    var app_cmd: [6]str; app_cmd[0] = "approve"; app_cmd[1] = "--dir"; app_cmd[2] = tmp; app_cmd[3] = "--decision"; app_cmd[4] = "approve"; app_cmd[5] = rid
+    if !must_ok("approve run", b, app_cmd[0..6], &mut out_n) { return 1 }
+    var res_cmd: [7]str; res_cmd[0] = "resume"; res_cmd[1] = "--dir"; res_cmd[2] = tmp; res_cmd[3] = "--format"; res_cmd[4] = "json"; res_cmd[5] = rid; res_cmd[6] = ap_rec
+    if !must_ok("resume run", b, res_cmd[0..7], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") { return fail("resume expected ok", g_out[0..out_n]) }
+
+    var st_ev: [5]str; st_ev[0] = "status"; st_ev[1] = "--dir"; st_ev[2] = tmp; st_ev[3] = "--events"; st_ev[4] = rid
+    if !must_ok("status --events", b, st_ev[0..5], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"node_waiting") || !b_has(g_out[0..out_n], b"approval_decided") {
+        return fail("status events missing markers", g_out[0..out_n])
+    }
+    var st_osc: [6]str; st_osc[0] = "status"; st_osc[1] = "--dir"; st_osc[2] = tmp; st_osc[3] = "--format"; st_osc[4] = "osc"; st_osc[5] = rid
+    if !must_ok("status osc", b, st_osc[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"7501;state=done:app=eusocia:") { return fail("OSC 7501 missing", g_out[0..out_n]) }
+
+    // 6. Recover --resume
+    var rec_eus_b: [512]u8
+    let rec_eus = join_p(tmp, b"intr.eus", rec_eus_b[0..512])
+    let _ = fs.write_file(rec_eus, b"pipeline \"ip\" {\n  exec \"step1\" { on_interrupt = \"approve\"\n argv = [\"echo\", \"after-crash\"] }\n}\n")
+    var fdir_b: [512]u8
+    let fake_dir = join_p(tmp, b".eusocia/runs/run-crashed-1", fdir_b[0..512])
+    let _ = fs.mkdir_all(fake_dir)
+    var sjson_b: [512]u8
+    var sj = json.JsonInit(512)
+    json.ObjBegin(&mut sj, sjson_b[0..512])
+    json.Key(&mut sj, sjson_b[0..512], b"run_id"); json.StrVal(&mut sj, sjson_b[0..512], b"run-crashed-1")
+    json.Key(&mut sj, sjson_b[0..512], b"pipeline_id"); json.StrVal(&mut sj, sjson_b[0..512], b"ip")
+    json.Key(&mut sj, sjson_b[0..512], b"source_path"); json.StrVal(&mut sj, sjson_b[0..512], rec_eus.as_bytes())
+    json.Key(&mut sj, sjson_b[0..512], b"semantic_plan_hash"); json.StrVal(&mut sj, sjson_b[0..512], b"abc")
+    json.Key(&mut sj, sjson_b[0..512], b"status"); json.StrVal(&mut sj, sjson_b[0..512], b"running")
+    json.Key(&mut sj, sjson_b[0..512], b"seq"); json.I64Val(&mut sj, sjson_b[0..512], 2i64)
+    json.Key(&mut sj, sjson_b[0..512], b"revision"); json.I64Val(&mut sj, sjson_b[0..512], 2i64)
+    json.ObjEnd(&mut sj, sjson_b[0..512])
+    var sp_b: [512]u8
+    let _ = fs.write_file(join_p(fake_dir, b"state.json", sp_b[0..512]), sjson_b[0..sj.pos])
+    let _ = fs.write_file(join_p(fake_dir, b"journal.jsonl", sp_b[0..512]), b"{\"seq\":1,\"kind\":\"run_started\",\"run_id\":\"run-crashed-1\"}\n{\"seq\":2,\"kind\":\"node_started\",\"run_id\":\"run-crashed-1\",\"node_id\":\"root.ip.step1\"}\n")
+    var rec_cmd: [6]str; rec_cmd[0] = "recover"; rec_cmd[1] = "--dir"; rec_cmd[2] = tmp; rec_cmd[3] = "--resume"; rec_cmd[4] = "--format"; rec_cmd[5] = "json"
+    if !must_ok("recover --resume", b, rec_cmd[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"run-crashed-1") || !b_has(g_out[0..out_n], b"waiting") {
+        return fail("recover expected waiting", g_out[0..out_n])
+    }
+
+    // 7. Effect policy EUS1506 & explain --fixtures
+    var fx_dir_b: [512]u8
+    let fx_dir = join_p(tmp, b"fx", fx_dir_b[0..512])
+    let _ = fs.mkdir_all(fx_dir)
+    var fxs_b: [512]u8
+    let fx_schema = join_p(fx_dir, b"fx.adapter.schema.json", fxs_b[0..512])
+    let _ = fs.write_file(fx_schema, b"{\"version\":\"eusocia.adapter/v1\",\"name\":\"fx\",\"dialect\":\"fx\",\"kinds\":[{\"name\":\"unsafe_write\",\"effects\":[\"external.write\"]},{\"name\":\"safe_write\",\"effects\":[\"external.write\",\"idempotent\"]}]}")
+    var fxb_b: [512]u8
+    let fx_bad = join_p(fx_dir, b"bad.eus", fxb_b[0..512])
+    let _ = fs.write_file(fx_bad, b"fx.unsafe_write \"u\" {\n  retry 2\n}\n")
+    var fxc: [4]str; fxc[0] = "check"; fxc[1] = "--adapter-schema"; fxc[2] = fx_schema; fxc[3] = fx_bad
+    if run_cmd(b, fxc[0..4], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS1506") {
+        return fail("expected EUS1506", g_out[0..out_n])
+    }
+    var fxo_b: [512]u8
+    let fx_ok = join_p(fx_dir, b"ok.eus", fxo_b[0..512])
+    let _ = fs.write_file(fx_ok, b"fx.safe_write \"s\" {\n  retry 2\n}\n")
+    var fxf_b: [512]u8
+    let fx_file = join_p(fx_dir, b"fixtures.json", fxf_b[0..512])
+    let _ = fs.write_file(fx_file, b"[{\"node_id\":\"root.s\",\"status\":\"ok\"}]")
+    var ex_fx: [8]str
+    ex_fx[0] = "explain"; ex_fx[1] = "--adapter-schema"; ex_fx[2] = fx_schema; ex_fx[3] = "--fixtures"; ex_fx[4] = fx_file; ex_fx[5] = "--format"; ex_fx[6] = "json"; ex_fx[7] = fx_ok
+    if !must_ok("explain --fixtures", b, ex_fx[0..8], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"effect_policies") || !b_has(g_out[0..out_n], b"\"missing\":0") {
+        return fail("explain fixtures missing fields", g_out[0..out_n])
+    }
+
+    // 8. Pure-Kuda BYO NDJSON adapter (dist/kuda-eval): pin -> verify -> check -> run -> fail_check
+    if fs.exists(keval) {
+        var adir_b: [512]u8
+        let adp_dir = join_p(tmp, b"adp", adir_b[0..512])
+        let _ = fs.mkdir_all(adp_dir)
+        var lock_b: [512]u8
+        let lockf = join_p(adp_dir, b"eusocia.adapters.lock", lock_b[0..512])
+        var pin_cmd: [12]str
+        pin_cmd[0] = "adapters"; pin_cmd[1] = "pin"
+        pin_cmd[2] = "--dialect"; pin_cmd[3] = "kuda_eval"
+        pin_cmd[4] = "--name"; pin_cmd[5] = "kuda-eval"
+        pin_cmd[6] = "--command"; pin_cmd[7] = keval
+        pin_cmd[8] = "--schema"; pin_cmd[9] = "examples/adapters/kuda-eval/adapter.json"
+        pin_cmd[10] = "--out"; pin_cmd[11] = lockf
+        if !must_ok("adapters pin kuda-eval", b, pin_cmd[0..12], &mut out_n) { return 1 }
+        var ver_cmd: [3]str; ver_cmd[0] = "adapters"; ver_cmd[1] = "verify"; ver_cmd[2] = lockf
+        if !must_ok("adapters verify kuda-eval", b, ver_cmd[0..3], &mut out_n) { return 1 }
+        var math_b: [512]u8
+        let math_eus = join_p(adp_dir, b"math.eus", math_b[0..512])
+        let _ = fs.write_file(math_eus, b"use kuda_eval\npipeline \"math\" {\n  kuda_eval.eval \"calc\" { expr = \"(2 + 3) * 7\" }\n}\n")
+        var chk_adp: [4]str; chk_adp[0] = "check"; chk_adp[1] = "--adapter-schema"; chk_adp[2] = "examples/adapters/kuda-eval/adapter.json"; chk_adp[3] = math_eus
+        if !must_ok("check kuda-eval recipe", b, chk_adp[0..4], &mut out_n) { return 1 }
+        var run_adp: [8]str; run_adp[0] = "run"; run_adp[1] = "--dir"; run_adp[2] = adp_dir; run_adp[3] = "--adapter-schema"; run_adp[4] = "examples/adapters/kuda-eval/adapter.json"; run_adp[5] = "--format"; run_adp[6] = "json"; run_adp[7] = math_eus
+        if !must_ok("run kuda-eval recipe", b, run_adp[0..8], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") || !b_has(g_out[0..out_n], b"35") {
+            return fail("kuda-eval live NDJSON result", g_out[0..out_n])
+        }
+        // Fail check returns domain_failed
+        var fail_b: [512]u8
+        let fail_eus = join_p(adp_dir, b"math_fail.eus", fail_b[0..512])
+        let _ = fs.write_file(fail_eus, b"use kuda_eval\nkuda_eval.eval \"bad\" { expr = \"1+1\"\n fail_check = true }\n")
+        run_adp[7] = fail_eus
+        if run_cmd(b, run_adp[0..8], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"domain_failed") {
+            return fail("kuda-eval fail_check", g_out[0..out_n])
+        }
+    }
+
+    // 9. DeltaDB cluster self-check, status (13 tables), egress EUS5102 & budget EUS5101
+    var csc: [2]str; csc[0] = "cluster"; csc[1] = "self-check"
+    if !must_ok("cluster self-check", b, csc[0..2], &mut out_n) { return 1 }
+    csc[1] = "status"
+    if !must_ok("cluster status", b, csc[0..2], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"tables\":13") { return fail("expected 13 cluster tables", g_out[0..out_n]) }
+
+    var cdir_b: [512]u8
+    let cdir = join_p(tmp, b"clust", cdir_b[0..512])
+    var man_b: [512]u8
+    let man_path = join_p(tmp, b"manifest.json", man_b[0..512])
+    let _ = fs.write_file(man_path, b"{\"nodes\":[{\"node_id\":\"n1\",\"addr\":\"127.0.0.1\",\"capacity\":4,\"isolation\":\"local\",\"status\":\"Ready\"}],\"gateways\":[{\"name\":\"gw1\",\"allowlist\":\"api.example.com\",\"secrets\":\"\",\"budget_micros\":1000,\"spent_micros\":0}],\"pools\":[{\"name\":\"p1\",\"isolation\":\"local\",\"warm_target\":0,\"max_capacity\":4,\"status\":\"Ready\"}],\"templates\":[{\"name\":\"t1\",\"image\":\"local\",\"gateway\":\"gw1\",\"pool\":\"p1\",\"idle_timeout_ms\":60000}]}")
+    var capp: [5]str; capp[0] = "cluster"; capp[1] = "apply"; capp[2] = "--dir"; capp[3] = cdir; capp[4] = man_path
+    if !must_ok("cluster apply", b, capp[0..5], &mut out_n) { return 1 }
+    var cclm: [10]str; cclm[0] = "cluster"; cclm[1] = "claim"; cclm[2] = "--dir"; cclm[3] = cdir; cclm[4] = "--template"; cclm[5] = "t1"; cclm[6] = "--pool"; cclm[7] = "p1"; cclm[8] = "--id"; cclm[9] = "c1"
+    if !must_ok("cluster claim", b, cclm[0..10], &mut out_n) { return 1 }
+    var cget: [7]str; cget[0] = "cluster"; cget[1] = "get"; cget[2] = "--dir"; cget[3] = cdir; cget[4] = "--format"; cget[5] = "json"; cget[6] = "actors"
+    if !must_ok("cluster get actors", b, cget[0..7], &mut out_n) { return 1 }
+    var aid_b: [128]u8
+    var aid_n = 0usize
+    let actor_obj_pos = json.SkipWs(g_out[0..out_n], 1)
+    let avs = json.ReadValue(g_out[0..out_n], actor_obj_pos)
+    if avs.err == 0 {
+        aid_n = b_copy(aid_b[0..128], json_str(g_out[avs.val.start..avs.val.end], b"id"))
+    }
+    if aid_n == 0 { return fail("cluster actor id missing", g_out[0..out_n]) }
+    let aid = str.from_bytes(aid_b[0..aid_n])
+    var cinv_ok: [11]str
+    cinv_ok[0] = "cluster"; cinv_ok[1] = "invoke"; cinv_ok[2] = "--dir"; cinv_ok[3] = cdir
+    cinv_ok[4] = "--cost-micros"; cinv_ok[5] = "600"; cinv_ok[6] = "--egress"; cinv_ok[7] = "api.example.com"
+    cinv_ok[8] = aid; cinv_ok[9] = "--"; cinv_ok[10] = "/bin/echo"
+    if !must_ok("cluster invoke ok", b, cinv_ok[0..11], &mut out_n) { return 1 }
+    cinv_ok[5] = "600"
+    if run_cmd(b, cinv_ok[0..11], &mut out_n) != 52 || !b_has(g_out[0..out_n], b"EUS5101") {
+        return fail("expected EUS5101 budget exceed", g_out[0..out_n])
+    }
+    cinv_ok[5] = "10"; cinv_ok[7] = "evil.example.org"
+    if run_cmd(b, cinv_ok[0..11], &mut out_n) != 51 || !b_has(g_out[0..out_n], b"EUS5102") {
+        return fail("expected EUS5102 egress deny", g_out[0..out_n])
+    }
+
+    // 10. Pure-Kuda pr-bot end-to-end demo (zero Go, zero demo.sh)
+    if fs.exists(prbot) {
+        var pd1: [2]str; pd1[0] = "demo"; pd1[1] = "clean"
+        if !must_ok("prbot demo clean", prbot, pd1[0..2], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"----- review") || !b_has(g_out[0..out_n], b"----- second-look") {
+            return fail("prbot demo clean missing stages", g_out[0..out_n])
+        }
+        pd1[1] = "build"
+        if !must_ok("prbot demo build", prbot, pd1[0..2], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"----- build") { return fail("prbot demo build missing stage", g_out[0..out_n]) }
+    }
+
+    // 11. Shimu SSR/partial-nav UI, 15-tool WebMCP, SSE /events, -32009 revision check
+    var ui_addr_b: [64]u8
+    let ui_addr = next_addr(ui_addr_b[0..64])
+    var ui_port_s = str.slice(ui_addr, 10, ui_addr.len)
+    var ui_pid_b: [512]u8
+    let ui_pid = join_p(tmp, b"ui.pid", ui_pid_b[0..512])
+    var ui_args: [6]str; ui_args[0] = "ui"; ui_args[1] = "--dir"; ui_args[2] = tmp; ui_args[3] = "--port"; ui_args[4] = ui_port_s; ui_args[5] = ap_rec
+    if !spawn_bg(ui_pid, b, ui_args[0..6]) { return fail("spawn ui", b"") }
+    var hst = 0i32
+    var hn = wait_http(ui_addr, b"/webmcp.json", &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"webmcp-v1") {
+        kill_bg(ui_pid)
+        return fail("webmcp.json", g_http[0..hn])
+    }
+    let tools_f = json.Field(g_http[0..hn], b"tools")
+    if tools_f.err != 0 || count_json_array_objects(g_http[tools_f.val.start..tools_f.val.end]) != 15 {
+        kill_bg(ui_pid)
+        return fail("expected 15 webmcp tools", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"GET", b"/", b"", b"", b"", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"<!doctype html>") || !b_has(g_http[0..hn], b"Shimu") {
+        kill_bg(ui_pid)
+        return fail("Shimu SSR /", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"GET", b"/runs", b"", b"", b"", g_http[0..g_http.len], &mut hst)
+    if hst != 200 { kill_bg(ui_pid); return fail("Shimu /runs", g_http[0..hn]) }
+    hn = cluster.HttpCall(ui_addr, b"GET", b"/cluster", b"", b"", b"", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"Cluster Topology") {
+        kill_bg(ui_pid)
+        return fail("Shimu /cluster", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"GET", b"/static/app.js", b"", b"", b"", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"modelContext") {
+        kill_bg(ui_pid)
+        return fail("static app.js", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"GET", b"/events", b"", b"", b"", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"event: snapshot") {
+        kill_bg(ui_pid)
+        return fail("SSE /events", g_http[0..hn])
+    }
+    // Check X-Shimu-Nav: 1 partial response via pure-Kuda HttpCallWithHeaders (zero curl)
+    hn = cluster.HttpCallWithHeaders(ui_addr, b"GET", b"/cluster", b"", b"", b"X-Shimu-Nav: 1\r\n", b"", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || b_has(g_http[0..hn], b"<!doctype html>") || !b_has(g_http[0..hn], b"Cluster Topology") || !b_has(g_http[0..hn], b"Webhooks") {
+        kill_bg(ui_pid)
+        return fail("X-Shimu-Nav partial /cluster", g_http[0..hn])
+    }
+    // WebMCP JSON-RPC: inspect_cluster & -32009 revision conflict
+    hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_cluster\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":13") {
+        kill_bg(ui_pid)
+        return fail("MCP inspect_cluster", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"start\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"\"status\":\"waiting\"") {
+        kill_bg(ui_pid)
+        return fail("MCP start", g_http[0..hn])
+    }
+    let res_obj = json.Field(g_http[0..hn], b"result")
+    var wrid_b: [128]u8
+    var wrid_n = 0usize
+    if res_obj.err == 0 {
+        wrid_n = b_copy(wrid_b[0..128], json_str(g_http[res_obj.val.start..res_obj.val.end], b"run_id"))
+    }
+    var mconf = json.JsonInit(1024)
+    json.ObjBegin(&mut mconf, g_body[0..1024])
+    json.Key(&mut mconf, g_body[0..1024], b"jsonrpc"); json.StrVal(&mut mconf, g_body[0..1024], b"2.0")
+    json.Key(&mut mconf, g_body[0..1024], b"id"); json.I64Val(&mut mconf, g_body[0..1024], 3i64)
+    json.Key(&mut mconf, g_body[0..1024], b"method"); json.StrVal(&mut mconf, g_body[0..1024], b"tools/call")
+    json.Key(&mut mconf, g_body[0..1024], b"params")
+    json.ObjBegin(&mut mconf, g_body[0..1024])
+    json.Key(&mut mconf, g_body[0..1024], b"name"); json.StrVal(&mut mconf, g_body[0..1024], b"approve")
+    json.Key(&mut mconf, g_body[0..1024], b"arguments")
+    json.ObjBegin(&mut mconf, g_body[0..1024])
+    json.Key(&mut mconf, g_body[0..1024], b"run_id"); json.StrVal(&mut mconf, g_body[0..1024], wrid_b[0..wrid_n])
+    json.Key(&mut mconf, g_body[0..1024], b"expected_revision"); json.I64Val(&mut mconf, g_body[0..1024], 9999i64)
+    json.ObjEnd(&mut mconf, g_body[0..1024])
+    json.ObjEnd(&mut mconf, g_body[0..1024])
+    json.ObjEnd(&mut mconf, g_body[0..1024])
+    hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", g_body[0..mconf.pos], g_http[0..g_http.len], &mut hst)
+    kill_bg(ui_pid)
+    if hst != 200 || !b_has(g_http[0..hn], b"-32009") {
+        return fail("MCP expected -32009 conflict", g_http[0..hn])
+    }
+
+    // 12. HMAC-SHA256 serve webhook (202 on valid sig, 401 on bad sig)
+    var wh_addr_b: [64]u8
+    let wh_addr = next_addr(wh_addr_b[0..64])
+    var wh_pid_b: [512]u8
+    let wh_pid = join_p(tmp, b"wh.pid", wh_pid_b[0..512])
+    let secret = b"top-secret-key"
+    var wh_args: [8]str
+    wh_args[0] = "serve"; wh_args[1] = "--dir"; wh_args[2] = tmp
+    wh_args[3] = "--webhook-addr"; wh_args[4] = wh_addr
+    wh_args[5] = "--webhook-secret"; wh_args[6] = "top-secret-key"
+    wh_args[7] = "examples/pipeline.eus"
+    if !spawn_bg(wh_pid, b, wh_args[0..8]) { return fail("spawn serve", b"") }
+    hn = wait_http(wh_addr, b"/healthz", &mut hst)
+    if hst != 200 { kill_bg(wh_pid); return fail("serve /healthz", g_http[0..hn]) }
+    let payload = b"{\"event\":\"push\"}"
+    var sig_hdr: [128]u8
+    let sig_n = hmac_sha256_sig_header(secret, payload, sig_hdr[0..128])
+    var wurl_b: [128]u8
+    var wp = b_copy(wurl_b[0..128], b"http://"); wp = wp + b_copy(wurl_b[wp..128], wh_addr.as_bytes()); wp = wp + b_copy(wurl_b[wp..128], b"/webhook")
+    var sh_b: [160]u8
+    var shp = b_copy(sh_b[0..160], b"X-Hub-Signature-256: "); shp = shp + b_copy(sh_b[shp..160], sig_hdr[0..sig_n])
+    if fs.exists("/usr/bin/curl") {
+        var wc: [10]str
+        wc[0] = "-sS"; wc[1] = "-o"; wc[2] = "/dev/null"; wc[3] = "-w"; wc[4] = "%{http_code}"
+        wc[5] = "-H"; wc[6] = "Content-Type: application/json"
+        wc[7] = "-H"; wc[8] = str.from_bytes(sh_b[0..shp])
+        wc[9] = str.from_bytes(wurl_b[0..wp])
+        var wc_full: [12]str
+        for wi in 0usize..10 { wc_full[wi] = wc[wi] }
+        wc_full[10] = "-d"; wc_full[11] = "{\"event\":\"push\"}"
+        let _ = run_cmd("/usr/bin/curl", wc_full[0..12], &mut out_n)
+        if !b_has(g_out[0..out_n], b"202") { kill_bg(wh_pid); return fail("webhook expected 202", g_out[0..out_n]) }
+        wc_full[8] = "X-Hub-Signature-256: sha256=0000000000000000000000000000000000000000000000000000000000000000"
+        let _ = run_cmd("/usr/bin/curl", wc_full[0..12], &mut out_n)
+        if !b_has(g_out[0..out_n], b"401") { kill_bg(wh_pid); return fail("webhook expected 401", g_out[0..out_n]) }
+    }
+    kill_bg(wh_pid)
+
+    // 13. Live `eusocia run --cluster` against standalone kudanetes (if present)
+    if k8d.len > 0 && fs.exists(k8d) {
+        var kaddr_b: [64]u8
+        let kaddr = next_addr(kaddr_b[0..64])
+        var kdir_b: [512]u8
+        let kdir = join_p(tmp, b"k8d_srv", kdir_b[0..512])
+        var kpid_b: [512]u8
+        let kpid = join_p(tmp, b"k8d.pid", kpid_b[0..512])
+        var kargs: [8]str
+        kargs[0] = "server"; kargs[1] = "--dir"; kargs[2] = kdir
+        kargs[3] = "--listen"; kargs[4] = kaddr
+        kargs[5] = "--token"; kargs[6] = "k8d-tok"; kargs[7] = "--node-num=1"
+        if !spawn_bg(kpid, k8d, kargs[0..8]) { return fail("spawn kudanetes server", b"") }
+        hn = wait_http(kaddr, b"/healthz", &mut hst)
+        if hst != 200 { kill_bg(kpid); return fail("kudanetes /healthz", g_http[0..hn]) }
+        var cr_args: [10]str
+        cr_args[0] = "run"; cr_args[1] = "--dir"; cr_args[2] = tmp
+        cr_args[3] = "--cluster"; cr_args[4] = kaddr
+        cr_args[5] = "--cluster-token"; cr_args[6] = "k8d-tok"
+        cr_args[7] = "--format"; cr_args[8] = "json"
+        cr_args[9] = race_eus
+        let crc = run_cmd(b, cr_args[0..10], &mut out_n)
+        kill_bg(kpid)
+        if crc != 0 || !b_has(g_out[0..out_n], b"\"target_id\":\"kudanetes\"") || !b_has(g_out[0..out_n], b"\"succeeded\":true") {
+            return fail("eusocia run --cluster race", g_out[0..out_n])
+        }
+    }
+
+    println("ALL PURE-KUDA E2E TESTS PASSED")
+    return 0
+}

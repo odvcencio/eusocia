@@ -3,10 +3,9 @@
 The bot reviews a change once, thoroughly. A person accepts or declines what it found, from a menu. The bot fixes everything accepted in one go, reviews its own fix, and asks for a human reviewer only when the change is clean. It runs on `claude -p` or `buckley -p`.
 
 ```sh
-cd examples/pr-bot
-./demo.sh clean      # review, your menu, one fix, then a second look with no memory
-./demo.sh fix        # fix, answer or decline what people wrote in a review
-./demo.sh build      # turn a ticket into a PR
+dist/prbot demo clean      # review, your menu, one fix, then a second look with no memory
+dist/prbot demo fix        # fix, answer or decline what people wrote in a review
+dist/prbot demo build      # turn a ticket into a PR
 ```
 
 The demo needs Go, git, `eusocia` and a signed-in `claude` on your path. It works on a throwaway repository and prints what it would post. Nothing leaves your machine except the model calls. On Claude, `clean` took 16 minutes and cost $8.39 on 22 December 2026: $1.17 for the review, $5.90 for fixing 18 problems, and $1.31 for the second look.

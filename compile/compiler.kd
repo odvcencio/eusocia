@@ -591,6 +591,10 @@ func lower_block_items(
                     children[child_cnt] = child_idx
                     child_cnt = child_cnt + 1
                 }
+                if is_seq && last_node_id.Len > 0 {
+                    edge_cnt = add_edge_to_region(p, reg_idx, last_node_id, rid, ir.EdgeKind.RequiresSuccess, edges[0..256], edge_cnt)
+                }
+                last_node_id = rid
             }
         } else if it.Kind == syntax.ItemKind.ExprItem && it.ExprIdx != syntax.AST_NONE {
             let ex = c.ast.Exprs[it.ExprIdx as usize]
@@ -729,6 +733,20 @@ func lower_expr_node(
             }
             let _ = lower_block_items(c, p, ds, child_idx, rid, ex.ArgStart, ex.ArgCount, &mut rctrl, depth + 1)
             p.Regions[child_idx as usize].Controls = rctrl
+            // Promote scatter(max = N) { from = [...] } into a collection-backed region.
+            if rkind == ir.RegionKind.Scatter && !p.Regions[child_idx as usize].HasCollection {
+                for ci in 0u32..p.Regions[child_idx as usize].ConfigCount {
+                    let ca = p.Attrs[p.AttrRefs[(p.Regions[child_idx as usize].ConfigStart + ci) as usize] as usize]
+                    if ir.StrEqLit(p, ca.Name, "from") {
+                        p.Regions[child_idx as usize].HasCollection = true
+                        p.Regions[child_idx as usize].CollectionIdx = ca.ExprIdx
+                        if p.Regions[child_idx as usize].BindVar.Len == 0 {
+                            p.Regions[child_idx as usize].BindVar = ir.PutStr(p, "item")
+                        }
+                        break
+                    }
+                }
+            }
             if *child_cnt < 128 {
                 children[*child_cnt] = child_idx
                 *child_cnt = *child_cnt + 1
@@ -894,7 +912,12 @@ func lower_expr_node(
     let eff_start = p.EffectCount as u32
     var eff_count = 0u32
     if !ir.StrEqLit(p, dial_ref, "core") && !ir.StrEqLit(p, dial_ref, "std") {
-        let eff_csv = dialect.GetKindEffects(c.reg, ir.GetBytes(p, dial_ref), ir.GetBytes(p, name_ref))
+        var eff_csv = b""
+        if ir.StrEqLit(p, dial_ref, "kuda") {
+            eff_csv = dialect.KudaDefaultEffects(ir.GetStr(p, name_ref))
+        } else {
+            eff_csv = dialect.GetKindEffects(c.reg, ir.GetBytes(p, dial_ref), ir.GetBytes(p, name_ref))
+        }
         if eff_csv.len > 0 {
             var es = 0usize
             while es < eff_csv.len {
@@ -1055,6 +1078,18 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
                     let a = p.Attrs[(n.ConfigStart + ai) as usize]
                     if !dialect.IsAllowedCoreAttr(kn, ir.GetStr(p, a.Name)) {
                         diag.AddError(ds, "EUS1103", "unknown attribute for core kind")
+                    }
+                }
+            }
+        } else if ir.StrEqLit(p, n.KindDialect, "kuda") {
+            let kn = ir.GetStr(p, n.KindName)
+            if !dialect.IsKudaKind(kn) {
+                diag.AddError(ds, "EUS1102", "unknown kind in kuda dialect")
+            } else {
+                for ai in 0u32..n.ConfigCount {
+                    let a = p.Attrs[(n.ConfigStart + ai) as usize]
+                    if !dialect.IsAllowedKudaAttr(kn, ir.GetStr(p, a.Name)) {
+                        diag.AddError(ds, "EUS1103", "unknown attribute for kuda kind")
                     }
                 }
             }

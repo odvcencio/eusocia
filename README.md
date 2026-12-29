@@ -11,7 +11,7 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.16.0** (`deltadb@v0.6.0`), build from source with zero Go and zero CGO:
 
 ```sh
-./scripts/build-kuda.sh dist/eusocia
+kuda run build.kd -- build
 dist/eusocia version
 dist/eusocia init
 dist/eusocia check pipeline.eus
@@ -19,7 +19,7 @@ dist/eusocia explain pipeline.eus
 dist/eusocia run --format json pipeline.eus
 
 # Durable ops, adapters & persistent DeltaDB history
-dist/eusocia adapters pin --dialect demo --command ./demo-adapter --schema demo.adapter.schema.json
+dist/eusocia adapters pin --dialect kuda_eval --name kuda-eval --command ./dist/kuda-eval --schema examples/adapters/kuda-eval/adapter.json
 dist/eusocia recover --resume
 dist/eusocia backfill --param day --range 1..3 --dry-run pipeline.eus
 dist/eusocia cron install --every 1h --name my-job pipeline.eus
@@ -27,13 +27,13 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.1.0
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.4.0
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
-./examples/pr-bot/demo.sh clean                # runs pure-Kuda dist/prbot (zero Go)
+dist/prbot demo clean                           # pure-Kuda pr-bot demo (zero Go, zero sh)
 
 # Multi-arch static release packaging (linux/amd64 + linux/arm64 + SHA256SUMS)
-./scripts/package-release.sh
+kuda run build.kd -- release
 
 # Built-in `eusocia cluster` commands backed by kudanetes.cluster
 dist/eusocia cluster self-check
@@ -165,7 +165,7 @@ Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotr
 
 ### Native Kuda parser
 
-Run `scripts/build-kuda.sh` to build `dist/eusocia-kuda` from the checked-in grammar. The build uses Kuda’s `cmd/kuda-grammar` converter and needs no Go toolchain. Set `KUDA_ROOT` to your Kuda checkout (default `../kuda`) and `KUDA` to the compiler executable if it is outside your path and the checkout’s `dist` directory.
+Run `kuda run build.kd -- build` to build `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` with zero Go, zero Python, and zero shell scripts.
 
 ```sh
 dist/eusocia-kuda parse --format json examples/pipeline.eus

@@ -387,10 +387,10 @@ Eusocia can compile source against built-in dialects, Go-provided dialects, or a
 
 Follow these steps to try an out-of-process adapter.
 
-1. Open the [Python `py.eval` adapter example](../examples/adapters/python-eval/README.md). It implements the `eusocia.adapter/v1` NDJSON protocol with `prepare`, `invoke`, `event`, and `result` messages. Its Python 3 standard-library implementation evaluates basic math expressions using an AST allowlist.
-2. Declare the adapter dialect and kind in Eusocia source. The example schema defines dialect `py`, kind `eval`, and a required string attribute named `expr`. The example uses `py.eval "calc"` with `expr = "(2 + 3) * 7"`.
-3. Check a source file against the adapter schema with `go run ./cmd/eusocia check --adapter-schema examples/adapters/python-eval/adapter.schema.json /tmp/math.eus`. The schema makes the adapter kind available for checking and compilation. It does not change the Eusocia grammar.
-4. Before running an adapter, pin its command and SHA-256 digest in `eusocia.adapters.lock`. The example README shows how to make the script executable, calculate its digest with `sha256sum`, and verify the lock with `go run ./cmd/eusocia adapters verify eusocia.adapters.lock`. Verification checks the pinned command digest.
+1. Open the [pure-Kuda `kuda_eval.eval` adapter example](../examples/adapters/kuda-eval/README.md). It implements the `eusocia.adapter/v1` NDJSON protocol with `prepare`, `invoke`, `event`, and `result` messages using a zero-alloc pure-Kuda recursive-descent parser.
+2. Declare the adapter dialect and kind in Eusocia source. The example schema defines dialect `kuda_eval`, kind `eval`, and a required string attribute named `expr`. The example uses `kuda_eval.eval "calc"` with `expr = "(2 + 3) * 7"`.
+3. Check a source file against the adapter schema with `./dist/eusocia check --adapter-schema examples/adapters/kuda-eval/adapter.json /tmp/math.eus`. The schema makes the adapter kind available for checking and compilation. It does not change the Eusocia grammar.
+4. Before running an adapter, pin its binary and SHA-256 digest in `eusocia.adapters.lock` using `./dist/eusocia adapters pin --dialect kuda_eval --name kuda-eval --command ./dist/kuda-eval --schema examples/adapters/kuda-eval/adapter.json`, and verify with `./dist/eusocia adapters verify eusocia.adapters.lock`. Verification checks the pinned command digest.
 
 For Go integrations, package `compile` provides `compile.Source(filename string, src []byte, opts Options) (*eusocia.IR, []eusocia.Diagnostic, error)`. `compile.Options` accepts `Dialects []eusocia.Dialect` and `AdapterSchemas []string`, as well as target, parameter, and compilation settings. Adapter schema paths are loaded as manifests and registered as dialects. `compile.Source` compiles to IR without executing adapters.
 

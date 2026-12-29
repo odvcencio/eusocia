@@ -1,0 +1,265 @@
+#!/usr/bin/env -S kuda run
+// Pure-Kuda build, test, e2e, and cross-compile release script for Eusocia.
+// Replaces scripts/build-kuda.sh, scripts/package-release.sh, and scripts/package.sh.
+// Usage: kuda run build.kd -- [build|test|e2e|release|all|clean]
+pkg main
+
+import (
+    std.crypto
+    std.fs as stdfs
+)
+
+var g_hash_buf: [65536]u8
+var g_cmd_out: [65536]u8
+var g_sum_buf: [4096]u8
+var g_list_buf: [65536]u8
+
+func b_copy(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func find_in_path(name: str, mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    if name.len > 0 && name.as_bytes()[0] == 47u8 { return name }
+    let path_env = os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let pb = path_env.as_bytes()
+    var s = 0usize
+    while s <= pb.len {
+        var e = s
+        while e < pb.len && pb[e] != 58u8 { e = e + 1 }
+        if e > s {
+            var p = b_copy(dst, pb[s..e])
+            if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+            p = p + b_copy(dst[p..dst.len], name.as_bytes())
+            let cand = str.from_bytes(dst[0..p])
+            if fs.exists(cand) { return cand }
+        }
+        if e >= pb.len { break }
+        s = e + 1
+    }
+    return name
+}
+
+func kuda_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let k = os.env("KUDA") ?? ""
+    if k.len > 0 { return find_in_path(k, dst) }
+    return find_in_path("kuda", dst)
+}
+
+func run_step(label: str, bin: str, args: []str) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    println("[build.kd] {}", label)
+    var got = 0usize
+    let rc = proc.run(bin, args, b"", g_cmd_out[0..g_cmd_out.len], &mut got, 180000) ?? -1i32
+    if got > 0 {
+        print("{}", str.from_bytes(g_cmd_out[0..got]))
+    }
+    if rc != 0 {
+        eprintln("[build.kd] FAILED: {} (rc={})", label, rc)
+        return false
+    }
+    return true
+}
+
+func file_sha256_hex(path: str, mut out: []mut u8) -> usize uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return 0 }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var off = 0u64
+    while true {
+        let got = fs.pread(fd, off, g_hash_buf[0..g_hash_buf.len]) ?? 0usize
+        if got == 0 { break }
+        crypto.Sha256Update(&mut st, g_hash_buf[0..got])
+        off = off + (got as u64)
+    }
+    fs.close(fd)
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hex = b"0123456789abcdef"
+    if out.len < 64 { return 0 }
+    for i in 0usize..32 {
+        let b = dig.bytes[i]
+        out[i * 2] = hex[(b >> 4) as usize]
+        out[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 64
+}
+
+func build_one(kbin: str, pkg_path: str, out_path: str, check_first: bool) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if check_first {
+        var cargs: [3]str
+        cargs[0] = "check"
+        cargs[1] = "--no-cache"
+        cargs[2] = pkg_path
+        if !run_step(pkg_path, kbin, cargs[0..3]) { return false }
+    }
+    var bargs: [5]str
+    bargs[0] = "build"
+    bargs[1] = "--no-cache"
+    bargs[2] = "-o"
+    bargs[3] = out_path
+    bargs[4] = pkg_path
+    return run_step(out_path, kbin, bargs[0..5])
+}
+
+func cmd_build() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var kbuf: [512]u8
+    let kbin = kuda_bin(kbuf[0..512])
+    let _ = fs.mkdir_all("dist")
+    if !build_one(kbin, "./cmd/eusocia", "dist/eusocia", true) { return 1 }
+    if !build_one(kbin, "./cmd/prbot", "dist/prbot", true) { return 1 }
+    if !build_one(kbin, "examples/adapters/kuda-eval/main.kd", "dist/kuda-eval", true) { return 1 }
+    println("[build.kd] built dist/eusocia, dist/prbot, dist/kuda-eval")
+    return 0
+}
+
+func cmd_test() -> i32 uses /fs:ro, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var kbuf: [512]u8
+    let kbin = kuda_bin(kbuf[0..512])
+    let out = "/tmp/eusocia-kuda-tests"
+    if !build_one(kbin, "tests/kuda_unit_test.kd", out, false) { return 1 }
+    var empty: [0]str
+    if !run_step("unit tests", out, empty[0..0]) { return 1 }
+    return 0
+}
+
+func cmd_e2e(extra_args: []str) -> i32 uses /fs:ro, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var kbuf: [512]u8
+    let kbin = kuda_bin(kbuf[0..512])
+    let out = "/tmp/eusocia-e2e-tests"
+    if !build_one(kbin, "tests/e2e_test.kd", out, false) { return 1 }
+    var rargs: [16]str
+    rargs[0] = "--binary"
+    rargs[1] = "./dist/eusocia"
+    var rc_n = 2usize
+    for i in 0usize..extra_args.len {
+        if rc_n < 16 {
+            rargs[rc_n] = extra_args[i]
+            rc_n = rc_n + 1
+        }
+    }
+    if !run_step("e2e tests", out, rargs[0..rc_n]) { return 1 }
+    return 0
+}
+
+func unlink_dir_files(dir: str) uses /fs:rw {
+    let _ = stdfs.RemoveAll(dir)
+}
+
+func cmd_clean() -> i32 uses /fs:rw, /io/stdout:wo {
+    fs.unlink("dist/eusocia")
+    fs.unlink("dist/prbot")
+    fs.unlink("dist/kuda-eval")
+    let _ = stdfs.RemoveAll("dist/release")
+    println("[build.kd] cleaned dist outputs")
+    return 0
+}
+
+func cmd_release() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var kbuf: [512]u8
+    let kbin = kuda_bin(kbuf[0..512])
+    let reldir = "dist/release"
+    unlink_dir_files(reldir)
+    let _ = fs.mkdir_all(reldir)
+
+    var plats: [2]str
+    plats[0] = "linux/amd64"
+    plats[1] = "linux/arm64"
+    var tags: [2]str
+    tags[0] = "linux-amd64"
+    tags[1] = "linux-arm64"
+    var bins: [3]str
+    bins[0] = "eusocia"
+    bins[1] = "prbot"
+    bins[2] = "kuda-eval"
+    var pkgs: [3]str
+    pkgs[0] = "./cmd/eusocia"
+    pkgs[1] = "./cmd/prbot"
+    pkgs[2] = "examples/adapters/kuda-eval/main.kd"
+
+    var sp = 0usize
+    for pi in 0usize..2 {
+        var plat_flag_b: [64]u8
+        var pfp = b_copy(plat_flag_b[0..64], b"--platform=")
+        pfp = pfp + b_copy(plat_flag_b[pfp..64], plats[pi].as_bytes())
+        let plat_flag = str.from_bytes(plat_flag_b[0..pfp])
+
+        for bi in 0usize..3 {
+            var name_b: [128]u8
+            var np = b_copy(name_b[0..128], bins[bi].as_bytes())
+            name_b[np] = 45u8; np = np + 1
+            np = np + b_copy(name_b[np..128], tags[pi].as_bytes())
+            let fname = name_b[0..np]
+
+            var out_b: [256]u8
+            var op = b_copy(out_b[0..256], reldir.as_bytes())
+            out_b[op] = 47u8; op = op + 1
+            op = op + b_copy(out_b[op..256], fname)
+            let out_path = str.from_bytes(out_b[0..op])
+
+            var bargs: [6]str
+            bargs[0] = "build"
+            bargs[1] = "--no-cache"
+            bargs[2] = plat_flag
+            bargs[3] = "-o"
+            bargs[4] = out_path
+            bargs[5] = pkgs[bi]
+            if !run_step(out_path, kbin, bargs[0..6]) { return 1 }
+
+            var hex: [64]u8
+            let hn = file_sha256_hex(out_path, hex[0..64])
+            if hn != 64 {
+                eprintln("[build.kd] failed to hash {}", out_path)
+                return 1
+            }
+            sp = sp + b_copy(g_sum_buf[sp..g_sum_buf.len], hex[0..64])
+            sp = sp + b_copy(g_sum_buf[sp..g_sum_buf.len], b"  ")
+            sp = sp + b_copy(g_sum_buf[sp..g_sum_buf.len], fname)
+            sp = sp + b_copy(g_sum_buf[sp..g_sum_buf.len], b"\n")
+        }
+    }
+
+    let _ = fs.write_file("dist/release/SHA256SUMS", g_sum_buf[0..sp])
+    println("[build.kd] wrote dist/release/SHA256SUMS:")
+    print("{}", str.from_bytes(g_sum_buf[0..sp]))
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    var cmd = "build"
+    var extra_start = 1usize
+    if argc >= 2 {
+        cmd = os.argv(1)
+        extra_start = 2usize
+    }
+    if cmd == "--" && argc >= 3 {
+        cmd = os.argv(2)
+        extra_start = 3usize
+    }
+    var extra: [14]str
+    var ec = 0usize
+    var i = extra_start
+    while i < argc && ec < 14 {
+        extra[ec] = os.argv(i)
+        ec = ec + 1
+        i = i + 1
+    }
+
+    if cmd == "build" { return cmd_build() }
+    if cmd == "test" { return cmd_test() }
+    if cmd == "e2e" { return cmd_e2e(extra[0..ec]) }
+    if cmd == "release" { return cmd_release() }
+    if cmd == "clean" { return cmd_clean() }
+    if cmd == "all" {
+        var rc = cmd_build()
+        if rc != 0 { return rc }
+        rc = cmd_test()
+        if rc != 0 { return rc }
+        return cmd_e2e(extra[0..ec])
+    }
+    eprintln("usage: kuda run build.kd -- [build|test|e2e|release|all|clean]")
+    return 2
+}

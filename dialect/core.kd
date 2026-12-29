@@ -138,3 +138,26 @@ func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
     }
     return true
 }
+
+// First-class built-in kuda@1 dialect (kuda.check, kuda.fmt, kuda.build, kuda.test, kuda.run).
+func IsKudaKind(name: str) -> bool {
+    return name == "check" || name == "fmt" || name == "build" || name == "test" || name == "run"
+}
+
+func KudaDefaultEffects(name: str) -> []u8 {
+    if name == "check" || name == "fmt" {
+        return b"pure"
+    }
+    if name == "build" {
+        return b"filesystem.write,idempotent"
+    }
+    return b"execute"
+}
+
+func IsAllowedKudaAttr(kind: str, attr: str) -> bool {
+    let _ = kind
+    return is_common_exec_attr(attr) ||
+        attr == "package" || attr == "file" || attr == "target" || attr == "platform" ||
+        attr == "output" || attr == "out" || attr == "no_cache" || attr == "log_level" ||
+        attr == "seal" || attr == "args" || attr == "flags" || attr == "command" || attr == "argv"
+}

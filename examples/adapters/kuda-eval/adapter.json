@@ -1,14 +1,15 @@
 {
   "version": "eusocia.adapter/v1",
-  "name": "python-eval",
-  "dialect": "py",
+  "name": "kuda-eval",
+  "dialect": "kuda_eval",
   "dialect_version": "1",
-  "description": "Example BYO Python 3 stdio adapter: safely evaluates basic math expressions.",
+  "description": "Example BYO pure-Kuda stdio adapter: safely evaluates basic math expressions.",
   "kinds": [
     {
       "name": "eval",
       "description": "Safely evaluate a basic numeric math expression.",
       "requires_label": true,
+      "effects": ["pure"],
       "attributes": {
         "expr": {
           "type": "string",

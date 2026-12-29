@@ -12,6 +12,7 @@ import (
     eusocia.journal
     std.crypto
     std.json
+    std.text
 )
 
 var g_csv: dataset.Table
@@ -123,6 +124,15 @@ func resolve_expr_str(p: &ir.Program, st: &journal.RunState, opts: &RunOptions, 
         let v = p.Values[ex.LitIdx as usize]
         if v.Kind == ir.ValueKind.String || v.Kind == ir.ValueKind.Command || v.Kind == ir.ValueKind.Path || v.Kind == ir.ValueKind.Decimal {
             return ir.GetStr(p, v.Text)
+        }
+        if v.Kind == ir.ValueKind.Bool {
+            if v.BoolVal { return "true" }
+            return "false"
+        }
+        if v.Kind == ir.ValueKind.Int {
+            var nb: [32]u8
+            let s = text.FormatI64(v.IntVal, nb[0..32]) ?? b"0"
+            return stash_env_str(str.from_bytes(s))
         }
         if v.Kind == ir.ValueKind.SecretRef || v.Kind == ir.ValueKind.EnvRef {
             let val = os.env(ir.GetStr(p, v.Text)) ?? ""
@@ -701,7 +711,12 @@ func exec_single_node(
     }
 
     // Non-core dialect execution via pinned out-of-process NDJSON stdio adapter.
-    if n.KindDialect.Len > 0 && !ir.StrEqLit(p, n.KindDialect, "core") && !ir.StrEqLit(p, n.KindDialect, "std") {
+    // Built-in kuda.* steps run directly via the native `kuda` binary unless overridden by a lockfile entry.
+    var adp_override = false
+    if g_has_lock && n.KindDialect.Len > 0 && ir.StrEqLit(p, n.KindDialect, "kuda") {
+        adp_override = adapter.FindByDialect(&g_active_lock, b"kuda") >= 0
+    }
+    if n.KindDialect.Len > 0 && !ir.StrEqLit(p, n.KindDialect, "core") && !ir.StrEqLit(p, n.KindDialect, "std") && (!ir.StrEqLit(p, n.KindDialect, "kuda") || adp_override) {
         let dial_b = ir.GetBytes(p, n.KindDialect)
         var adp_idx = -1i32
         if g_has_lock {
@@ -729,6 +744,50 @@ func exec_single_node(
             step_cost = step_cost + adp_cost
         }
         try_idx = 1u32
+    } else if ir.StrEqLit(p, n.KindDialect, "kuda") && find_attr(p, n, "argv") == ir.NONE_IDX && find_attr(p, n, "command") == ir.NONE_IDX {
+        var kargs: [16]str
+        var kc = 0usize
+        kargs[kc] = kn
+        kc = kc + 1
+        let nc_ex = find_attr(p, n, "no_cache")
+        if nc_ex != ir.NONE_IDX {
+            let ncv = resolve_expr_str(p, st, opts, nc_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if ncv == "true" && kc < 16 { kargs[kc] = "--no-cache"; kc = kc + 1 }
+        }
+        let plat_ex = find_attr(p, n, "platform")
+        var plat_flag: [128]u8
+        if plat_ex != ir.NONE_IDX {
+            let pv = resolve_expr_str(p, st, opts, plat_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if pv.len > 0 && kc < 16 {
+                var pp = copy_b(plat_flag[0..128], b"--platform=")
+                pp = pp + copy_b(plat_flag[pp..128], pv.as_bytes())
+                kargs[kc] = str.from_bytes(plat_flag[0..pp])
+                kc = kc + 1
+            }
+        }
+        let out_ex = find_attr(p, n, "output")
+        let out_ex2 = find_attr(p, n, "out")
+        if out_ex != ir.NONE_IDX && kc + 1 < 16 {
+            let ov = resolve_expr_str(p, st, opts, out_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if ov.len > 0 { kargs[kc] = "-o"; kc = kc + 1; kargs[kc] = ov; kc = kc + 1 }
+        } else if out_ex2 != ir.NONE_IDX && kc + 1 < 16 {
+            let ov = resolve_expr_str(p, st, opts, out_ex2, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if ov.len > 0 { kargs[kc] = "-o"; kc = kc + 1; kargs[kc] = ov; kc = kc + 1 }
+        }
+        let pkg_ex = find_attr(p, n, "package")
+        let file_ex = find_attr(p, n, "file")
+        if pkg_ex != ir.NONE_IDX && kc < 16 {
+            let pv = resolve_expr_str(p, st, opts, pkg_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if pv.len > 0 { kargs[kc] = pv; kc = kc + 1 }
+        } else if file_ex != ir.NONE_IDX && kc < 16 {
+            let fv = resolve_expr_str(p, st, opts, file_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if fv.len > 0 { kargs[kc] = fv; kc = kc + 1 }
+        }
+        var kbin = "kuda"
+        let kb_env = os.env("KUDA") ?? ""
+        if kb_env.len > 0 { kbin = kb_env }
+        try_idx = 1u32
+        exit_code = run_argv_scrubbed(kbin, kargs[0..kc], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
     } else {
         let argv_ex = find_attr(p, n, "argv")
         let cmd_ex = find_attr(p, n, "command")

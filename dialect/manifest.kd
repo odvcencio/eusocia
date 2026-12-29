@@ -184,7 +184,7 @@ func LoadManifestBytes(r: &mut Registry, data: []u8) -> bool {
 }
 
 func HasDialect(r: &Registry, name: []u8) -> bool {
-    if bytes_eq(name, b"core") || bytes_eq(name, b"std") {
+    if bytes_eq(name, b"core") || bytes_eq(name, b"std") || bytes_eq(name, b"kuda") {
         return true
     }
     for i in 0usize..r.ManifestCount {

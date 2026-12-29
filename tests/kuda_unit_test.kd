@@ -202,6 +202,53 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     return 0
 }
 
+func test_kuda_dialect_and_scatter_k8d() -> i32 {
+    dialect.Reset(&mut g_dialects)
+    let opts = compile.CompileOptions.{ AllowSunset: false, TargetName: "kudanetes", HasTarget: true, Caps: target.CapabilitiesFor("kudanetes") }
+    // Built-in kuda dialect compiles cleanly and assigns pure/write+idempotent effects.
+    let ksrc = b"use kuda\npipeline \"rel\" {\n  kuda.check \"chk\" { package = \"./cmd/eusocia\" }\n  kuda.fmt \"fmt\" { file = \"cmd/eusocia/main.kd\" }\n  kuda.test \"tst\" { after chk\n package = \"tests/kuda_unit_test.kd\" }\n  kuda.build \"bld\" { after tst\n package = \"./cmd/eusocia\"\n output = \"dist/eusocia\"\n retry 1 }\n}\n"
+    if !compile.CompileSource("rel.eus", ksrc, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 901
+    }
+    if g_ir.NodeCount != 4 { return 902 }
+    var jbuf: [16384]u8
+    let jn = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if jn <= 0 { return 903 }
+    let jslice = jbuf[0..jn as usize]
+    if !cluster.BytesHasSub(jslice, b"\"kuda\",\"check\",\"./cmd/eusocia\"") { return 904 }
+    if !cluster.BytesHasSub(jslice, b"\"kuda\",\"build\",\"-o\",\"dist/eusocia\",\"./cmd/eusocia\"") { return 905 }
+
+    // Invalid kuda kind must fail EUS1102.
+    let bad_k = b"use kuda\nkuda.bogus \"x\" {}\n"
+    if compile.CompileSource("badk.eus", bad_k, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 906
+    }
+
+    // Static-list for_each expands into <step>__0, <step>__1 with fan-in on downstream step.
+    let fe_src = b"pipeline \"fe\" {\n  for target in [\"linux-amd64\", \"linux-arm64\"] {\n    exec \"build\" { argv = [\"echo\", target] }\n  }\n  exec \"sum\" { argv = [\"echo\", \"done\"] }\n}\n"
+    if !compile.CompileSource("fe.eus", fe_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 907
+    }
+    let fn_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if fn_len <= 0 { return 908 }
+    let fslice = jbuf[0..fn_len as usize]
+    if !cluster.BytesHasSub(fslice, b"build__0") || !cluster.BytesHasSub(fslice, b"build__1") { return 909 }
+    if !cluster.BytesHasSub(fslice, b"\"linux-amd64\"") || !cluster.BytesHasSub(fslice, b"\"linux-arm64\"") { return 910 }
+    if !cluster.BytesHasSub(fslice, b"\"after\":[\"root.fe.for_each.build__0\",\"root.fe.for_each.build__1\"]") { return 911 }
+
+    // scatter(max = 2) { from = [...] } expands cleanly for target kudanetes.
+    let sc_src = b"pipeline \"sc\" {\n  scatter(max = 2) {\n    from = [\"a\", \"b\"]\n    exec \"work\" { command = \"echo ${item}\" }\n  }\n  exec \"join\" { command = \"echo done\" }\n}\n"
+    if !compile.CompileSource("sc.eus", sc_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 912
+    }
+    let sn_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if sn_len <= 0 { return 913 }
+    let sslice = jbuf[0..sn_len as usize]
+    if !cluster.BytesHasSub(sslice, b"work__0") || !cluster.BytesHasSub(sslice, b"work__1") { return 914 }
+    if !cluster.BytesHasSub(sslice, b"\"echo a\"") || !cluster.BytesHasSub(sslice, b"\"echo b\"") { return 915 }
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
@@ -217,6 +264,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     if rc != 0 { eprintln("FAIL test_effect_policies_and_secrets code={}", rc); return rc }
     rc = test_egress_manifests_and_shimu_ui()
     if rc != 0 { eprintln("FAIL test_egress_manifests_and_shimu_ui code={}", rc); return rc }
+    rc = test_kuda_dialect_and_scatter_k8d()
+    if rc != 0 { eprintln("FAIL test_kuda_dialect_and_scatter_k8d code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

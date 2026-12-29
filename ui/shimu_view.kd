@@ -113,6 +113,11 @@ func RenderControlCenterPage(
         let arn = cluster.WriteResourceJSON(ct, "artifacts", g_shimu_json[0..g_shimu_json.len])
         n = web.Escaped(out, n, g_shimu_json[0..arn])
         n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Webhooks</strong><pre class='k8d-pre'>")
+        let whn = cluster.WriteResourceJSON(ct, "webhooks", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..whn])
+        n = text.Put(out, n, b"</pre></div>")
     } else if route_path == "/runs" {
         n = text.Put(out, n, b"<div class='eyebrow'>Durable Journal Plane</div><h1 style='font-size:2.6rem'>Workflow Runs</h1>")
         n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Persisted Runs</div><div class='k8d-kpi'>")

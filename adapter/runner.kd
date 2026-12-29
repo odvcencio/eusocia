@@ -70,6 +70,8 @@ func json_raw_unescape_append(mut dst: []mut u8, raw: []u8) -> usize {
     return p
 }
 
+var g_adp_seq: u64 = 0u64
+
 // InvokeStdio verifies the pinned adapter binary SHA-256, sends prepare+invoke NDJSON
 // lines over stdin with a scrubbed environment, and parses streamed stdout/cost results.
 func InvokeStdio(
@@ -83,7 +85,7 @@ func InvokeStdio(
     mut stdout_dst: []mut u8,
     mut out_len: &mut usize,
     mut cost_micros: &mut i64,
-) -> i32 uses /fs:ro, /proc:exec {
+) -> i32 uses /fs:rw, /proc:exec {
     *out_len = 0
     *cost_micros = 0
     if idx >= l.Count {
@@ -103,15 +105,38 @@ func InvokeStdio(
     let cmd = str.from_bytes(GetBytes(l, l.Entries[idx].Command))
     var wd = work_dir
     if wd.len == 0 { wd = "." }
-    var wrap: [5]str
+
+    // TODO(v0.4-phase2): revert to direct proc.run pipe once kuda 0.18+'s io.read_stdin([]mut u8)
+    // is fixed (currently expects &mut system.Region, causing seekable fd 0 to be needed for pure-Kuda adapters).
+    g_adp_seq = g_adp_seq + 1u64
+    var req_path_b: [128]u8
+    var pid_b: [32]u8
+    var seq_b: [32]u8
+    let pid_s = text.FormatU64(os.pid() as u64, pid_b[0..32]) ?? b"0"
+    let seq_s = text.FormatU64(g_adp_seq, seq_b[0..32]) ?? b"0"
+    var rp = adp_copy(req_path_b[0..128], b"/tmp/eusocia-adp-")
+    rp = rp + adp_copy(req_path_b[rp..128], pid_s)
+    req_path_b[rp] = 45u8; rp = rp + 1
+    rp = rp + adp_copy(req_path_b[rp..128], seq_s)
+    rp = rp + adp_copy(req_path_b[rp..128], b".ndjson")
+    let req_path = str.from_bytes(req_path_b[0..rp])
+    let _ = fs.write_file(req_path, g_adp_req[0..rpos])
+
+    var wrap: [10]str
     wrap[0] = "-i"
     wrap[1] = "-C"
     wrap[2] = wd
     wrap[3] = "PATH=/usr/local/bin:/usr/bin:/bin"
-    wrap[4] = cmd
+    wrap[4] = "/bin/sh"
+    wrap[5] = "-c"
+    wrap[6] = "exec \"$1\" < \"$2\""
+    wrap[7] = "_"
+    wrap[8] = cmd
+    wrap[9] = req_path
 
     var got_n = 0usize
-    let rc = proc.run("/usr/bin/env", wrap[0..5], g_adp_req[0..rpos], g_adp_out[0..g_adp_out.len], &mut got_n, 60000) ?? -1i32
+    let rc = proc.run("/usr/bin/env", wrap[0..10], b"", g_adp_out[0..g_adp_out.len], &mut got_n, 60000) ?? -1i32
+    fs.unlink(req_path)
 
     var op = 0usize
     var total_cost = 0i64
