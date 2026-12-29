@@ -204,10 +204,25 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Built-in OCI Registry") || !cluster.BytesHasSub(html[0..pn_len], b"demo:v1") { return 817 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Recent Cluster Events") { return 818 }
-    // 3b. WebMCP manifest contains get_cluster_events (16 tools total).
+    // 3b. WebMCP manifest contains get_cluster_events, list_cluster_cron, list_cluster_artifacts (18 tools total).
     var man_buf: [8192]u8
     let mn = ui.WriteWebMCPManifest(man_buf[0..8192], "/mcp")
-    if mn == 0 || !cluster.BytesHasSub(man_buf[0..mn], b"\"get_cluster_events\"") { return 819 }
+    if mn == 0 || !cluster.BytesHasSub(man_buf[0..mn], b"\"get_cluster_events\"") ||
+       !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_cron\"") ||
+       !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_artifacts\"") {
+        return 819
+    }
+    // Count tools in manifest == 18.
+    var tool_cnt = 0usize
+    let t_needle = b"\"outputSchema\""
+    for ti in 0usize..mn - t_needle.len + 1 {
+        var matched = true
+        for tj in 0usize..t_needle.len {
+            if man_buf[ti + tj] != t_needle[tj] { matched = false; break }
+        }
+        if matched { tool_cnt = tool_cnt + 1 }
+    }
+    if tool_cnt != 18 { return 820 }
     // 4. Pure Kudanetes Job JSON emitter
     var job_buf: [16384]u8
     let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
@@ -313,6 +328,15 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     let img_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
     if img_len <= 0 { return 945 }
     if !cluster.BytesHasSub(jbuf[0..img_len as usize], b"\"image\":\"local://demo:v1\"") { return 946 }
+
+    // 5. Pure-compilation secret("NAME") declaration emits deduplicated top-level "secrets":[...] (never values).
+    let sec_k8d = b"pipeline \"sec\" {\n  exec \"a\" {\n    env = { T = secret(\"API_TOKEN\"), U = secret(\"OTHER_KEY\") }\n    argv = [\"echo\", \"hi\"]\n  }\n  exec \"b\" {\n    after a\n    env = { T2 = secret(\"API_TOKEN\") }\n    argv = [\"echo\", \"bye\"]\n  }\n}\n"
+    if !compile.CompileSource("sec.eus", sec_k8d, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 947
+    }
+    let sec_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if sec_len <= 0 { return 948 }
+    if !cluster.BytesHasSub(jbuf[0..sec_len as usize], b"\"secrets\":[\"API_TOKEN\",\"OTHER_KEY\"]") { return 949 }
     return 0
 }
 
