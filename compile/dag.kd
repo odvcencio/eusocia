@@ -1,0 +1,143 @@
+// Iterative Tarjan SCC and cycle witness extraction lifted from internal/kudadag/dag.kd.
+pkg compile
+
+// One slot per node. Stack is indexed by stack depth. The other fields
+// are indexed by node ID. Node IDs are dense and ordered by name.
+@repr(c)
+struct Visit {
+    Index: u64,
+    Low: u64,
+    Parent: u64,
+    Next: u64,
+    Component: u64,
+    Stack: u64,
+}
+
+func components(offsets: []u64, targets: []u64, mut work: []mut Visit) -> u64 {
+    let n = (offsets.len as u64) - 1u64
+    for i in 0u64..n {
+        work[i as usize].Index = 0
+    }
+    var top = 0u64
+    var serial = 0u64
+    var finished = 0u64
+    for root in 0u64..n {
+        if work[root as usize].Index != 0 {
+            continue
+        }
+        var v = root
+        work[v as usize].Parent = n
+        while v != n {
+            if work[v as usize].Index == 0 {
+                serial += 1
+                work[v as usize].Index = serial
+                work[v as usize].Low = serial
+                work[v as usize].Next = offsets[v as usize]
+                work[v as usize].Component = n
+                work[top as usize].Stack = v
+                top += 1
+            }
+            let edge = work[v as usize].Next
+            if edge < offsets[(v + 1u64) as usize] {
+                work[v as usize].Next += 1
+                let to = targets[edge as usize]
+                if work[to as usize].Index == 0 {
+                    work[to as usize].Parent = v
+                    v = to
+                } else if work[to as usize].Component == n && work[to as usize].Index < work[v as usize].Low {
+                    work[v as usize].Low = work[to as usize].Index
+                }
+                continue
+            }
+            if work[v as usize].Low == work[v as usize].Index {
+                let end = top
+                var first = v
+                while top > 0 {
+                    top -= 1
+                    let member = work[top as usize].Stack
+                    if member < first {
+                        first = member
+                    }
+                    if member == v {
+                        break
+                    }
+                }
+                for i in top..end {
+                    let member = work[i as usize].Stack
+                    work[member as usize].Component = first
+                }
+                finished += 1
+                work[(n - finished) as usize].Stack = first
+            }
+            let parent = work[v as usize].Parent
+            if parent != n && work[v as usize].Low < work[parent as usize].Low {
+                work[parent as usize].Low = work[v as usize].Low
+            }
+            v = parent
+        }
+    }
+    return finished
+}
+
+func witness(
+    start: u64,
+    offsets: []u64,
+    targets: []u64,
+    mut work: []mut Visit,
+    mut paths: []mut u64,
+    base: u64,
+) -> u64 {
+    var used = base + 1
+    paths[base as usize] = start
+    work[start as usize].Index = 0
+    work[start as usize].Next = offsets[start as usize]
+    while used > base {
+        let v = paths[(used - 1u64) as usize]
+        let edge = work[v as usize].Next
+        if edge == offsets[(v + 1u64) as usize] {
+            used -= 1
+            continue
+        }
+        work[v as usize].Next += 1
+        let to = targets[edge as usize]
+        if to == start {
+            paths[used as usize] = start
+            return used + 1
+        }
+        if work[to as usize].Component == start && work[to as usize].Index != 0 {
+            work[to as usize].Index = 0
+            work[to as usize].Next = offsets[to as usize]
+            paths[used as usize] = to
+            used += 1
+        }
+    }
+    return base
+}
+
+@assert_fact(allocates == none)
+func CycleWitnesses(offsets: []u64, targets: []u64, mut work: []mut Visit, mut paths: []mut u64) -> i64 {
+    if offsets.len == 0 || offsets[0] != 0 {
+        return -1
+    }
+    let n = (offsets.len as u64) - 1u64
+    if (work.len as u64) < n || (paths.len as u64) / 2 < n || offsets[n as usize] != (targets.len as u64) {
+        return -1
+    }
+    for i in 0u64..n {
+        if offsets[i as usize] > offsets[(i + 1u64) as usize] || offsets[(i + 1u64) as usize] > (targets.len as u64) {
+            return -1
+        }
+        for j in offsets[i as usize]..offsets[(i + 1u64) as usize] {
+            if targets[j as usize] >= n || (j > offsets[i as usize] && targets[(j - 1u64) as usize] > targets[j as usize]) {
+                return -1
+            }
+        }
+    }
+    let finished = components(offsets, targets, work)
+    var used = 0u64
+    for i in 0u64..finished {
+        let start = work[(n - 1u64 - i) as usize].Stack
+        used = witness(start, offsets, targets, work, paths, used)
+    }
+    return used as i64
+}

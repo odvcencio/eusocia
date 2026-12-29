@@ -1,0 +1,546 @@
+// Pure-Kuda Eusocia CLI (Step 2: version, parse, fmt).
+pkg main
+
+import (
+    eusocia.units
+    eusocia.diag
+    eusocia.dialect
+    eusocia.ir
+    eusocia.syntax
+    eusocia.compile
+    eusocia.explain
+    eusocia.target
+)
+
+const VERSION: str = "0.10.2"
+const MAX_SOURCE: usize = 8388608
+
+var g_ir: ir.Program
+var g_diags: diag.DiagSlab
+var g_ast: syntax.AstSlab
+var g_dialects: dialect.Registry
+var g_explain: explain.Report
+var g_src: [8388608]u8
+var g_mask: [8388608]u8
+var g_out: [4194304]u8
+
+func read_file_into(path: str, mut dst: []mut u8) -> i64 uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 {
+        return -1
+    }
+    let size = fs.fsize(fd) ?? (dst.len as u64 + 1u64)
+    if size > (dst.len as u64) {
+        fs.close(fd)
+        return -2
+    }
+    let n = size as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, dst[off..n]) ?? 0usize
+        if got == 0 {
+            fs.close(fd)
+            return -1
+        }
+        off = off + got
+    }
+    fs.close(fd)
+    return n as i64
+}
+
+func write_json_escaped(text: str) uses /io/stdout:wo {
+    let hex = "0123456789abcdef"
+    var head = 0usize
+    var i = 0usize
+    while i < text.len {
+        let b = text[i]
+        if b < 32u8 || b == 34u8 || b == 92u8 || b == 38u8 || b == 60u8 || b == 62u8 {
+            print(str.slice(text, head, i))
+            if b == 34u8 {
+                print("\\\"")
+            } else if b == 92u8 {
+                print("\\\\")
+            } else if b == 10u8 {
+                print("\\n")
+            } else if b == 13u8 {
+                print("\\r")
+            } else if b == 9u8 {
+                print("\\t")
+            } else {
+                let hi = (b / 16u8) as usize
+                let lo = (b % 16u8) as usize
+                print("\\u00{}{}", str.slice(hex, hi, hi + 1), str.slice(hex, lo, lo + 1))
+            }
+            head = i + 1
+        }
+        i = i + 1
+    }
+    print(str.slice(text, head, text.len))
+}
+
+func parse_syntax_err(path: str, json_mode: bool, code: str, msg: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if json_mode {
+        print("{\n  \"file\": \"")
+        write_json_escaped(path)
+        print("\",\n  \"format\": \"sexpr\",\n  \"sexpr\": \"\",\n  \"source\": \"\",\n  \"diagnostics\": [{\"code\":\"")
+        print(code)
+        print("\",\"severity\":\"error\",\"message\":\"")
+        print(msg)
+        println("\"}]\n}")
+    } else {
+        eprintln("{} {} in {}", code, msg, path)
+    }
+    return 1
+}
+
+func cmd_parse(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var format = "sexpr"
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc {
+                eprintln("eusocia parse: flag --format requires a value")
+                return 2
+            }
+            format = os.argv(i)
+        } else if flags && str.starts_with(arg, "--format=") {
+            format = str.slice(arg, 9, arg.len)
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            eprintln("eusocia parse: unexpected argument {}", arg)
+            return 2
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 || (format != "sexpr" && format != "json" && format != "units") {
+        eprintln("usage: eusocia parse [--format sexpr|json|units] <file.eus>")
+        return 2
+    }
+    let n = read_file_into(path, g_src[0..MAX_SOURCE])
+    if n < 0 {
+        eprintln("eusocia: cannot read {} or source exceeds 8 MiB", path)
+        return 1
+    }
+    let src_len = n as usize
+    let json_mode = format == "json"
+    if syntax.HasEmbeddedNul(g_src[0..src_len]) {
+        return parse_syntax_err(path, json_mode, "EUS1001", "invalid syntax or parser capacity exceeded")
+    }
+    if !syntax.MaskHeredocsCopy(g_src[0..src_len], g_mask[0..src_len]) {
+        return parse_syntax_err(path, json_mode, "EUS1004", "unterminated heredoc")
+    }
+    let blob = syntax.GrammarTables()
+    if !syntax.GtsLoaded() {
+        if syntax.GtsLoad(blob) != 0 {
+            eprintln("eusocia: invalid grammar")
+            return 1
+        }
+    }
+    let tree = syntax.GtsParse(blob, g_mask[0..src_len])
+    if !tree.ok || tree.error_count != 0 {
+        return parse_syntax_err(path, json_mode, "EUS1001", "invalid syntax or parser capacity exceeded")
+    }
+    if format == "units" {
+        let written = syntax.WriteUnits(blob, tree.root, g_src[0..src_len], g_out[0..g_out.len])
+        if written < 0 {
+            let bad_byte = (-written) - 1
+            eprintln("EUS1003 invalid unit at byte {} in {}", bad_byte, path)
+            return 1
+        }
+        if written == 0 {
+            eprintln("eusocia: literal report exceeds capacity")
+            return 1
+        }
+        println("{}", str.from_bytes(g_out[0..written as usize]))
+        return 0
+    }
+    let used = syntax.GtsSExpr(blob, tree.root, g_out[0..g_out.len])
+    if used == 0 {
+        eprintln("eusocia: tree exceeds capacity in {}", path)
+        return 1
+    }
+    let text = str.from_bytes(g_out[0..used])
+    if json_mode {
+        print("{\n  \"file\": \"")
+        write_json_escaped(path)
+        print("\",\n  \"format\": \"sexpr\",\n  \"sexpr\": \"")
+        print(text)
+        print("\",\n  \"source\": \"")
+        print(text)
+        println("\",\n  \"diagnostics\": []\n}")
+    } else {
+        println("{}", text)
+    }
+    return 0
+}
+
+func bytes_equal(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0usize..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func cmd_fmt(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var check_mode = false
+    var write_mode = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && (arg == "--check" || arg == "-c") {
+            check_mode = true
+        } else if flags && (arg == "-w" || arg == "--write") {
+            write_mode = true
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            eprintln("eusocia fmt: unexpected argument {}", arg)
+            return 2
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 || (check_mode && write_mode) {
+        eprintln("usage: eusocia fmt [--check|-w] <file.eus>")
+        return 2
+    }
+    let n = read_file_into(path, g_src[0..MAX_SOURCE])
+    if n < 0 {
+        eprintln("eusocia fmt: cannot read {}", path)
+        return 1
+    }
+    let src_len = n as usize
+    let out_len = syntax.FormatSource(g_src[0..src_len], g_out[0..g_out.len])
+    if out_len < 0 {
+        eprintln("eusocia fmt: syntax error or capacity exceeded in {}", path)
+        return 1
+    }
+    let formatted = g_out[0..out_len as usize]
+    if check_mode {
+        if !bytes_equal(g_src[0..src_len], formatted) {
+            eprintln("eusocia fmt: {} is not formatted", path)
+            return 1
+        }
+        return 0
+    }
+    if write_mode {
+        let _ = fs.write_file(path, formatted) ?? 0usize
+        return 0
+    }
+    print("{}", str.from_bytes(formatted))
+    return 0
+}
+
+func write_file_bytes(path: str, data: []u8) -> bool uses /fs:rw {
+    let _ = fs.write_file(path, data) ?? 0usize
+    return true
+}
+
+func compile_file_with_target(path: str, target_name: str, allow_sunset: bool) -> i32 uses /fs:ro, /io/stderr:wo {
+    let n = read_file_into(path, g_src[0..MAX_SOURCE])
+    if n < 0 {
+        eprintln("eusocia: cannot read {}", path)
+        return -1
+    }
+    var opts = compile.CompileOptions.{
+        AllowSunset: allow_sunset,
+        TargetName: target_name,
+        HasTarget: target_name.len > 0,
+        Caps: target.CapabilitiesFor(target_name),
+    }
+    if opts.HasTarget && !target.KnownTarget(target_name) {
+        eprintln("eusocia: unknown target {}", target_name)
+        return -1
+    }
+    let ok = compile.CompileSource(path, g_src[0..n as usize], &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags)
+    if ok {
+        return 0
+    }
+    return 1
+}
+
+func cmd_check(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var format = "text"
+    var target_name = ""
+    var allow_sunset = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && (arg == "--allow-sunset" || arg == "--allow_sunset") {
+            allow_sunset = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia check: missing --format value"); return 2 }
+            format = os.argv(i)
+        } else if flags && str.starts_with(arg, "--format=") {
+            format = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--target" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia check: missing --target value"); return 2 }
+            target_name = os.argv(i)
+        } else if flags && str.starts_with(arg, "--target=") {
+            target_name = str.slice(arg, 9, arg.len)
+        } else if flags && (arg == "--param" || arg == "--adapter-schema" || arg == "--adapter_schema") {
+            i = i + 1
+        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--adapter-schema=")) {
+            let _ = arg
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            eprintln("eusocia check: unexpected argument {}", arg)
+            return 2
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 || (format != "text" && format != "json") {
+        eprintln("usage: eusocia check [--allow-sunset] [--target NAME] [--format text|json] <file.eus>")
+        return 2
+    }
+    let rc = compile_file_with_target(path, target_name, allow_sunset)
+    if rc < 0 {
+        return 1
+    }
+    if format == "json" {
+        let n = write_diags_json(g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+    } else {
+        let n = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+        if n > 0 {
+            print("{}", str.from_bytes(g_out[0..n]))
+        }
+    }
+    return rc
+}
+
+func write_diags_json(mut dst: []mut u8) -> usize {
+    // Emit valid JSON array of diagnostics.
+    var pos = 0usize
+    dst[pos] = 91u8
+    pos = pos + 1
+    for i in 0usize..g_diags.Count {
+        if i > 0 {
+            dst[pos] = 44u8
+            pos = pos + 1
+        }
+        let d = g_diags.Items[i]
+        let head = b"{\"code\":\""
+        for k in 0usize..head.len { dst[pos + k] = head[k] }
+        pos = pos + head.len
+        let cb = diag.GetBytes(&g_diags, d.Code)
+        for k in 0usize..cb.len { dst[pos + k] = cb[k] }
+        pos = pos + cb.len
+        let mid1 = b"\",\"severity\":\""
+        for k in 0usize..mid1.len { dst[pos + k] = mid1[k] }
+        pos = pos + mid1.len
+        let sb = diag.SeverityStr(d.Severity).as_bytes()
+        for k in 0usize..sb.len { dst[pos + k] = sb[k] }
+        pos = pos + sb.len
+        let mid2 = b"\",\"message\":\""
+        for k in 0usize..mid2.len { dst[pos + k] = mid2[k] }
+        pos = pos + mid2.len
+        let mb = diag.GetBytes(&g_diags, d.Message)
+        for k in 0usize..mb.len {
+            let b = mb[k]
+            if b == 34u8 || b == 92u8 {
+                dst[pos] = 92u8
+                pos = pos + 1
+            }
+            dst[pos] = b
+            pos = pos + 1
+        }
+        let tail = b"\"}"
+        for k in 0usize..tail.len { dst[pos + k] = tail[k] }
+        pos = pos + tail.len
+    }
+    dst[pos] = 93u8
+    pos = pos + 1
+    return pos
+}
+
+func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var format = "text"
+    var allow_sunset = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && (arg == "--allow-sunset" || arg == "--allow_sunset") {
+            allow_sunset = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia explain: missing --format value"); return 2 }
+            format = os.argv(i)
+        } else if flags && str.starts_with(arg, "--format=") {
+            format = str.slice(arg, 9, arg.len)
+        } else if flags && (arg == "--param" || arg == "--fixtures" || arg == "--adapter-schema" || arg == "--target-node" || arg == "--from-node") {
+            i = i + 1
+        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--fixtures=") || str.starts_with(arg, "--adapter-schema=") || str.starts_with(arg, "--target-node=") || str.starts_with(arg, "--from-node=")) {
+            let _ = arg
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            eprintln("eusocia explain: unexpected argument {}", arg)
+            return 2
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 || (format != "text" && format != "json") {
+        eprintln("usage: eusocia explain [--allow-sunset] [--format text|json] <file.eus>")
+        return 2
+    }
+    let rc = compile_file_with_target(path, "", allow_sunset)
+    if rc != 0 {
+        let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+        if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+        return 1
+    }
+    if !explain.Explain(&g_ir, &mut g_explain) {
+        eprintln("eusocia explain: cycle or nesting limit exceeded in {}", path)
+        return 1
+    }
+    var n = 0usize
+    if format == "json" {
+        n = explain.RenderJSON(&g_ir, &g_explain, g_out[0..g_out.len])
+    } else {
+        n = explain.RenderText(&g_ir, &g_explain, g_out[0..g_out.len])
+    }
+    if n == 0 {
+        eprintln("eusocia explain: output exceeds capacity")
+        return 1
+    }
+    println("{}", str.from_bytes(g_out[0..n]))
+    return 0
+}
+
+func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var target_name = target.TargetIRJSON
+    var out_path = ""
+    var allow_sunset = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && (arg == "--allow-sunset" || arg == "--allow_sunset") {
+            allow_sunset = true
+        } else if flags && arg == "--target" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia emit: missing --target value"); return 2 }
+            target_name = os.argv(i)
+        } else if flags && str.starts_with(arg, "--target=") {
+            target_name = str.slice(arg, 9, arg.len)
+        } else if flags && (arg == "-o" || arg == "--output") {
+            i = i + 1
+            if i >= argc { eprintln("eusocia emit: missing -o value"); return 2 }
+            out_path = os.argv(i)
+        } else if flags && str.starts_with(arg, "--output=") {
+            out_path = str.slice(arg, 9, arg.len)
+        } else if flags && (arg == "--param" || arg == "--adapter-schema") {
+            i = i + 1
+        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--adapter-schema=")) {
+            let _ = arg
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            eprintln("eusocia emit: unexpected argument {}", arg)
+            return 2
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 {
+        eprintln("usage: eusocia emit [--target eusocia-ir-json|github-actions|slurm|ax] [-o FILE] <file.eus>")
+        return 2
+    }
+    if target_name == target.TargetLocal {
+        eprintln("eusocia emit: target local-shell cannot be emitted (use run instead)")
+        return 1
+    }
+    let rc = compile_file_with_target(path, target_name, allow_sunset)
+    if rc != 0 {
+        let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+        if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+        return 1
+    }
+    let n = target.Emit(target_name, &g_ir, g_out[0..g_out.len])
+    if n < 0 {
+        eprintln("eusocia emit: failed to emit target {}", target_name)
+        return 1
+    }
+    if out_path.len > 0 {
+        let _ = write_file_bytes(out_path, g_out[0..n as usize])
+        return 0
+    }
+    print("{}", str.from_bytes(g_out[0..n as usize]))
+    if n == 0 || g_out[(n - 1) as usize] != 10u8 {
+        println("")
+    }
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    dialect.Reset(&mut g_dialects)
+    let argc = os.argc()
+    if argc < 2 {
+        eprintln("usage: eusocia <command> [options] [file]")
+        return 2
+    }
+    let cmd = os.argv(1)
+    if cmd == "version" || cmd == "--version" || cmd == "-v" {
+        if argc != 2 {
+            eprintln("eusocia version: expected no arguments")
+            return 2
+        }
+        println("eusocia v{}", VERSION)
+        return 0
+    }
+    if cmd == "parse" { return cmd_parse(2, argc) }
+    if cmd == "fmt" { return cmd_fmt(2, argc) }
+    if cmd == "check" { return cmd_check(2, argc) }
+    if cmd == "explain" { return cmd_explain(2, argc) }
+    if cmd == "emit" { return cmd_emit(2, argc) }
+    if cmd == "init" { return cmd_init(2, argc) }
+    if cmd == "guide" { return cmd_guide(2, argc) }
+    if cmd == "run" { return cmd_run(2, argc) }
+    if cmd == "resume" { return cmd_resume(2, argc) }
+    if cmd == "runs" { return cmd_runs(2, argc) }
+    if cmd == "status" { return cmd_status(2, argc) }
+    if cmd == "approve" { return cmd_approve(2, argc) }
+    if cmd == "signal" { return cmd_signal(2, argc) }
+    if cmd == "pause" { return cmd_pause_or_stop(2, argc, false) }
+    if cmd == "stop" || cmd == "cancel" { return cmd_pause_or_stop(2, argc, true) }
+    if cmd == "recover" { return cmd_runs(2, argc) }
+    if cmd == "adapters" { return cmd_adapters(2, argc) }
+    if cmd == "cache" { return cmd_cache(2, argc) }
+    if cmd == "history" { return cmd_history(2, argc) }
+    if cmd == "sunset" { return cmd_sunset(2, argc) }
+    if cmd == "ui" { return cmd_ui(2, argc) }
+    if cmd == "serve" { return cmd_serve(2, argc) }
+    if cmd == "cluster" { return cmd_cluster(2, argc) }
+    let _ = units.ParseMoneyUSD("$0.00")
+    eprintln("eusocia: unknown command {}", cmd)
+    return 2
+}

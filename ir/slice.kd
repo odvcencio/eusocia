@@ -1,0 +1,93 @@
+// Subgraph slicing support (--target-node / --from-node).
+pkg ir
+
+// ComputeKeepMask marks nodes reachable backward from target_ids and forward
+// from from_ids in keep[0..p.NodeCount]. Returns true if all named nodes exist.
+func ComputeKeepMask(p: &Program, targets: []StrId, froms: []StrId, mut keep: []mut bool) -> bool {
+    let n = p.NodeCount
+    if keep.len < n {
+        return false
+    }
+    if targets.len == 0 && froms.len == 0 {
+        for i in 0usize..n {
+            keep[i] = true
+        }
+        return true
+    }
+    for i in 0usize..n {
+        keep[i] = false
+    }
+    var back_keep: [1024]bool
+    var fwd_keep: [1024]bool
+    for i in 0usize..n {
+        back_keep[i] = targets.len == 0
+        fwd_keep[i] = froms.len == 0
+    }
+    var q: [1024]usize
+    var head = 0usize
+    var tail = 0usize
+    if targets.len > 0 {
+        for ti in 0usize..targets.len {
+            let idx = FindNodeByID(p, GetBytes(p, targets[ti]))
+            if idx == NONE_IDX {
+                return false
+            }
+            if !back_keep[idx as usize] {
+                back_keep[idx as usize] = true
+                q[tail] = idx as usize
+                tail = tail + 1
+            }
+        }
+        while head < tail {
+            let cur = q[head]
+            head = head + 1
+            let cid = p.Nodes[cur].ID
+            for ei in 0usize..p.EdgeCount {
+                let e = p.Edges[ei]
+                if StrEq(p, e.To.Node, cid) {
+                    let from_idx = FindNodeByID(p, GetBytes(p, e.From.Node))
+                    if from_idx != NONE_IDX && !back_keep[from_idx as usize] {
+                        back_keep[from_idx as usize] = true
+                        q[tail] = from_idx as usize
+                        tail = tail + 1
+                    }
+                }
+            }
+        }
+    }
+    head = 0
+    tail = 0
+    if froms.len > 0 {
+        for fi in 0usize..froms.len {
+            let idx = FindNodeByID(p, GetBytes(p, froms[fi]))
+            if idx == NONE_IDX {
+                return false
+            }
+            if !fwd_keep[idx as usize] {
+                fwd_keep[idx as usize] = true
+                q[tail] = idx as usize
+                tail = tail + 1
+            }
+        }
+        while head < tail {
+            let cur = q[head]
+            head = head + 1
+            let cid = p.Nodes[cur].ID
+            for ei in 0usize..p.EdgeCount {
+                let e = p.Edges[ei]
+                if StrEq(p, e.From.Node, cid) {
+                    let to_idx = FindNodeByID(p, GetBytes(p, e.To.Node))
+                    if to_idx != NONE_IDX && !fwd_keep[to_idx as usize] {
+                        fwd_keep[to_idx as usize] = true
+                        q[tail] = to_idx as usize
+                        tail = tail + 1
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..n {
+        keep[i] = back_keep[i] && fwd_keep[i]
+    }
+    return true
+}

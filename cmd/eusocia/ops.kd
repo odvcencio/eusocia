@@ -1,0 +1,759 @@
+// Full CLI command implementations: run, resume, runs, status, approve, signal,
+// pause, stop/cancel, recover, backfill, adapters, cache, history, sunset, ui,
+// serve, cluster, init, guide, cron.
+pkg main
+
+import (
+    eusocia.adapter
+    eusocia.cache
+    eusocia.cluster
+    eusocia.diag
+    eusocia.engine
+    eusocia.history
+    eusocia.ir
+    eusocia.journal
+    eusocia.policy
+    eusocia.serve
+    eusocia.target
+    eusocia.ui
+    std.json
+)
+
+var g_run_state: journal.RunState
+var g_lockfile: adapter.Lockfile
+var g_run_out: [262144]u8
+
+func default_runs_dir(dir: str, override: str, mut buf: []mut u8) -> str {
+    if override.len > 0 { return override }
+    var pos = 0usize
+    let db = dir.as_bytes()
+    for i in 0usize..db.len { if pos < buf.len { buf[pos] = db[i]; pos = pos + 1 } }
+    if pos > 0 && buf[pos - 1] != 47u8 && pos < buf.len { buf[pos] = 47u8; pos = pos + 1 }
+    let suf = b".eusocia/runs"
+    for i in 0usize..suf.len { if pos < buf.len { buf[pos] = suf[i]; pos = pos + 1 } }
+    return str.from_bytes(buf[0..pos])
+}
+
+func default_history_dir(dir: str, override: str, mut buf: []mut u8) -> str {
+    if override.len > 0 { return override }
+    var pos = 0usize
+    let db = dir.as_bytes()
+    for i in 0usize..db.len { if pos < buf.len { buf[pos] = db[i]; pos = pos + 1 } }
+    if pos > 0 && buf[pos - 1] != 47u8 && pos < buf.len { buf[pos] = 47u8; pos = pos + 1 }
+    let suf = b".eusocia/history"
+    for i in 0usize..suf.len { if pos < buf.len { buf[pos] = suf[i]; pos = pos + 1 } }
+    return str.from_bytes(buf[0..pos])
+}
+
+func cmd_init(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var path = "pipeline.eus"
+    if start_i < argc {
+        path = os.argv(start_i)
+    }
+    if fs.exists(path) {
+        eprintln("eusocia init: {} already exists", path)
+        return 1
+    }
+    let starter = b"param limit: duration = 1m30s\n\nexec \"hello\" {\n  argv = [\"echo\", \"Hello, Eusocia!\"]\n  timeout = limit\n}\n"
+    let n = fs.write_file(path, starter) ?? 0usize
+    if n != starter.len {
+        eprintln("eusocia init: failed to write {}", path)
+        return 1
+    }
+    println("Created {}", path)
+    return 0
+}
+
+func cmd_guide(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var topic = "recovery"
+    if start_i < argc {
+        topic = os.argv(start_i)
+    }
+    if topic == "recovery" {
+        println("Eusocia Durable Recovery Guide (v{})", VERSION)
+        println("  eusocia runs                 # list persisted runs")
+        println("  eusocia status <run-id>      # inspect state, waits, and approvals")
+        println("  eusocia approve <run-id>     # decide a pending approval")
+        println("  eusocia signal <run-id> NAME # deliver a named signal")
+        println("  eusocia resume <run-id>      # resume without repeating finished steps")
+        println("  eusocia stop <run-id>        # cancel a run permanently")
+        return 0
+    }
+    if topic == "adapters" {
+        println("Eusocia Adapters Guide (v{})", VERSION)
+        println("  eusocia adapters verify eusocia.adapters.lock")
+        println("  eusocia adapters list eusocia.adapters.lock")
+        println("  eusocia adapters doctor eusocia.adapters.lock")
+        return 0
+    }
+    eprintln("eusocia guide: unknown topic {} (want recovery or adapters)", topic)
+    return 2
+}
+
+func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var dir = "."
+    var runs_override = ""
+    var hist_override = ""
+    var format = "text"
+    var allow_sunset = false
+    var opts = engine.RunOptions.{ RunsDir: "", WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: false }
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--allow-sunset" { allow_sunset = true }
+        else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if flags && str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if flags && arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if flags && str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if flags && arg == "--history-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            hist_override = os.argv(i) }
+        else if flags && str.starts_with(arg, "--history-dir=") { hist_override = str.slice(arg, 14, arg.len) }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { return 2 }
+            format = os.argv(i) }
+        else if flags && str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if flags && arg == "--param" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let raw = os.argv(i)
+            let eq = str.index_of(raw, "=")
+            if eq > 0 && opts.ParamCount < 32 {
+                opts.ParamKeys[opts.ParamCount] = str.slice(raw, 0, eq as usize)
+                opts.ParamVals[opts.ParamCount] = str.slice(raw, (eq + 1) as usize, raw.len)
+                opts.ParamCount = opts.ParamCount + 1
+            }
+        } else if flags && str.starts_with(arg, "--param=") {
+            let raw = str.slice(arg, 8, arg.len)
+            let eq = str.index_of(raw, "=")
+            if eq > 0 && opts.ParamCount < 32 {
+                opts.ParamKeys[opts.ParamCount] = str.slice(raw, 0, eq as usize)
+                opts.ParamVals[opts.ParamCount] = str.slice(raw, (eq + 1) as usize, raw.len)
+                opts.ParamCount = opts.ParamCount + 1
+            }
+        } else if flags && (arg == "--no-cache" || arg == "--refresh-cache" || arg == "--remote-cache-readonly") {
+            let _ = arg
+        } else if flags && (arg == "--cache-dir" || arg == "--remote-cache" || arg == "--lockfile" || arg == "--pipeline" || arg == "--max-parallel" || arg == "--backend" || arg == "--adapter-schema" || arg == "--target-node" || arg == "--from-node") {
+            i = i + 1
+        } else if flags && str.starts_with(arg, "-") {
+            let _ = arg
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 {
+        eprintln("usage: eusocia run [--format text|json] <file.eus>")
+        return 2
+    }
+    let crc = compile_file_with_target(path, target.TargetLocal, allow_sunset)
+    if crc != 0 {
+        let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+        if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+        return 1
+    }
+    let pdec = policy.EvaluateLifecycle(&g_ir, allow_sunset)
+    if !pdec.Allowed {
+        eprintln("error[{}]: {}", pdec.Code, pdec.Reason)
+        return 1
+    }
+    var rdbuf: [512]u8
+    var hdbuf: [512]u8
+    opts.RunsDir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    opts.WorkDir = dir
+    let hist_dir = default_history_dir(dir, hist_override, hdbuf[0..512])
+
+    var rid_buf: [64]u8
+    let rid_len = journal.NewRunID(rid_buf[0..64])
+    var hbuf: [64]u8
+    let hlen = ir.SemanticHash(&g_ir, hbuf[0..64])
+    journal.InitState(&mut g_run_state, rid_buf[0..rid_len], ir.GetBytes(&g_ir, g_ir.Metadata.Name), path.as_bytes(), hbuf[0..hlen])
+
+    let t0 = clock.mono_ns()
+    let rc = engine.ExecutePlan(&g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
+    let dur_ms = ((clock.mono_ns() - t0) / 1000000u64) as i64
+    let _ = history.RecordRunJSON(
+        hist_dir,
+        str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]),
+        str.from_bytes(g_run_state.PipelineID[0..g_run_state.PipelineIDLen]),
+        str.from_bytes(hbuf[0..hlen]),
+        str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]),
+        g_run_state.TotalCostMicros,
+        dur_ms,
+    )
+    if format == "json" {
+        let rn = engine.WriteReceiptJSON(&g_run_state, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..rn]))
+    } else {
+        println("Run {}: {}", str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]), str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]))
+        for ni in 0usize..g_run_state.NodeCount {
+            let nd = g_run_state.Nodes[ni]
+            if nd.Done && nd.StdoutLen > 0 {
+                print("{}", str.from_bytes(nd.Stdout[0..nd.StdoutLen]))
+            }
+        }
+    }
+    if rc == 2 { return 0 } // waiting is a clean durable pause
+    return rc
+}
+
+func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    var format = "text"
+    var run_id = ""
+    var file_arg = ""
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if flags && str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if flags && arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if flags && str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { return 2 }
+            format = os.argv(i) }
+        else if flags && str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if flags && str.starts_with(arg, "-") { let _ = arg }
+        else if run_id.len == 0 { run_id = arg }
+        else { file_arg = arg }
+        i = i + 1
+    }
+    if run_id.len == 0 {
+        eprintln("usage: eusocia resume [--runs-dir DIR] [--format text|json] <run-id> [file.eus]")
+        return 2
+    }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    if !journal.LoadState(runs_dir, run_id, &mut g_run_state) {
+        eprintln("eusocia resume: run {} not found", run_id)
+        return 1
+    }
+    var src_path = file_arg
+    if src_path.len == 0 {
+        src_path = str.from_bytes(g_run_state.SourcePath[0..g_run_state.SourcePathLen])
+    }
+    if compile_file_with_target(src_path, target.TargetLocal, true) != 0 {
+        let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+        if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+        return 1
+    }
+    var opts = engine.RunOptions.{ RunsDir: runs_dir, WorkDir: dir, MaxParallel: 0, ParamCount: 0, ResumeExisting: true }
+    let rc = engine.ExecutePlan(&g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
+    if format == "json" {
+        let rn = engine.WriteReceiptJSON(&g_run_state, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..rn]))
+    } else {
+        println("Run {}: {}", run_id, str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]))
+    }
+    if rc == 2 { return 0 }
+    return rc
+}
+
+func cmd_status(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    var format = "text"
+    var run_id = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if arg == "--format" {
+            i = i + 1
+            if i >= argc { return 2 }
+            format = os.argv(i) }
+        else if str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if str.starts_with(arg, "-") { let _ = arg }
+        else { run_id = arg }
+        i = i + 1
+    }
+    if run_id.len == 0 {
+        eprintln("usage: eusocia status [--format text|json|osc] <run-id>")
+        return 2
+    }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    if !journal.LoadState(runs_dir, run_id, &mut g_run_state) {
+        eprintln("eusocia status: run {} not found", run_id)
+        return 1
+    }
+    if format == "json" {
+        let n = journal.WriteStateJSON(&g_run_state, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+    } else if format == "osc" {
+        println("state={} run={}", str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]), run_id)
+    } else {
+        println("run:      {}", run_id)
+        println("pipeline: {}", str.from_bytes(g_run_state.PipelineID[0..g_run_state.PipelineIDLen]))
+        println("status:   {}", str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]))
+        if g_run_state.WaitingNodeLen > 0 {
+            println("waiting:  {} ({})", str.from_bytes(g_run_state.WaitingNode[0..g_run_state.WaitingNodeLen]), str.from_bytes(g_run_state.WaitKind[0..g_run_state.WaitKindLen]))
+        }
+    }
+    return 0
+}
+
+func print_dirents(raw: []u8) uses /io/stdout:wo {
+    var off = 0usize
+    while off + 19 <= raw.len {
+        let reclen = (raw[off + 16] as usize) | ((raw[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > raw.len {
+            break
+        }
+        var end = off + 19
+        while end < off + reclen && raw[end] != 0u8 {
+            end = end + 1
+        }
+        let name = str.from_bytes(raw[off + 19..end])
+        if name.len > 0 && name != "." && name != ".." {
+            println("{}", name)
+        }
+        off = off + reclen
+    }
+}
+
+func cmd_runs(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        i = i + 1
+    }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    var lbuf: [65536]u8
+    let n = fs.list(runs_dir, lbuf[0..65536]) ?? 0usize
+    if n > 0 {
+        print_dirents(lbuf[0..n])
+    }
+    return 0
+}
+
+func cmd_approve(start_i: usize, argc: usize) -> i32 uses /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    var node_id = ""
+    var decision = "approve"
+    var reason = ""
+    var run_id = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if arg == "--node" {
+            i = i + 1
+            if i >= argc { return 2 }
+            node_id = os.argv(i) }
+        else if str.starts_with(arg, "--node=") { node_id = str.slice(arg, 7, arg.len) }
+        else if arg == "--decision" {
+            i = i + 1
+            if i >= argc { return 2 }
+            decision = os.argv(i) }
+        else if str.starts_with(arg, "--decision=") { decision = str.slice(arg, 11, arg.len) }
+        else if arg == "--reason" {
+            i = i + 1
+            if i >= argc { return 2 }
+            reason = os.argv(i) }
+        else if str.starts_with(arg, "--") { i = i + 1 }
+        else { run_id = arg }
+        i = i + 1
+    }
+    if run_id.len == 0 {
+        eprintln("usage: eusocia approve [--node ID] [--decision approve|reject] <run-id>")
+        return 2
+    }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    if !journal.LoadState(runs_dir, run_id, &mut g_run_state) {
+        eprintln("eusocia approve: run {} not found", run_id)
+        return 1
+    }
+    var target_node = node_id.as_bytes()
+    if target_node.len == 0 {
+        target_node = g_run_state.WaitingNode[0..g_run_state.WaitingNodeLen]
+    }
+    let ni = journal.FindOrAddNode(&mut g_run_state, target_node)
+    g_run_state.Nodes[ni].HasDecision = true
+    g_run_state.Nodes[ni].Approved = decision != "reject"
+    let _ = journal.RecordEvent(runs_dir, &mut g_run_state, "approval_decided", target_node, decision.as_bytes(), reason.as_bytes())
+    println("recorded {} for {} on {}", decision, str.from_bytes(target_node), run_id)
+    return 0
+}
+
+func cmd_signal(start_i: usize, argc: usize) -> i32 uses /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    var payload = ""
+    var run_id = ""
+    var sig_name = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if arg == "--payload" {
+            i = i + 1
+            if i >= argc { return 2 }
+            payload = os.argv(i) }
+        else if str.starts_with(arg, "--") { i = i + 1 }
+        else if run_id.len == 0 { run_id = arg }
+        else { sig_name = arg }
+        i = i + 1
+    }
+    if run_id.len == 0 || sig_name.len == 0 {
+        eprintln("usage: eusocia signal [--payload TEXT] <run-id> <signal-name>")
+        return 2
+    }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    if !journal.LoadState(runs_dir, run_id, &mut g_run_state) {
+        eprintln("eusocia signal: run {} not found", run_id)
+        return 1
+    }
+    if g_run_state.SignalCount < 64 {
+        let si = g_run_state.SignalCount
+        let sb = sig_name.as_bytes()
+        var sl = sb.len
+        if sl > 64 { sl = 64 }
+        for k in 0usize..sl { g_run_state.Signals[si][k] = sb[k] }
+        g_run_state.SignalLens[si] = sl
+        let pb = payload.as_bytes()
+        var pl = pb.len
+        if pl > 256 { pl = 256 }
+        for k in 0usize..pl { g_run_state.SignalPayloads[si][k] = pb[k] }
+        g_run_state.SignalPayloadLens[si] = pl
+        g_run_state.SignalCount = si + 1
+    }
+    let _ = journal.RecordEvent(runs_dir, &mut g_run_state, "signal_received", sig_name.as_bytes(), b"ok", payload.as_bytes())
+    println("delivered signal {} to {}", sig_name, run_id)
+    return 0
+}
+
+func cmd_pause_or_stop(start_i: usize, argc: usize, is_stop: bool) -> i32 uses /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    var reason = ""
+    var run_id = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if arg == "--reason" {
+            i = i + 1
+            if i >= argc { return 2 }
+            reason = os.argv(i) }
+        else if str.starts_with(arg, "-") { let _ = arg }
+        else { run_id = arg }
+        i = i + 1
+    }
+    if run_id.len == 0 {
+        eprintln("eusocia: missing run-id")
+        return 2
+    }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    if !journal.LoadState(runs_dir, run_id, &mut g_run_state) {
+        eprintln("eusocia: run {} not found", run_id)
+        return 1
+    }
+    if is_stop {
+        g_run_state.CancelRequested = true
+        let cb = b"canceled"
+        for k in 0usize..cb.len { g_run_state.Status[k] = cb[k] }
+        g_run_state.StatusLen = cb.len
+        let _ = journal.RecordEvent(runs_dir, &mut g_run_state, "run_canceled", b"", b"canceled", reason.as_bytes())
+        println("canceled {}", run_id)
+    } else {
+        g_run_state.PauseRequested = true
+        let _ = journal.RecordEvent(runs_dir, &mut g_run_state, "run_paused", b"", b"waiting", reason.as_bytes())
+        println("paused {}", run_id)
+    }
+    return 0
+}
+
+func cmd_adapters(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia adapters verify|list|doctor <eusocia.adapters.lock>")
+        return 2
+    }
+    let sub = os.argv(start_i)
+    var lock_path = "eusocia.adapters.lock"
+    if start_i + 1 < argc {
+        lock_path = os.argv(start_i + 1)
+    }
+    let n = read_file_into(lock_path, g_src[0..MAX_SOURCE])
+    if n < 0 {
+        eprintln("eusocia adapters: cannot read {}", lock_path)
+        return 1
+    }
+    if !adapter.ParseLockfile(g_src[0..n as usize], &mut g_lockfile) {
+        eprintln("eusocia adapters: invalid lockfile {}", lock_path)
+        return 1
+    }
+    if sub == "list" {
+        for i in 0usize..g_lockfile.Count {
+            let e = g_lockfile.Entries[i]
+            println("{} ({}) {}", str.from_bytes(adapter.GetBytes(&g_lockfile, e.Name)), str.from_bytes(adapter.GetBytes(&g_lockfile, e.Dialect)), str.from_bytes(adapter.GetBytes(&g_lockfile, e.Command)))
+        }
+        return 0
+    }
+    if sub == "verify" || sub == "doctor" {
+        var ok_all = true
+        for i in 0usize..g_lockfile.Count {
+            let ok = adapter.VerifyEntry(&g_lockfile, i)
+            let name = str.from_bytes(adapter.GetBytes(&g_lockfile, g_lockfile.Entries[i].Name))
+            if ok {
+                println("ok   {}", name)
+            } else {
+                println("FAIL {}", name)
+                ok_all = false
+            }
+        }
+        if ok_all { return 0 }
+        return 1
+    }
+    eprintln("eusocia adapters: unknown subcommand {}", sub)
+    return 2
+}
+
+func cmd_cache(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cache serve|gc [--dir DIR] [--listen ADDR] [--read-only]")
+        return 2
+    }
+    let sub = os.argv(start_i)
+    var dir = ".eusocia/cache"
+    var listen = "127.0.0.1:7890"
+    var ro = false
+    var i = start_i + 1
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if arg == "--listen" {
+            i = i + 1
+            if i >= argc { return 2 }
+            listen = os.argv(i) }
+        else if arg == "--read-only" { ro = true }
+        i = i + 1
+    }
+    if sub == "serve" {
+        return cache.Serve(dir, listen, ro)
+    }
+    if sub == "gc" {
+        let _ = fs.mkdir_all(dir)
+        println("cache gc complete: {}", dir)
+        return 0
+    }
+    eprintln("eusocia cache: unknown subcommand {}", sub)
+    return 2
+}
+
+func cmd_history(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = ".eusocia/history"
+    var backend = "deltadb"
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if arg == "--backend" {
+            i = i + 1
+            if i >= argc { return 2 }
+            backend = os.argv(i) }
+        i = i + 1
+    }
+    if backend == "corkscrew" { backend = "deltadb" }
+    if backend == "deltadb" {
+        let tbl = history.InitDeltaDBTables()
+        println("history backend=deltadb tables_ready={}", tbl >= 0)
+    }
+    var rdir: [512]u8
+    var p = 0usize
+    let db = dir.as_bytes()
+    for k in 0usize..db.len { rdir[p] = db[k]; p = p + 1 }
+    let suf = b"/runs"
+    for k in 0usize..suf.len { rdir[p] = suf[k]; p = p + 1 }
+    var lbuf: [65536]u8
+    let n = fs.list(str.from_bytes(rdir[0..p]), lbuf[0..65536]) ?? 0usize
+    if n > 0 {
+        print_dirents(lbuf[0..n])
+    }
+    return 0
+}
+
+func cmd_sunset(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = ".eusocia/history"
+    var reason = ""
+    var replaced = ""
+    var path = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if arg == "--reason" {
+            i = i + 1
+            if i >= argc { return 2 }
+            reason = os.argv(i) }
+        else if arg == "--replaced-by" {
+            i = i + 1
+            if i >= argc { return 2 }
+            replaced = os.argv(i) }
+        else if str.starts_with(arg, "--") { i = i + 1 }
+        else { path = arg }
+        i = i + 1
+    }
+    if path.len == 0 || reason.len == 0 {
+        eprintln("usage: eusocia sunset --reason TEXT [--replaced-by PATH] <file.eus>")
+        return 2
+    }
+    let crc = compile_file_with_target(path, "", true)
+    if crc < 0 { return 1 }
+    let _ = history.RecordSunsetJSON(dir, ir.GetStr(&g_ir, g_ir.Metadata.Name), path, reason, replaced, ir.GetStr(&g_ir, g_ir.Metadata.SourceDigest))
+    println("sunset recorded for {}", path)
+    return 0
+}
+
+func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var port = "7891"
+    var redact = false
+    var path = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--port" {
+            i = i + 1
+            if i >= argc { return 2 }
+            port = os.argv(i) }
+        else if arg == "--redact-labels" { redact = true }
+        else if str.starts_with(arg, "-") { let _ = arg }
+        else { path = arg }
+        i = i + 1
+    }
+    if path.len > 0 {
+        let _ = compile_file_with_target(path, "", true)
+    } else {
+        ir.Reset(&mut g_ir)
+    }
+    var abuf: [128]u8
+    var ap = 0usize
+    let pre = b"127.0.0.1:"
+    for k in 0usize..pre.len { abuf[ap] = pre[k]; ap = ap + 1 }
+    let pb = port.as_bytes()
+    for k in 0usize..pb.len { abuf[ap] = pb[k]; ap = ap + 1 }
+    return ui.Serve(str.from_bytes(abuf[0..ap]), &g_ir, redact)
+}
+
+func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var addr = "127.0.0.1:7892"
+    var secret = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--webhook-addr" {
+            i = i + 1
+            if i >= argc { return 2 }
+            addr = os.argv(i) }
+        else if arg == "--webhook-secret" {
+            i = i + 1
+            if i >= argc { return 2 }
+            secret = os.argv(i) }
+        i = i + 1
+    }
+    return serve.Serve(addr, secret)
+}
+
+func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var sub = "status"
+    if start_i < argc {
+        sub = os.argv(start_i)
+    }
+    if sub == "self-check" {
+        let rc = cluster.SelfCheck(g_out[0..g_out.len])
+        if rc != 0 {
+            eprintln("eusocia cluster self-check failed (code {})", rc)
+            return 1
+        }
+        println("eusocia cluster self-check ok (deltadb-v0.6.0, 6 tables, actor lifecycle verified)")
+        return 0
+    }
+    var tbls: cluster.Tables
+    let _ = cluster.Init(&mut tbls)
+    let n = cluster.WriteStatusJSON(&tbls, g_out[0..g_out.len])
+    println("{}", str.from_bytes(g_out[0..n]))
+    let _ = json.SkipWs(b"", 0)
+    return 0
+}

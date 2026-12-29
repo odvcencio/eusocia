@@ -1,0 +1,717 @@
+// Canonical JSON emitter for eusocia.IR (compact for hashing, or pretty-indented).
+pkg ir
+
+import std.json
+
+func write_origin(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, o: Origin) {
+    json.ObjBegin(w, dst)
+    if o.File.Len > 0 {
+        json.Key(w, dst, b"file")
+        json.StrVal(w, dst, GetBytes(p, o.File))
+    }
+    if o.StartLine > 0 {
+        json.Key(w, dst, b"start_line")
+        json.U64Val(w, dst, o.StartLine as u64)
+    }
+    if o.StartCol > 0 {
+        json.Key(w, dst, b"start_col")
+        json.U64Val(w, dst, o.StartCol as u64)
+    }
+    if o.EndLine > 0 {
+        json.Key(w, dst, b"end_line")
+        json.U64Val(w, dst, o.EndLine as u64)
+    }
+    if o.EndCol > 0 {
+        json.Key(w, dst, b"end_col")
+        json.U64Val(w, dst, o.EndCol as u64)
+    }
+    json.ObjEnd(w, dst)
+}
+
+func write_type(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, idx: u32, depth: u32) {
+    if idx == NONE_IDX || idx as usize >= p.TypeCount || depth > 32 {
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"kind")
+        json.StrVal(w, dst, b"")
+        json.ObjEnd(w, dst)
+        return
+    }
+    let t = p.Types[idx as usize]
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"kind")
+    json.StrVal(w, dst, TypeKindName(t.Kind).as_bytes())
+    if t.Name.Len > 0 {
+        json.Key(w, dst, b"name")
+        json.StrVal(w, dst, GetBytes(p, t.Name))
+    }
+    if t.Elem != NONE_IDX {
+        json.Key(w, dst, b"elem")
+        write_type(p, w, dst, t.Elem, depth + 1)
+    }
+    if t.ErrType != NONE_IDX {
+        json.Key(w, dst, b"error")
+        write_type(p, w, dst, t.ErrType, depth + 1)
+    }
+    if t.FieldCount > 0 {
+        json.Key(w, dst, b"fields")
+        json.ObjBegin(w, dst)
+        for i in 0u32..t.FieldCount {
+            let f = p.TypeFields[(t.FieldStart + i) as usize]
+            json.Key(w, dst, GetBytes(p, f.Name))
+            write_type(p, w, dst, f.TypeIdx, depth + 1)
+        }
+        json.ObjEnd(w, dst)
+    }
+    json.ObjEnd(w, dst)
+}
+
+func write_value(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, idx: u32, depth: u32) {
+    if idx == NONE_IDX || idx as usize >= p.ValueCount || depth > 32 {
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"kind")
+        json.StrVal(w, dst, b"null")
+        json.ObjEnd(w, dst)
+        return
+    }
+    let v = p.Values[idx as usize]
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"kind")
+    json.StrVal(w, dst, ValueKindName(v.Kind).as_bytes())
+    if v.Kind == ValueKind.Bool {
+        json.Key(w, dst, b"bool")
+        json.BoolVal(w, dst, v.BoolVal)
+    } else if v.Kind == ValueKind.Int {
+        json.Key(w, dst, b"int")
+        json.I64Val(w, dst, v.IntVal)
+    } else if v.Kind == ValueKind.Decimal {
+        json.Key(w, dst, b"decimal")
+        json.StrVal(w, dst, GetBytes(p, v.Text))
+    } else if v.Kind == ValueKind.String {
+        json.Key(w, dst, b"string")
+        json.StrVal(w, dst, GetBytes(p, v.Text))
+    } else if v.Kind == ValueKind.Bytes {
+        json.Key(w, dst, b"bytes")
+        json.I64Val(w, dst, v.BytesVal)
+    } else if v.Kind == ValueKind.Duration {
+        json.Key(w, dst, b"duration")
+        json.I64Val(w, dst, v.DurationNs)
+    } else if v.Kind == ValueKind.Money {
+        json.Key(w, dst, b"money")
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"micros")
+        json.I64Val(w, dst, v.MoneyMicros)
+        if v.Currency.Len > 0 {
+            json.Key(w, dst, b"currency")
+            json.StrVal(w, dst, GetBytes(p, v.Currency))
+        }
+        json.ObjEnd(w, dst)
+    } else if v.Kind == ValueKind.Path {
+        json.Key(w, dst, b"path")
+        json.StrVal(w, dst, GetBytes(p, v.Text))
+    } else if v.Kind == ValueKind.Command {
+        json.Key(w, dst, b"command")
+        json.StrVal(w, dst, GetBytes(p, v.Text))
+    } else if v.Kind == ValueKind.List {
+        if v.ListCount > 0 {
+            json.Key(w, dst, b"list")
+            json.ArrBegin(w, dst)
+            for i in 0u32..v.ListCount {
+                write_value(p, w, dst, p.ListVals[(v.ListStart + i) as usize], depth + 1)
+            }
+            json.ArrEnd(w, dst)
+        }
+    } else if v.Kind == ValueKind.Map {
+        if v.MapCount > 0 {
+            json.Key(w, dst, b"map")
+            json.ObjBegin(w, dst)
+            for i in 0u32..v.MapCount {
+                let me = p.MapVals[(v.MapStart + i) as usize]
+                json.Key(w, dst, GetBytes(p, me.Key))
+                write_value(p, w, dst, me.ValIdx, depth + 1)
+            }
+            json.ObjEnd(w, dst)
+        }
+    } else if v.Kind == ValueKind.SecretRef {
+        json.Key(w, dst, b"secret_ref")
+        json.StrVal(w, dst, GetBytes(p, v.Text))
+    } else if v.Kind == ValueKind.EnvRef {
+        json.Key(w, dst, b"env_ref")
+        json.StrVal(w, dst, GetBytes(p, v.Text))
+    } else if v.Kind == ValueKind.ArtifactRef {
+        json.Key(w, dst, b"artifact_ref")
+        json.StrVal(w, dst, GetBytes(p, v.Text))
+    }
+    json.ObjEnd(w, dst)
+}
+
+func write_expr(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, idx: u32, semantic: bool, depth: u32) {
+    if idx == NONE_IDX || idx as usize >= p.ExprCount || depth > 64 {
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"kind")
+        json.StrVal(w, dst, b"")
+        json.ObjEnd(w, dst)
+        return
+    }
+    let e = p.Exprs[idx as usize]
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"kind")
+    json.StrVal(w, dst, ExprKindName(e.Kind).as_bytes())
+    if e.Kind == ExprKind.Literal && e.LitIdx != NONE_IDX {
+        json.Key(w, dst, b"literal")
+        write_value(p, w, dst, e.LitIdx, depth + 1)
+    } else if e.Kind == ExprKind.Ident {
+        if e.Ident.Len > 0 {
+            json.Key(w, dst, b"ident")
+            json.StrVal(w, dst, GetBytes(p, e.Ident))
+        }
+    } else if e.Kind == ExprKind.Select {
+        if e.Target != NONE_IDX {
+            json.Key(w, dst, b"target")
+            write_expr(p, w, dst, e.Target, semantic, depth + 1)
+        }
+        if e.Ident.Len > 0 {
+            json.Key(w, dst, b"field")
+            json.StrVal(w, dst, GetBytes(p, e.Ident))
+        }
+    } else if e.Kind == ExprKind.Call {
+        if e.Ident.Len > 0 {
+            json.Key(w, dst, b"callee")
+            json.StrVal(w, dst, GetBytes(p, e.Ident))
+        }
+        if e.ArgCount > 0 {
+            json.Key(w, dst, b"args")
+            json.ArrBegin(w, dst)
+            for i in 0u32..e.ArgCount {
+                write_expr(p, w, dst, p.ExprArgs[(e.ArgStart + i) as usize], semantic, depth + 1)
+            }
+            json.ArrEnd(w, dst)
+        }
+    } else if e.Kind == ExprKind.Binary {
+        if e.Op.Len > 0 {
+            json.Key(w, dst, b"op")
+            json.StrVal(w, dst, GetBytes(p, e.Op))
+        }
+        if e.Target != NONE_IDX {
+            json.Key(w, dst, b"left")
+            write_expr(p, w, dst, e.Target, semantic, depth + 1)
+        }
+        if e.Right != NONE_IDX {
+            json.Key(w, dst, b"right")
+            write_expr(p, w, dst, e.Right, semantic, depth + 1)
+        }
+    } else if e.Kind == ExprKind.Unary {
+        if e.Op.Len > 0 {
+            json.Key(w, dst, b"op")
+            json.StrVal(w, dst, GetBytes(p, e.Op))
+        }
+        if e.Target != NONE_IDX {
+            json.Key(w, dst, b"right")
+            write_expr(p, w, dst, e.Target, semantic, depth + 1)
+        }
+    } else if e.Kind == ExprKind.List || e.Kind == ExprKind.Pipe || e.Kind == ExprKind.Interp {
+        var key_name = b"args"
+        if e.Kind == ExprKind.List {
+            key_name = b"list"
+        }
+        if e.ArgCount > 0 {
+            json.Key(w, dst, key_name)
+            json.ArrBegin(w, dst)
+            for i in 0u32..e.ArgCount {
+                write_expr(p, w, dst, p.ExprArgs[(e.ArgStart + i) as usize], semantic, depth + 1)
+            }
+            json.ArrEnd(w, dst)
+        }
+    } else if e.Kind == ExprKind.Record {
+        if e.RecCount > 0 {
+            json.Key(w, dst, b"record")
+            json.ObjBegin(w, dst)
+            for i in 0u32..e.RecCount {
+                let me = p.MapExprs[(e.RecStart + i) as usize]
+                json.Key(w, dst, GetBytes(p, me.Key))
+                write_expr(p, w, dst, me.ExprIdx, semantic, depth + 1)
+            }
+            json.ObjEnd(w, dst)
+        }
+    }
+    if !semantic {
+        json.Key(w, dst, b"origin")
+        write_origin(p, w, dst, e.Origin)
+    }
+    json.ObjEnd(w, dst)
+}
+
+func write_controls(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, c: Controls, semantic: bool) {
+    json.ObjBegin(w, dst)
+    if c.HasTimeout {
+        json.Key(w, dst, b"timeout")
+        json.I64Val(w, dst, c.TimeoutNs)
+    }
+    if c.HasRetry {
+        json.Key(w, dst, b"retry")
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"additional_attempts")
+        json.U64Val(w, dst, c.RetryAdditional as u64)
+        json.Key(w, dst, b"initial_backoff")
+        json.I64Val(w, dst, c.RetryBackoffNs)
+        if c.HasFallback {
+            json.Key(w, dst, b"fallback")
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"callee")
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"dialect")
+            json.StrVal(w, dst, GetBytes(p, c.FallbackDialect))
+            json.Key(w, dst, b"name")
+            json.StrVal(w, dst, GetBytes(p, c.FallbackName))
+            if c.FallbackVersion.Len > 0 {
+                json.Key(w, dst, b"version")
+                json.StrVal(w, dst, GetBytes(p, c.FallbackVersion))
+            }
+            json.ObjEnd(w, dst)
+            if c.FallbackCfgCount > 0 {
+                json.Key(w, dst, b"config")
+                json.ArrBegin(w, dst)
+                for i in 0u32..c.FallbackCfgCount {
+                    let a = p.Attrs[(c.FallbackCfgStart + i) as usize]
+                    json.ObjBegin(w, dst)
+                    json.Key(w, dst, b"name")
+                    json.StrVal(w, dst, GetBytes(p, a.Name))
+                    json.Key(w, dst, b"value")
+                    write_expr(p, w, dst, a.ExprIdx, semantic, 0)
+                    json.ObjEnd(w, dst)
+                }
+                json.ArrEnd(w, dst)
+            }
+            json.ObjEnd(w, dst)
+        }
+        json.ObjEnd(w, dst)
+    }
+    if c.HasCache {
+        json.Key(w, dst, b"cache")
+        json.ObjBegin(w, dst)
+        if c.CacheKeyCount > 0 {
+            json.Key(w, dst, b"key")
+            json.ArrBegin(w, dst)
+            for i in 0u32..c.CacheKeyCount {
+                write_expr(p, w, dst, p.ExprArgs[(c.CacheKeyStart + i) as usize], semantic, 0)
+            }
+            json.ArrEnd(w, dst)
+        }
+        if c.CachePathCount > 0 {
+            json.Key(w, dst, b"paths")
+            json.ArrBegin(w, dst)
+            for i in 0u32..c.CachePathCount {
+                json.StrVal(w, dst, GetBytes(p, p.StrRefs[(c.CachePathStart + i) as usize]))
+            }
+            json.ArrEnd(w, dst)
+        }
+        json.ObjEnd(w, dst)
+    }
+    if c.HasBudget {
+        json.Key(w, dst, b"budget")
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"micros")
+        json.I64Val(w, dst, c.BudgetMicros)
+        if c.BudgetCurrency.Len > 0 {
+            json.Key(w, dst, b"currency")
+            json.StrVal(w, dst, GetBytes(p, c.BudgetCurrency))
+        }
+        json.ObjEnd(w, dst)
+    }
+    if c.HasConcurrency {
+        json.Key(w, dst, b"concurrency")
+        json.I64Val(w, dst, c.Concurrency as i64)
+    }
+    if c.HasCondition && c.ConditionIdx != NONE_IDX {
+        json.Key(w, dst, b"condition")
+        write_expr(p, w, dst, c.ConditionIdx, semantic, 0)
+    }
+    json.ObjEnd(w, dst)
+}
+
+func write_edge(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, e: Edge, semantic: bool) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"from")
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"node")
+    json.StrVal(w, dst, GetBytes(p, e.From.Node))
+    json.Key(w, dst, b"port")
+    json.StrVal(w, dst, GetBytes(p, e.From.Port))
+    json.ObjEnd(w, dst)
+    json.Key(w, dst, b"to")
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"node")
+    json.StrVal(w, dst, GetBytes(p, e.To.Node))
+    json.Key(w, dst, b"port")
+    json.StrVal(w, dst, GetBytes(p, e.To.Port))
+    json.ObjEnd(w, dst)
+    json.Key(w, dst, b"kind")
+    json.StrVal(w, dst, EdgeKindName(e.Kind).as_bytes())
+    if e.HasGuard && e.GuardIdx != NONE_IDX {
+        json.Key(w, dst, b"guard")
+        write_expr(p, w, dst, e.GuardIdx, semantic, 0)
+    }
+    if !semantic {
+        json.Key(w, dst, b"origin")
+        write_origin(p, w, dst, e.Origin)
+    }
+    json.ObjEnd(w, dst)
+}
+
+func write_node(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, n: &Node, semantic: bool) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"id")
+    json.StrVal(w, dst, GetBytes(p, n.ID))
+    json.Key(w, dst, b"kind")
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"dialect")
+    json.StrVal(w, dst, GetBytes(p, n.KindDialect))
+    json.Key(w, dst, b"name")
+    json.StrVal(w, dst, GetBytes(p, n.KindName))
+    if n.KindVersion.Len > 0 {
+        json.Key(w, dst, b"version")
+        json.StrVal(w, dst, GetBytes(p, n.KindVersion))
+    }
+    json.ObjEnd(w, dst)
+    if n.Label.Len > 0 {
+        json.Key(w, dst, b"label")
+        json.StrVal(w, dst, GetBytes(p, n.Label))
+    }
+    if n.RegionID.Len > 0 {
+        json.Key(w, dst, b"region_id")
+        json.StrVal(w, dst, GetBytes(p, n.RegionID))
+    }
+    if n.InputCount > 0 {
+        json.Key(w, dst, b"inputs")
+        json.ArrBegin(w, dst)
+        for i in 0u32..n.InputCount {
+            let b = p.Bindings[(n.InputStart + i) as usize]
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"port")
+            json.StrVal(w, dst, GetBytes(p, b.Port))
+            json.Key(w, dst, b"value")
+            write_expr(p, w, dst, b.ExprIdx, semantic, 0)
+            json.ObjEnd(w, dst)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if n.OutputCount > 0 {
+        json.Key(w, dst, b"outputs")
+        json.ArrBegin(w, dst)
+        for i in 0u32..n.OutputCount {
+            let o = p.Outputs[(n.OutputStart + i) as usize]
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"name")
+            json.StrVal(w, dst, GetBytes(p, o.Name))
+            json.Key(w, dst, b"type")
+            write_type(p, w, dst, o.TypeIdx, 0)
+            if o.HasValue && o.ValueIdx != NONE_IDX {
+                json.Key(w, dst, b"value")
+                write_expr(p, w, dst, o.ValueIdx, semantic, 0)
+            }
+            json.ObjEnd(w, dst)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if n.ConfigCount > 0 {
+        json.Key(w, dst, b"config")
+        json.ArrBegin(w, dst)
+        for i in 0u32..n.ConfigCount {
+            let a = p.Attrs[(n.ConfigStart + i) as usize]
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"name")
+            json.StrVal(w, dst, GetBytes(p, a.Name))
+            json.Key(w, dst, b"value")
+            write_expr(p, w, dst, a.ExprIdx, semantic, 0)
+            json.ObjEnd(w, dst)
+        }
+        json.ArrEnd(w, dst)
+    }
+    json.Key(w, dst, b"controls")
+    write_controls(p, w, dst, n.Controls, semantic)
+    if n.ClaimCount > 0 {
+        json.Key(w, dst, b"claims")
+        json.ArrBegin(w, dst)
+        for i in 0u32..n.ClaimCount {
+            let c = p.Claims[(n.ClaimStart + i) as usize]
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"path")
+            json.StrVal(w, dst, GetBytes(p, c.Path))
+            if c.Symbol.Len > 0 {
+                json.Key(w, dst, b"symbol")
+                json.StrVal(w, dst, GetBytes(p, c.Symbol))
+            }
+            json.Key(w, dst, b"mode")
+            json.StrVal(w, dst, GetBytes(p, c.Mode))
+            json.ObjEnd(w, dst)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if n.EffectCount > 0 {
+        json.Key(w, dst, b"effects")
+        json.ArrBegin(w, dst)
+        for i in 0u32..n.EffectCount {
+            json.StrVal(w, dst, GetBytes(p, p.Effects[(n.EffectStart + i) as usize]))
+        }
+        json.ArrEnd(w, dst)
+    }
+    if !semantic {
+        json.Key(w, dst, b"origin")
+        write_origin(p, w, dst, n.Origin)
+        if n.SchemaDigest.Len > 0 {
+            json.Key(w, dst, b"schema_digest")
+            json.StrVal(w, dst, GetBytes(p, n.SchemaDigest))
+        }
+    }
+    json.ObjEnd(w, dst)
+}
+
+func write_region(p: &Program, w: &mut json.JsonBuf, mut dst: []mut u8, reg_idx: u32, semantic: bool, depth: u32) {
+    if reg_idx == NONE_IDX || reg_idx as usize >= p.RegionCount || depth > 128 {
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"id")
+        json.StrVal(w, dst, b"")
+        json.Key(w, dst, b"kind")
+        json.StrVal(w, dst, b"graph")
+        json.ObjEnd(w, dst)
+        return
+    }
+    let r = p.Regions[reg_idx as usize]
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"id")
+    json.StrVal(w, dst, GetBytes(p, r.ID))
+    json.Key(w, dst, b"kind")
+    json.StrVal(w, dst, RegionKindName(r.Kind).as_bytes())
+    if r.Label.Len > 0 {
+        json.Key(w, dst, b"label")
+        json.StrVal(w, dst, GetBytes(p, r.Label))
+    }
+    if r.BindVar.Len > 0 {
+        json.Key(w, dst, b"bind_var")
+        json.StrVal(w, dst, GetBytes(p, r.BindVar))
+    }
+    if r.NodeCount > 0 {
+        json.Key(w, dst, b"nodes")
+        json.ArrBegin(w, dst)
+        for i in 0u32..r.NodeCount {
+            let ni = p.NodeRefs[(r.NodeStart + i) as usize]
+            write_node(p, w, dst, &p.Nodes[ni as usize], semantic)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if r.EdgeCount > 0 {
+        json.Key(w, dst, b"edges")
+        json.ArrBegin(w, dst)
+        for i in 0u32..r.EdgeCount {
+            let ei = p.EdgeRefs[(r.EdgeStart + i) as usize]
+            write_edge(p, w, dst, p.Edges[ei as usize], semantic)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if r.ReadCount > 0 {
+        json.Key(w, dst, b"reads")
+        json.ArrBegin(w, dst)
+        for i in 0u32..r.ReadCount {
+            let ei = p.ReadRefs[(r.ReadStart + i) as usize]
+            write_edge(p, w, dst, p.Edges[ei as usize], semantic)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if r.ChildCount > 0 {
+        json.Key(w, dst, b"children")
+        json.ArrBegin(w, dst)
+        for i in 0u32..r.ChildCount {
+            let ci = p.ChildRefs[(r.ChildStart + i) as usize]
+            write_region(p, w, dst, ci, semantic, depth + 1)
+        }
+        json.ArrEnd(w, dst)
+    }
+    json.Key(w, dst, b"controls")
+    write_controls(p, w, dst, r.Controls, semantic)
+    if r.ConfigCount > 0 {
+        json.Key(w, dst, b"config")
+        json.ArrBegin(w, dst)
+        for i in 0u32..r.ConfigCount {
+            let ai = p.AttrRefs[(r.ConfigStart + i) as usize]
+            let a = p.Attrs[ai as usize]
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"name")
+            json.StrVal(w, dst, GetBytes(p, a.Name))
+            json.Key(w, dst, b"value")
+            write_expr(p, w, dst, a.ExprIdx, semantic, 0)
+            json.ObjEnd(w, dst)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if r.ExportCount > 0 {
+        json.Key(w, dst, b"exports")
+        json.ArrBegin(w, dst)
+        for i in 0u32..r.ExportCount {
+            let oi = p.OutputRefs[(r.ExportStart + i) as usize]
+            let o = p.Outputs[oi as usize]
+            json.ObjBegin(w, dst)
+            json.Key(w, dst, b"name")
+            json.StrVal(w, dst, GetBytes(p, o.Name))
+            json.Key(w, dst, b"type")
+            write_type(p, w, dst, o.TypeIdx, 0)
+            if o.HasValue && o.ValueIdx != NONE_IDX {
+                json.Key(w, dst, b"value")
+                write_expr(p, w, dst, o.ValueIdx, semantic, 0)
+            }
+            json.ObjEnd(w, dst)
+        }
+        json.ArrEnd(w, dst)
+    }
+    if r.HasCollection && r.CollectionIdx != NONE_IDX {
+        json.Key(w, dst, b"collection")
+        write_expr(p, w, dst, r.CollectionIdx, semantic, 0)
+    }
+    if r.MaxBound != 0 {
+        json.Key(w, dst, b"max_bound")
+        json.I64Val(w, dst, r.MaxBound as i64)
+    }
+    if r.HasSeed && r.SeedIdx != NONE_IDX {
+        json.Key(w, dst, b"seed")
+        write_expr(p, w, dst, r.SeedIdx, semantic, 0)
+    }
+    if r.HasYield && r.YieldIdx != NONE_IDX {
+        json.Key(w, dst, b"yield")
+        write_expr(p, w, dst, r.YieldIdx, semantic, 0)
+    }
+    if r.HasExitCond && r.ExitCondIdx != NONE_IDX {
+        json.Key(w, dst, b"exit_cond")
+        write_expr(p, w, dst, r.ExitCondIdx, semantic, 0)
+    }
+    json.ObjEnd(w, dst)
+}
+
+func WriteIRJSON(p: &Program, mut dst: []mut u8, semantic: bool) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"version")
+    json.StrVal(&mut w, dst, IRVersion.as_bytes())
+    if p.DialectCount > 0 {
+        json.Key(&mut w, dst, b"dialects")
+        json.ArrBegin(&mut w, dst)
+        for i in 0usize..p.DialectCount {
+            let d = p.Dialects[i]
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"name")
+            json.StrVal(&mut w, dst, GetBytes(p, d.Name))
+            json.Key(&mut w, dst, b"version")
+            json.StrVal(&mut w, dst, GetBytes(p, d.Version))
+            json.ObjEnd(&mut w, dst)
+        }
+        json.ArrEnd(&mut w, dst)
+    }
+    if p.ParamCount > 0 {
+        json.Key(&mut w, dst, b"inputs")
+        json.ArrBegin(&mut w, dst)
+        for i in 0usize..p.ParamCount {
+            let pm = p.Params[i]
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"name")
+            json.StrVal(&mut w, dst, GetBytes(p, pm.Name))
+            json.Key(&mut w, dst, b"type")
+            write_type(p, &mut w, dst, pm.TypeIdx, 0)
+            if pm.HasDefault && pm.DefaultIdx != NONE_IDX {
+                json.Key(&mut w, dst, b"default")
+                write_value(p, &mut w, dst, pm.DefaultIdx, 0)
+            }
+            if !semantic {
+                json.Key(&mut w, dst, b"origin")
+                write_origin(p, &mut w, dst, pm.Origin)
+            }
+            json.ObjEnd(&mut w, dst)
+        }
+        json.ArrEnd(&mut w, dst)
+    }
+    json.Key(&mut w, dst, b"root")
+    write_region(p, &mut w, dst, p.RootRegion, semantic, 0)
+    if p.Lifecycle.Present {
+        json.Key(&mut w, dst, b"lifecycle")
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"version")
+        json.StrVal(&mut w, dst, GetBytes(p, p.Lifecycle.Version))
+        json.Key(&mut w, dst, b"status")
+        json.StrVal(&mut w, dst, LifecycleStatusName(p.Lifecycle.Status).as_bytes())
+        if p.Lifecycle.HasSunsetAfter {
+            json.Key(&mut w, dst, b"sunset_after")
+            json.I64Val(&mut w, dst, p.Lifecycle.SunsetAfterNs)
+        }
+        if p.Lifecycle.SunsetAt.Len > 0 {
+            json.Key(&mut w, dst, b"sunset_at")
+            json.StrVal(&mut w, dst, GetBytes(p, p.Lifecycle.SunsetAt))
+        }
+        if p.Lifecycle.ReplacedBy.Len > 0 {
+            json.Key(&mut w, dst, b"replaced_by")
+            json.StrVal(&mut w, dst, GetBytes(p, p.Lifecycle.ReplacedBy))
+        }
+        if p.Lifecycle.Reason.Len > 0 {
+            json.Key(&mut w, dst, b"reason")
+            json.StrVal(&mut w, dst, GetBytes(p, p.Lifecycle.Reason))
+        }
+        if p.Lifecycle.HasRetention {
+            json.Key(&mut w, dst, b"retention")
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"keep_detailed_runs")
+            json.I64Val(&mut w, dst, p.Lifecycle.Retention.KeepDetailedRuns as i64)
+            json.Key(&mut w, dst, b"keep_detailed_for")
+            json.I64Val(&mut w, dst, p.Lifecycle.Retention.KeepDetailedForNs)
+            json.Key(&mut w, dst, b"rollup_by")
+            json.StrVal(&mut w, dst, GetBytes(p, p.Lifecycle.Retention.RollupBy))
+            json.Key(&mut w, dst, b"archive_source")
+            json.StrVal(&mut w, dst, ArchiveSourceModeName(p.Lifecycle.Retention.ArchiveSource).as_bytes())
+            json.ObjEnd(&mut w, dst)
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    if p.Telemetry.Present {
+        json.Key(&mut w, dst, b"telemetry")
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"capture_environment")
+        json.BoolVal(&mut w, dst, p.Telemetry.CaptureEnvironment)
+        json.Key(&mut w, dst, b"capture_step_timings")
+        json.BoolVal(&mut w, dst, p.Telemetry.CaptureStepTimings)
+        json.Key(&mut w, dst, b"capture_costs")
+        json.BoolVal(&mut w, dst, p.Telemetry.CaptureCosts)
+        if p.Telemetry.HasSlowStepWarn {
+            json.Key(&mut w, dst, b"slow_step_warn")
+            json.I64Val(&mut w, dst, p.Telemetry.SlowStepWarnNs)
+        }
+        if p.Telemetry.TagCount > 0 {
+            json.Key(&mut w, dst, b"tags")
+            json.ObjBegin(&mut w, dst)
+            for i in 0u32..p.Telemetry.TagCount {
+                let t = p.Tags[(p.Telemetry.TagStart + i) as usize]
+                json.Key(&mut w, dst, GetBytes(p, t.Key))
+                json.StrVal(&mut w, dst, GetBytes(p, t.Val))
+            }
+            json.ObjEnd(&mut w, dst)
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.Key(&mut w, dst, b"metadata")
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"name")
+    json.StrVal(&mut w, dst, GetBytes(p, p.Metadata.Name))
+    if !semantic && p.Metadata.SourceDigest.Len > 0 {
+        json.Key(&mut w, dst, b"source_digest")
+        json.StrVal(&mut w, dst, GetBytes(p, p.Metadata.SourceDigest))
+    }
+    if p.Metadata.LabelCount > 0 {
+        json.Key(&mut w, dst, b"labels")
+        json.ObjBegin(&mut w, dst)
+        for i in 0u32..p.Metadata.LabelCount {
+            let t = p.Tags[(p.Metadata.LabelStart + i) as usize]
+            json.Key(&mut w, dst, GetBytes(p, t.Key))
+            json.StrVal(&mut w, dst, GetBytes(p, t.Val))
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ObjEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow {
+        return 0
+    }
+    return w.pos
+}

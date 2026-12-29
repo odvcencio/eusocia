@@ -1,0 +1,244 @@
+// Core IR type, value, expression, region, edge, and capability enums.
+pkg ir
+
+const (
+    IRVersion: str = "eusocia.ir/v1"
+    MAX_STR_BYTES: usize = 1048576
+    MAX_TYPES: usize = 2048
+    MAX_VALUES: usize = 4096
+    MAX_EXPRS: usize = 8192
+    MAX_PARAMS: usize = 256
+    MAX_DIALECTS: usize = 64
+    MAX_ATTRS: usize = 4096
+    MAX_BINDINGS: usize = 2048
+    MAX_OUTPUTS: usize = 2048
+    MAX_CLAIMS: usize = 1024
+    MAX_EFFECTS: usize = 1024
+    MAX_EDGES: usize = 4096
+    MAX_NODES: usize = 1024
+    MAX_REGIONS: usize = 512
+    MAX_MAP_ENTRIES: usize = 2048
+    MAX_EXPR_ARGS: usize = 4096
+    MAX_LIST_VALS: usize = 4096
+    MAX_STR_REFS: usize = 4096
+    NONE_IDX: u32 = 0xffffffffu32
+)
+
+enum TypeKind : u8 {
+    Bool = 0,
+    Int = 1,
+    Decimal = 2,
+    String = 3,
+    Bytes = 4,
+    Duration = 5,
+    Money = 6,
+    Path = 7,
+    Command = 8,
+    List = 9,
+    Map = 10,
+    Record = 11,
+    Option = 12,
+    Result = 13,
+    Artifact = 14,
+    Evidence = 15,
+    Secret = 16,
+    Env = 17,
+    Snapshot = 18,
+    Nominal = 19,
+}
+
+func TypeKindName(k: TypeKind) -> str {
+    if k == TypeKind.Bool { return "bool" }
+    if k == TypeKind.Int { return "int" }
+    if k == TypeKind.Decimal { return "decimal" }
+    if k == TypeKind.String { return "string" }
+    if k == TypeKind.Bytes { return "bytes" }
+    if k == TypeKind.Duration { return "duration" }
+    if k == TypeKind.Money { return "money" }
+    if k == TypeKind.Path { return "path" }
+    if k == TypeKind.Command { return "command" }
+    if k == TypeKind.List { return "list" }
+    if k == TypeKind.Map { return "map" }
+    if k == TypeKind.Record { return "record" }
+    if k == TypeKind.Option { return "option" }
+    if k == TypeKind.Result { return "result" }
+    if k == TypeKind.Artifact { return "artifact" }
+    if k == TypeKind.Evidence { return "evidence" }
+    if k == TypeKind.Secret { return "secret" }
+    if k == TypeKind.Env { return "env" }
+    if k == TypeKind.Snapshot { return "snapshot" }
+    return "nominal"
+}
+
+func ParseTypeKind(s: str) -> TypeKind {
+    if s == "bool" { return TypeKind.Bool }
+    if s == "int" { return TypeKind.Int }
+    if s == "decimal" { return TypeKind.Decimal }
+    if s == "string" { return TypeKind.String }
+    if s == "bytes" { return TypeKind.Bytes }
+    if s == "duration" { return TypeKind.Duration }
+    if s == "money" { return TypeKind.Money }
+    if s == "path" { return TypeKind.Path }
+    if s == "command" { return TypeKind.Command }
+    if s == "list" { return TypeKind.List }
+    if s == "map" { return TypeKind.Map }
+    if s == "record" { return TypeKind.Record }
+    if s == "option" { return TypeKind.Option }
+    if s == "result" { return TypeKind.Result }
+    if s == "artifact" { return TypeKind.Artifact }
+    if s == "evidence" { return TypeKind.Evidence }
+    if s == "secret" { return TypeKind.Secret }
+    if s == "env" { return TypeKind.Env }
+    if s == "snapshot" { return TypeKind.Snapshot }
+    return TypeKind.Nominal
+}
+
+enum ValueKind : u8 {
+    Null = 0,
+    Bool = 1,
+    Int = 2,
+    Decimal = 3,
+    String = 4,
+    Bytes = 5,
+    Duration = 6,
+    Money = 7,
+    Path = 8,
+    Command = 9,
+    List = 10,
+    Map = 11,
+    SecretRef = 12,
+    EnvRef = 13,
+    ArtifactRef = 14,
+}
+
+func ValueKindName(k: ValueKind) -> str {
+    if k == ValueKind.Null { return "null" }
+    if k == ValueKind.Bool { return "bool" }
+    if k == ValueKind.Int { return "int" }
+    if k == ValueKind.Decimal { return "decimal" }
+    if k == ValueKind.String { return "string" }
+    if k == ValueKind.Bytes { return "bytes" }
+    if k == ValueKind.Duration { return "duration" }
+    if k == ValueKind.Money { return "money" }
+    if k == ValueKind.Path { return "path" }
+    if k == ValueKind.Command { return "command" }
+    if k == ValueKind.List { return "list" }
+    if k == ValueKind.Map { return "map" }
+    if k == ValueKind.SecretRef { return "secret_ref" }
+    if k == ValueKind.EnvRef { return "env_ref" }
+    return "artifact_ref"
+}
+
+enum ExprKind : u8 {
+    Literal = 0,
+    Ident = 1,
+    Select = 2,
+    Call = 3,
+    Binary = 4,
+    Unary = 5,
+    List = 6,
+    Record = 7,
+    Pipe = 8,
+    Interp = 9,
+}
+
+func ExprKindName(k: ExprKind) -> str {
+    if k == ExprKind.Literal { return "literal" }
+    if k == ExprKind.Ident { return "ident" }
+    if k == ExprKind.Select { return "select" }
+    if k == ExprKind.Call { return "call" }
+    if k == ExprKind.Binary { return "binary" }
+    if k == ExprKind.Unary { return "unary" }
+    if k == ExprKind.List { return "list" }
+    if k == ExprKind.Record { return "record" }
+    if k == ExprKind.Pipe { return "pipe" }
+    return "interp"
+}
+
+enum RegionKind : u8 {
+    Graph = 0,
+    Stage = 1,
+    Parallel = 2,
+    Group = 3,
+    Matrix = 4,
+    Scatter = 5,
+    Race = 6,
+    Loop = 7,
+    Seq = 8,
+}
+
+func RegionKindName(k: RegionKind) -> str {
+    if k == RegionKind.Graph { return "graph" }
+    if k == RegionKind.Stage { return "stage" }
+    if k == RegionKind.Parallel { return "parallel" }
+    if k == RegionKind.Group { return "group" }
+    if k == RegionKind.Matrix { return "matrix" }
+    if k == RegionKind.Scatter { return "scatter" }
+    if k == RegionKind.Race { return "race" }
+    if k == RegionKind.Loop { return "loop" }
+    return "seq"
+}
+
+enum EdgeKind : u8 {
+    RequiresSuccess = 0,
+    Data = 1,
+    Pipe = 2,
+    Conditional = 3,
+    Mention = 4,
+}
+
+func EdgeKindName(k: EdgeKind) -> str {
+    if k == EdgeKind.RequiresSuccess { return "requires_success" }
+    if k == EdgeKind.Data { return "data" }
+    if k == EdgeKind.Pipe { return "pipe" }
+    if k == EdgeKind.Conditional { return "conditional" }
+    return "mention"
+}
+
+enum LifecycleStatus : u8 {
+    Unset = 0,
+    Active = 1,
+    Deprecated = 2,
+    Sunset = 3,
+}
+
+func LifecycleStatusName(s: LifecycleStatus) -> str {
+    if s == LifecycleStatus.Active { return "active" }
+    if s == LifecycleStatus.Deprecated { return "deprecated" }
+    if s == LifecycleStatus.Sunset { return "sunset" }
+    return ""
+}
+
+enum ArchiveSourceMode : u8 {
+    Unset = 0,
+    Hash = 1,
+    Compressed = 2,
+    Full = 3,
+}
+
+func ArchiveSourceModeName(m: ArchiveSourceMode) -> str {
+    if m == ArchiveSourceMode.Hash { return "hash" }
+    if m == ArchiveSourceMode.Compressed { return "compressed" }
+    if m == ArchiveSourceMode.Full { return "full" }
+    return ""
+}
+
+// Capabilities declares what a target honestly supports (EUS4201 if false).
+struct Capabilities {
+    StaticMatrix: bool,
+    BoundedScatter: bool,
+    TypedArtifacts: bool,
+    SecretHandles: bool,
+    Retry: bool,
+    Backoff: bool,
+    Race: bool,
+    BoundedLoop: bool,
+    Approval: bool,
+    EntityClaims: bool,
+    IsolatedWorkspace: bool,
+    CostAccounting: bool,
+    StructuredArgv: bool,
+    RunTelemetry: bool,
+    RetryFallback: bool,
+    InterruptPolicy: bool,
+}

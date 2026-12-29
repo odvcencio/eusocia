@@ -1,0 +1,279 @@
+// Target capability tables and pure emitters for eusocia-ir-json, github-actions, slurm, and ax.
+pkg target
+
+import (
+    eusocia.ir
+    eusocia.units
+)
+
+const (
+    TargetIRJSON: str = "eusocia-ir-json"
+    TargetGHA: str = "github-actions"
+    TargetSlurm: str = "slurm"
+    TargetAX: str = "ax"
+    TargetLocal: str = "local-shell"
+)
+
+func CapabilitiesFor(name: str) -> ir.Capabilities {
+    if name == TargetIRJSON || name == TargetLocal {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: true, Race: true, BoundedLoop: true,
+            Approval: true, EntityClaims: true, IsolatedWorkspace: true, CostAccounting: true,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: true, InterruptPolicy: true,
+        }
+    }
+    if name == TargetGHA {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: false, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: false, BoundedLoop: false,
+            Approval: false, EntityClaims: false, IsolatedWorkspace: false, CostAccounting: false,
+            StructuredArgv: true, RunTelemetry: false, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
+    if name == TargetSlurm {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: false, BoundedLoop: false,
+            Approval: false, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: false,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
+    if name == TargetAX {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: false, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: false, BoundedLoop: false,
+            Approval: false, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: false,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
+    return ir.Capabilities.{
+        StaticMatrix: false, BoundedScatter: false, TypedArtifacts: false, SecretHandles: false,
+        Retry: false, Backoff: false, Race: false, BoundedLoop: false,
+        Approval: false, EntityClaims: false, IsolatedWorkspace: false, CostAccounting: false,
+        StructuredArgv: false, RunTelemetry: false, RetryFallback: false, InterruptPolicy: false,
+    }
+}
+
+func KnownTarget(name: str) -> bool {
+    return name == TargetIRJSON || name == TargetGHA || name == TargetSlurm || name == TargetAX || name == TargetLocal
+}
+
+func append_b(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos + src.len > dst.len { return dst.len }
+    for i in 0usize..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func append_kebab(mut dst: []mut u8, pos_in: usize, raw: []u8) -> usize {
+    var pos = pos_in
+    var prev_dash = false
+    for i in 0usize..raw.len {
+        let c = raw[i]
+        let lower = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        let upper = c >= 65u8 && c <= 90u8
+        if lower && pos < dst.len {
+            dst[pos] = c
+            pos = pos + 1
+            prev_dash = false
+        } else if upper && pos < dst.len {
+            dst[pos] = c + 32u8
+            pos = pos + 1
+            prev_dash = false
+        } else if !prev_dash && pos > pos_in && pos < dst.len {
+            dst[pos] = 45u8
+            pos = pos + 1
+            prev_dash = true
+        }
+    }
+    while pos > pos_in && dst[pos - 1] == 45u8 {
+        pos = pos - 1
+    }
+    return pos
+}
+
+func find_attr_str(p: &ir.Program, n: &ir.Node, attr_name: str) -> []u8 {
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, attr_name) {
+            let ex = p.Exprs[a.ExprIdx as usize]
+            if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                let v = p.Values[ex.LitIdx as usize]
+                return ir.GetBytes(p, v.Text)
+            }
+            return ir.GetBytes(p, ex.Ident)
+        }
+    }
+    return b""
+}
+
+func write_step_cmd(p: &ir.Program, n: &ir.Node, mut dst: []mut u8, pos_in: usize) -> usize {
+    var pos = pos_in
+    let cmd = find_attr_str(p, n, "command")
+    if cmd.len > 0 {
+        return append_b(dst, pos, cmd)
+    }
+    let run_cmd = find_attr_str(p, n, "run")
+    if run_cmd.len > 0 {
+        return append_b(dst, pos, run_cmd)
+    }
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, "argv") {
+            let ex = p.Exprs[a.ExprIdx as usize]
+            if ex.Kind == ir.ExprKind.List {
+                for j in 0u32..ex.ArgCount {
+                    if j > 0 {
+                        pos = append_b(dst, pos, b" ")
+                    }
+                    let elem = p.Exprs[p.ExprArgs[(ex.ArgStart + j) as usize] as usize]
+                    if elem.Kind == ir.ExprKind.Literal && elem.LitIdx != ir.NONE_IDX {
+                        pos = append_b(dst, pos, ir.GetBytes(p, p.Values[elem.LitIdx as usize].Text))
+                    } else {
+                        pos = append_b(dst, pos, ir.GetBytes(p, elem.Ident))
+                    }
+                }
+                return pos
+            }
+        }
+    }
+    return pos
+}
+
+func emit_github_actions(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    pos = append_b(dst, pos, b"# Generated by eusocia (target: github-actions)\nname: ")
+    pos = append_b(dst, pos, ir.GetBytes(p, p.Metadata.Name))
+    pos = append_b(dst, pos, b"\non:\n  workflow_dispatch:\njobs:\n")
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        let kn = ir.GetStr(p, n.KindName)
+        if kn == "approve" || kn == "pause" || kn == "subscribe" {
+            continue
+        }
+        pos = append_b(dst, pos, b"  ")
+        pos = append_kebab(dst, pos, ir.GetBytes(p, n.ID))
+        pos = append_b(dst, pos, b":\n    runs-on: ubuntu-latest\n")
+        // Collect needs.
+        var has_needs = false
+        for ei in 0usize..p.EdgeCount {
+            let e = p.Edges[ei]
+            if e.Kind != ir.EdgeKind.Mention && ir.StrEq(p, e.To.Node, n.ID) {
+                if !has_needs {
+                    pos = append_b(dst, pos, b"    needs:\n")
+                    has_needs = true
+                }
+                pos = append_b(dst, pos, b"      - ")
+                pos = append_kebab(dst, pos, ir.GetBytes(p, e.From.Node))
+                pos = append_b(dst, pos, b"\n")
+            }
+        }
+        pos = append_b(dst, pos, b"    steps:\n      - uses: actions/checkout@v4\n      - name: ")
+        if n.Label.Len > 0 {
+            pos = append_b(dst, pos, ir.GetBytes(p, n.Label))
+        } else {
+            pos = append_b(dst, pos, ir.GetBytes(p, n.ID))
+        }
+        pos = append_b(dst, pos, b"\n        run: ")
+        pos = write_step_cmd(p, &n, dst, pos)
+        pos = append_b(dst, pos, b"\n")
+    }
+    return pos
+}
+
+func emit_slurm(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    pos = append_b(dst, pos, b"#!/usr/bin/env bash\n# Generated by eusocia (target: slurm)\nset -euo pipefail\n\n")
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        let kn = ir.GetStr(p, n.KindName)
+        if kn == "subscribe" {
+            continue
+        }
+        pos = append_b(dst, pos, b"#SBATCH --job-name=")
+        pos = append_kebab(dst, pos, ir.GetBytes(p, n.ID))
+        pos = append_b(dst, pos, b"\n")
+        if n.Controls.HasTimeout && n.Controls.TimeoutNs > 0 {
+            var dbuf: [32]u8
+            let dn = units.FormatDurationNs(n.Controls.TimeoutNs, dbuf[0..32])
+            pos = append_b(dst, pos, b"# timeout: ")
+            pos = append_b(dst, pos, dbuf[0..dn])
+            pos = append_b(dst, pos, b"\n")
+        }
+        pos = write_step_cmd(p, &n, dst, pos)
+        pos = append_b(dst, pos, b"\n\n")
+    }
+    return pos
+}
+
+func emit_ax(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    var hbuf: [64]u8
+    let hlen = ir.SemanticHash(p, hbuf[0..64])
+    pos = append_b(dst, pos, b"apiVersion: ax.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: ")
+    pos = append_kebab(dst, pos, ir.GetBytes(p, p.Metadata.Name))
+    pos = append_b(dst, pos, b"\n  annotations:\n    eusocia.io/semantic-hash: \"")
+    pos = append_b(dst, pos, hbuf[0..hlen])
+    pos = append_b(dst, pos, b"\"\nspec:\n  steps:\n")
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        pos = append_b(dst, pos, b"    - id: ")
+        pos = append_b(dst, pos, ir.GetBytes(p, n.ID))
+        pos = append_b(dst, pos, b"\n      name: ")
+        if n.Label.Len > 0 {
+            pos = append_kebab(dst, pos, ir.GetBytes(p, n.Label))
+        } else {
+            pos = append_kebab(dst, pos, ir.GetBytes(p, n.ID))
+        }
+        pos = append_b(dst, pos, b"\n")
+        let img = find_attr_str(p, &n, "image")
+        if img.len > 0 {
+            pos = append_b(dst, pos, b"      image: ")
+            pos = append_b(dst, pos, img)
+            pos = append_b(dst, pos, b"\n")
+        }
+        let cmd_start = pos
+        var tmp: [1024]u8
+        let cn = write_step_cmd(p, &n, tmp[0..1024], 0)
+        let _ = cmd_start
+        if cn > 0 {
+            pos = append_b(dst, pos, b"      command: ")
+            pos = append_b(dst, pos, tmp[0..cn])
+            pos = append_b(dst, pos, b"\n")
+        }
+        var has_deps = false
+        for ei in 0usize..p.EdgeCount {
+            let e = p.Edges[ei]
+            if e.Kind != ir.EdgeKind.Mention && ir.StrEq(p, e.To.Node, n.ID) {
+                if !has_deps {
+                    pos = append_b(dst, pos, b"      dependsOn:\n")
+                    has_deps = true
+                }
+                pos = append_b(dst, pos, b"        - ")
+                pos = append_b(dst, pos, ir.GetBytes(p, e.From.Node))
+                pos = append_b(dst, pos, b"\n")
+            }
+        }
+    }
+    return pos
+}
+
+func Emit(target_name: str, p: &ir.Program, mut dst: []mut u8) -> i64 {
+    if target_name == "" || target_name == TargetIRJSON {
+        let n = ir.WriteIRJSON(p, dst, false)
+        if n == 0 { return -1 }
+        return n as i64
+    }
+    if target_name == TargetGHA {
+        return emit_github_actions(p, dst) as i64
+    }
+    if target_name == TargetSlurm {
+        return emit_slurm(p, dst) as i64
+    }
+    if target_name == TargetAX {
+        return emit_ax(p, dst) as i64
+    }
+    return -1
+}

@@ -1,0 +1,371 @@
+// Flat zero-GC index-based AST for Eusocia source files.
+pkg syntax
+
+const (
+    AST_NONE: u32 = 0xffffffffu32
+    AST_STR_POOL: usize = 1048576
+    AST_MAX_ITEMS: usize = 4096
+    AST_MAX_ITEM_REFS: usize = 8192
+    AST_MAX_EXPRS: usize = 8192
+    AST_MAX_EXPR_REFS: usize = 8192
+    AST_MAX_ARGS: usize = 4096
+    AST_MAX_FIELDS: usize = 4096
+    AST_MAX_PARAMS: usize = 512
+    AST_MAX_TYPES: usize = 1024
+    AST_MAX_STR_REFS: usize = 2048
+)
+
+struct StrRef {
+    Off: u32,
+    Len: u32,
+}
+
+struct AstSpan {
+    StartByte: u32,
+    EndByte: u32,
+    StartLine: u32,
+    StartCol: u32,
+    EndLine: u32,
+    EndCol: u32,
+}
+
+enum LitKind : u8 {
+    Bool = 0,
+    Null = 1,
+    Int = 2,
+    Decimal = 3,
+    Duration = 4,
+    ByteSize = 5,
+    Money = 6,
+    String = 7,
+    MultilineString = 8,
+    RawMultilineString = 9,
+    Heredoc = 10,
+    RawCommand = 11,
+}
+
+enum ItemKind : u8 {
+    Use = 0,
+    Target = 1,
+    Param = 2,
+    Let = 3,
+    Defaults = 4,
+    Template = 5,
+    Fn = 6,
+    For = 7,
+    After = 8,
+    Retry = 9,
+    Attr = 10,
+    Yield = 11,
+    ExprItem = 12,
+}
+
+enum ExprKind : u8 {
+    Lit = 0,
+    Ident = 1,
+    Call = 2,
+    List = 3,
+    Record = 4,
+    Unary = 5,
+    Binary = 6,
+    Pipe = 7,
+    Block = 8,
+    Loop = 9,
+}
+
+struct AstType {
+    Name: StrRef,
+    ArgStart: u32,
+    ArgCount: u32, // indices into TypeRefs (or direct sequential? use TypeRefs slice)
+    Span: AstSpan,
+}
+
+struct AstParam {
+    Name: StrRef,
+    TypeIdx: u32,
+    Span: AstSpan,
+}
+
+struct AstArg {
+    Name: StrRef, // empty for positional
+    ExprIdx: u32,
+    Span: AstSpan,
+}
+
+struct AstField {
+    Key: StrRef,
+    Quoted: bool,
+    ExprIdx: u32,
+    Span: AstSpan,
+}
+
+struct AstPipeStep {
+    TargetStart: u32, // into ExprRefs
+    TargetCount: u32,
+    Span: AstSpan,
+}
+
+struct AstExpr {
+    Kind: ExprKind,
+    LitKind: LitKind,
+    Name: StrRef,       // Ident dotted name, Call callee, Block kind, Unary/Binary op, Lit raw/decoded
+    Raw: StrRef,        // original raw token for Lit
+    Label: StrRef,      // Block/Loop label
+    Left: u32,          // Binary left / Unary right / Pipe head
+    Right: u32,         // Binary right / Loop condition
+    ArgStart: u32,      // Call args (Args), List elems (ExprRefs), Pipe steps (PipeSteps), Block/Loop body (ItemRefs)
+    ArgCount: u32,
+    AuxStart: u32,      // Block/Loop args (Args), Record fields (Fields)
+    AuxCount: u32,
+    IntVal: i64,        // Decoded int/duration/bytes/money when valid
+    BoolVal: bool,
+    Span: AstSpan,
+}
+
+struct AstItem {
+    Kind: ItemKind,
+    Name: StrRef,       // Use provider, Target name, Param/Let/Template/Fn/For/Attr name, Defaults kind, For keyword
+    Alias: StrRef,      // Use alias, For binding
+    TypeIdx: u32,       // Param type, Fn return type
+    ExprIdx: u32,       // Param default, Let value, Fn body, For collection, Attr value, Yield value, ExprItem expr, Retry fallback
+    BodyStart: u32,     // Defaults/Template/For body (ItemRefs), After deps (StrRefs)
+    BodyCount: u32,
+    ParamStart: u32,    // Template/Fn params (Params)
+    ParamCount: u32,
+    RetryCount: u32,
+    HasBackoff: bool,
+    BackoffNs: i64,
+    BackoffRaw: StrRef,
+    Span: AstSpan,
+}
+
+struct AstSlab {
+    Pool: [1048576]u8,
+    PoolUsed: usize,
+
+    Items: [4096]AstItem,
+    ItemCount: usize,
+    ItemRefs: [8192]u32,
+    ItemRefCount: usize,
+
+    Exprs: [8192]AstExpr,
+    ExprCount: usize,
+    ExprRefs: [8192]u32,
+    ExprRefCount: usize,
+
+    PipeSteps: [4096]AstPipeStep,
+    PipeStepCount: usize,
+
+    Args: [4096]AstArg,
+    ArgCount: usize,
+    Fields: [4096]AstField,
+    FieldCount: usize,
+    Params: [512]AstParam,
+    ParamCount: usize,
+    Types: [1024]AstType,
+    TypeCount: usize,
+    TypeRefs: [1024]u32,
+    TypeRefCount: usize,
+    StrRefs: [2048]StrRef,
+    StrRefCount: usize,
+
+    RootStart: u32,
+    RootCount: u32,
+    FilePath: StrRef,
+    Overflow: bool,
+}
+
+func AstReset(a: &mut AstSlab) {
+    a.PoolUsed = 0
+    a.ItemCount = 0
+    a.ItemRefCount = 0
+    a.ExprCount = 0
+    a.ExprRefCount = 0
+    a.PipeStepCount = 0
+    a.ArgCount = 0
+    a.FieldCount = 0
+    a.ParamCount = 0
+    a.TypeCount = 0
+    a.TypeRefCount = 0
+    a.StrRefCount = 0
+    a.RootStart = 0
+    a.RootCount = 0
+    a.FilePath = StrRef.{ Off: 0, Len: 0 }
+    a.Overflow = false
+}
+
+func EmptyStrRef() -> StrRef {
+    return StrRef.{ Off: 0, Len: 0 }
+}
+
+func EmptyAstSpan() -> AstSpan {
+    return AstSpan.{ StartByte: 0, EndByte: 0, StartLine: 0, StartCol: 0, EndLine: 0, EndCol: 0 }
+}
+
+func AstPutBytes(a: &mut AstSlab, data: []u8) -> StrRef {
+    if data.len == 0 {
+        return EmptyStrRef()
+    }
+    if a.PoolUsed + data.len > AST_STR_POOL {
+        a.Overflow = true
+        return EmptyStrRef()
+    }
+    let off = a.PoolUsed
+    for i in 0usize..data.len {
+        a.Pool[off + i] = data[i]
+    }
+    a.PoolUsed = off + data.len
+    return StrRef.{ Off: off as u32, Len: data.len as u32 }
+}
+
+func AstPutStr(a: &mut AstSlab, s: str) -> StrRef {
+    return AstPutBytes(a, s.as_bytes())
+}
+
+func AstGetBytes(a: &AstSlab, r: StrRef) -> []u8 {
+    let off = r.Off as usize
+    let n = r.Len as usize
+    if n == 0 || off + n > a.PoolUsed {
+        return b""
+    }
+    return a.Pool[off..off + n]
+}
+
+func AstGetStr(a: &AstSlab, r: StrRef) -> str {
+    return str.from_bytes(AstGetBytes(a, r))
+}
+
+func AstStrEqLit(a: &AstSlab, r: StrRef, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if (r.Len as usize) != lb.len {
+        return false
+    }
+    let rb = AstGetBytes(a, r)
+    for i in 0usize..rb.len {
+        if rb[i] != lb[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func AstAllocItem(a: &mut AstSlab, it: AstItem) -> u32 {
+    if a.ItemCount >= AST_MAX_ITEMS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let idx = a.ItemCount as u32
+    a.Items[a.ItemCount] = it
+    a.ItemCount = a.ItemCount + 1
+    return idx
+}
+
+func AstAllocExpr(a: &mut AstSlab, ex: AstExpr) -> u32 {
+    if a.ExprCount >= AST_MAX_EXPRS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let idx = a.ExprCount as u32
+    a.Exprs[a.ExprCount] = ex
+    a.ExprCount = a.ExprCount + 1
+    return idx
+}
+
+func AstPushItemRef(a: &mut AstSlab, item_idx: u32) -> u32 {
+    if a.ItemRefCount >= AST_MAX_ITEM_REFS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.ItemRefCount as u32
+    a.ItemRefs[a.ItemRefCount] = item_idx
+    a.ItemRefCount = a.ItemRefCount + 1
+    return p
+}
+
+func AstPushExprRef(a: &mut AstSlab, expr_idx: u32) -> u32 {
+    if a.ExprRefCount >= AST_MAX_EXPR_REFS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.ExprRefCount as u32
+    a.ExprRefs[a.ExprRefCount] = expr_idx
+    a.ExprRefCount = a.ExprRefCount + 1
+    return p
+}
+
+func AstPushPipeStep(a: &mut AstSlab, ps: AstPipeStep) -> u32 {
+    if a.PipeStepCount >= 4096 {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.PipeStepCount as u32
+    a.PipeSteps[a.PipeStepCount] = ps
+    a.PipeStepCount = a.PipeStepCount + 1
+    return p
+}
+
+func AstPushArg(a: &mut AstSlab, arg: AstArg) -> u32 {
+    if a.ArgCount >= AST_MAX_ARGS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.ArgCount as u32
+    a.Args[a.ArgCount] = arg
+    a.ArgCount = a.ArgCount + 1
+    return p
+}
+
+func AstPushField(a: &mut AstSlab, f: AstField) -> u32 {
+    if a.FieldCount >= AST_MAX_FIELDS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.FieldCount as u32
+    a.Fields[a.FieldCount] = f
+    a.FieldCount = a.FieldCount + 1
+    return p
+}
+
+func AstPushParam(a: &mut AstSlab, pm: AstParam) -> u32 {
+    if a.ParamCount >= AST_MAX_PARAMS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.ParamCount as u32
+    a.Params[a.ParamCount] = pm
+    a.ParamCount = a.ParamCount + 1
+    return p
+}
+
+func AstAllocType(a: &mut AstSlab, t: AstType) -> u32 {
+    if a.TypeCount >= AST_MAX_TYPES {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.TypeCount as u32
+    a.Types[a.TypeCount] = t
+    a.TypeCount = a.TypeCount + 1
+    return p
+}
+
+func AstPushTypeRef(a: &mut AstSlab, ti: u32) -> u32 {
+    if a.TypeRefCount >= AST_MAX_TYPES {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.TypeRefCount as u32
+    a.TypeRefs[a.TypeRefCount] = ti
+    a.TypeRefCount = a.TypeRefCount + 1
+    return p
+}
+
+func AstPushStrRef(a: &mut AstSlab, sr: StrRef) -> u32 {
+    if a.StrRefCount >= AST_MAX_STR_REFS {
+        a.Overflow = true
+        return AST_NONE
+    }
+    let p = a.StrRefCount as u32
+    a.StrRefs[a.StrRefCount] = sr
+    a.StrRefCount = a.StrRefCount + 1
+    return p
+}

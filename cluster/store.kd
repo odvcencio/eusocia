@@ -1,0 +1,126 @@
+// DeltaDB-backed Kubernetes/Agent-Substrate orchestration state plane.
+// Models WorkerPool, ActorTemplate, Gateway, Actor, WorkflowRun, and Checkpoint
+// over deltadb.storage ACID SQL tables.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.json
+)
+
+struct Tables {
+    WorkerPools: i32,
+    Templates: i32,
+    Gateways: i32,
+    Actors: i32,
+    WorkflowRuns: i32,
+    Checkpoints: i32,
+    Ready: bool,
+}
+
+// Init creates the 6 declarative orchestration resource tables inside deltadb.storage.
+func Init(t: &mut Tables) -> bool {
+    storage.TblReset()
+    t.WorkerPools = storage.TblCreate(b"worker_pools", true)
+    t.Templates = storage.TblCreate(b"actor_templates", true)
+    t.Gateways = storage.TblCreate(b"gateways", true)
+    t.Actors = storage.TblCreate(b"actors", true)
+    t.WorkflowRuns = storage.TblCreate(b"workflow_runs", true)
+    t.Checkpoints = storage.TblCreate(b"checkpoints", true)
+    if t.WorkerPools < 0 || t.Templates < 0 || t.Gateways < 0 ||
+        t.Actors < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 {
+        return false
+    }
+    let _ = storage.TblAddCol(t.WorkerPools, b"name", 2, true)
+    let _ = storage.TblAddCol(t.WorkerPools, b"isolation", 2, false)
+    let _ = storage.TblAddCol(t.WorkerPools, b"warm_target", 1, false)
+    let _ = storage.TblAddCol(t.WorkerPools, b"status", 2, false)
+
+    let _ = storage.TblAddCol(t.Templates, b"name", 2, true)
+    let _ = storage.TblAddCol(t.Templates, b"image", 2, false)
+    let _ = storage.TblAddCol(t.Templates, b"golden_digest", 2, false)
+    let _ = storage.TblAddCol(t.Templates, b"pool", 2, false)
+
+    let _ = storage.TblAddCol(t.Gateways, b"name", 2, true)
+    let _ = storage.TblAddCol(t.Gateways, b"allowlist", 2, false)
+    let _ = storage.TblAddCol(t.Gateways, b"budget_micros", 1, false)
+
+    let _ = storage.TblAddCol(t.Actors, b"id", 2, true)
+    let _ = storage.TblAddCol(t.Actors, b"template", 2, false)
+    let _ = storage.TblAddCol(t.Actors, b"state", 2, false)
+    let _ = storage.TblAddCol(t.Actors, b"node", 2, false)
+    let _ = storage.TblAddCol(t.Actors, b"checkpoint", 2, false)
+
+    let _ = storage.TblAddCol(t.WorkflowRuns, b"run_id", 2, true)
+    let _ = storage.TblAddCol(t.WorkflowRuns, b"pipeline", 2, false)
+    let _ = storage.TblAddCol(t.WorkflowRuns, b"plan_hash", 2, false)
+    let _ = storage.TblAddCol(t.WorkflowRuns, b"status", 2, false)
+    let _ = storage.TblAddCol(t.WorkflowRuns, b"revision", 1, false)
+
+    let _ = storage.TblAddCol(t.Checkpoints, b"digest", 2, true)
+    let _ = storage.TblAddCol(t.Checkpoints, b"actor_id", 2, false)
+    let _ = storage.TblAddCol(t.Checkpoints, b"kind", 2, false)
+    let _ = storage.TblAddCol(t.Checkpoints, b"size_bytes", 1, false)
+
+    t.Ready = true
+    return true
+}
+
+func RegisterActor(t: &Tables, pk: i64, id: []u8, tmpl: []u8, state: []u8, node: []u8, ckpt: []u8) -> i32 {
+    if !t.Ready { return -1 }
+    let row = storage.TblInsert(t.Actors, pk)
+    if row < 0 { return row }
+    let _ = storage.TblSetCell(row, 0, id)
+    let _ = storage.TblSetCell(row, 1, tmpl)
+    let _ = storage.TblSetCell(row, 2, state)
+    let _ = storage.TblSetCell(row, 3, node)
+    let _ = storage.TblSetCell(row, 4, ckpt)
+    return row
+}
+
+func TransitionActor(t: &Tables, id: []u8, next_state: []u8) -> i32 {
+    if !t.Ready { return -1 }
+    return storage.TblUpdateWhere(t.Actors, 0, id, 2, next_state)
+}
+
+func RegisterWorkflowRun(t: &Tables, pk: i64, run_id: []u8, pipeline: []u8, plan_hash: []u8, status: []u8, rev: []u8) -> i32 {
+    if !t.Ready { return -1 }
+    let row = storage.TblInsert(t.WorkflowRuns, pk)
+    if row < 0 { return row }
+    let _ = storage.TblSetCell(row, 0, run_id)
+    let _ = storage.TblSetCell(row, 1, pipeline)
+    let _ = storage.TblSetCell(row, 2, plan_hash)
+    let _ = storage.TblSetCell(row, 3, status)
+    let _ = storage.TblSetCell(row, 4, rev)
+    return row
+}
+
+func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"backend")
+    json.StrVal(&mut w, dst, b"deltadb-v0.6.0")
+    json.Key(&mut w, dst, b"ready")
+    json.BoolVal(&mut w, dst, t.Ready)
+    json.Key(&mut w, dst, b"tables")
+    json.U64Val(&mut w, dst, storage.TblCount() as u64)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// SelfCheck exercises all 6 DeltaDB orchestration tables and actor Cold->Warm->Active->Suspended lifecycle.
+func SelfCheck(mut dst: []mut u8) -> i32 {
+    var t: Tables
+    if !Init(&mut t) { return 1 }
+    let r = RegisterActor(&t, 1, b"actor-1", b"go-coder", b"cold", b"node-a", b"")
+    if r < 0 { return 2 }
+    if TransitionActor(&t, b"actor-1", b"warm") != 1 { return 3 }
+    if TransitionActor(&t, b"actor-1", b"active") != 1 { return 4 }
+    if TransitionActor(&t, b"actor-1", b"suspended") != 1 { return 5 }
+    if RegisterWorkflowRun(&t, 1, b"run-1", b"ci", b"deadbeef", b"ok", b"1") < 0 { return 6 }
+    var left: [8]u32
+    if storage.TblSelectEq(t.Actors, 2, b"suspended", left[0..8]) != 1 { return 7 }
+    let _ = WriteStatusJSON(&t, dst)
+    return 0
+}

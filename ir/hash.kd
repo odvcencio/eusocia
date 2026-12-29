@@ -1,0 +1,37 @@
+// Deterministic SHA-256 semantic hashing for eusocia.IR.
+pkg ir
+
+import std.crypto
+
+var hash_scratch: [4194304]u8
+
+func HexEncode(src: []u8, mut dst: []mut u8) -> usize {
+    let hex = b"0123456789abcdef"
+    if dst.len < src.len * 2 {
+        return 0
+    }
+    for i in 0usize..src.len {
+        let b = src[i]
+        dst[i * 2] = hex[(b >> 4) as usize]
+        dst[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return src.len * 2
+}
+
+func Sha256Hex(data: []u8, mut out: []mut u8) -> usize {
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut d)
+    var raw: [32]u8
+    for i in 0usize..32 {
+        raw[i] = d.bytes[i]
+    }
+    return HexEncode(raw[0..32], out)
+}
+
+func SemanticHash(p: &Program, mut out: []mut u8) -> usize {
+    let n = WriteIRJSON(p, hash_scratch[0..hash_scratch.len], true)
+    if n == 0 {
+        return 0
+    }
+    return Sha256Hex(hash_scratch[0..n], out)
+}

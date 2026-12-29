@@ -1,0 +1,2076 @@
+pkg syntax
+
+const (
+    GTSV3_HDR_BYTES: u32 = 112
+    GTSV3_NUM_SECTIONS: u32 = 21
+    GTSV3_DIR_OFF: u32 = 112
+    GTSV3_MIN_BYTES: u32 = 280
+)
+
+const (
+    GTSV3_ACT_SHIFT: u32 = 1
+    GTSV3_ACT_REDUCE: u32 = 2
+    GTSV3_ACT_ACCEPT: u32 = 3
+    GTSV3_ACT_RECOVER: u32 = 4
+)
+
+const (
+    GTSV3_LEX_SKIP: u32 = 1
+    GTSV3_LEX_ACCEPT_EOF: u32 = 2
+    GTSV3_LEX_ACCEPT_END: u32 = 4
+)
+
+const (
+    GTSV3_NODE_VISIBLE: u32 = 1
+    GTSV3_NODE_NAMED: u32 = 2
+    GTSV3_NODE_EXTRA: u32 = 4
+    GTSV3_NODE_KEYWORD: u32 = 8
+)
+
+const (
+    GTSV3_MAX_STATES: u32 = 2048
+    GTSV3_MAX_SYMS: u32 = 512
+    // One node per source byte at the package limit. The densest source in this
+    // repository uses 0.63 nodes per byte.
+    GTSV3_MAX_NODES: u32 = 1572864
+    GTSV3_MAX_KIDS: u32 = 1572864
+    GTSV3_MAX_STACK: u32 = 8192
+    GTSV3_MAX_SUBS: u32 = 256
+    // Every pending entry of the traversal is a distinct node, so this cannot fill.
+    GTSV3_MAX_TRAV: u32 = 1572864
+    // The single-file driver accepts PACKAGE_MAX bytes. An inserted semicolon
+    // always follows a source byte, so ASI_MAX holds its normalized form.
+    // Package builds can lend larger scratch space to asi_normalize_into.
+    PACKAGE_MAX: u32 = 1572864
+)
+
+const (
+    ASCII_TAB: u8 = 9
+    ASCII_NL: u8 = 10
+    ASCII_CR: u8 = 13
+    ASCII_SP: u8 = 32
+    ASCII_QUOTE: u8 = 34
+    ASCII_LPAREN: u8 = 40
+    ASCII_RPAREN: u8 = 41
+    ASCII_COMMA: u8 = 44
+    ASCII_SLASH: u8 = 47
+    ASCII_ZERO: u8 = 48
+    ASCII_COLON: u8 = 58
+    ASCII_SEMI: u8 = 59
+    ASCII_EQ: u8 = 61
+    ASCII_BSLASH: u8 = 92
+)
+
+const ASI_MAX: u32 = 3145728
+
+const (
+    GTSV3_FNV_OFFSET: u64 = 14695981039346656037u64
+    GTSV3_FNV_PRIME: u64 = 1099511628211
+)
+
+// ── The first checker table that filled ─────────────────────────────────────
+// Every pass stops at a full table. The reporters name the table, its capacity
+// and the source position, so that a source that is too large is never
+// reported as a syntax error and never passes after a partial check.
+const (
+    FULL_SOURCE: u32 = 1
+    FULL_NODES: u32 = 2
+    FULL_KIDS: u32 = 3
+    FULL_PARTS: u32 = 4
+    FULL_NEST: u32 = 5
+    FULL_WALK: u32 = 6
+    FULL_DECLS: u32 = 7
+    FULL_ATTRS: u32 = 8
+    FULL_ARGS: u32 = 9
+    FULL_NAMES: u32 = 10
+    FULL_CAPS: u32 = 11
+    FULL_CALLS: u32 = 12
+    FULL_LOCALS: u32 = 13
+    FULL_PARAMS: u32 = 14
+    FULL_MEMBERS: u32 = 15
+    FULL_GROUPS: u32 = 16
+    FULL_ACCESSES: u32 = 17
+    FULL_MISSING: u32 = 18
+    FULL_DIAGS: u32 = 19
+    FULL_BINDINGS: u32 = 20
+    FULL_IMPORTS: u32 = 21
+    FULL_WORDS: u32 = 22
+    FULL_TUPLES: u32 = 23
+    FULL_STATES: u32 = 24
+    FULL_GLOBALS: u32 = 25
+    FULL_FACTS: u32 = 26
+    FULL_PATTERNS: u32 = 27
+    FULL_EFFECTS: u32 = 28
+    FULL_UNITS: u32 = 29
+    FULL_DIMS: u32 = 30
+    FULL_CHAIN: u32 = 31
+    FULL_PROOF: u32 = 32
+    FULL_TYPE_NAMES: u32 = 33
+)
+
+var g_full: u32 = 0
+
+var g_full_limit: u32 = 0
+
+var g_full_at: u32 = 0
+
+func table_full(table: u32, limit: u32, at: u32) {
+    if g_full != 0 {
+        return
+    }
+    g_full = table
+    g_full_limit = limit
+    g_full_at = at
+}
+
+// The plural noun that completes "more than <limit> ...".
+func gtsv3_full_name() -> str {
+    if g_full == FULL_SOURCE {
+        return "normalized source bytes"
+    }
+    if g_full == FULL_NODES {
+        return "syntax tree nodes"
+    }
+    if g_full == FULL_KIDS {
+        return "syntax tree children"
+    }
+    if g_full == FULL_PARTS {
+        return "syntax parts in one construct, where every comment line counts"
+    }
+    if g_full == FULL_NEST {
+        return "nested syntax levels"
+    }
+    if g_full == FULL_WALK {
+        return "list items and nested syntax levels"
+    }
+    if g_full == FULL_DECLS {
+        return "declarations"
+    }
+    if g_full == FULL_ATTRS {
+        return "attributes"
+    }
+    if g_full == FULL_ARGS {
+        return "arguments in one call"
+    }
+    if g_full == FULL_NAMES {
+        return "declared names"
+    }
+    if g_full == FULL_CAPS {
+        return "uses entries"
+    }
+    if g_full == FULL_CALLS {
+        return "function calls"
+    }
+    if g_full == FULL_LOCALS {
+        return "local names in one function"
+    }
+    if g_full == FULL_PARAMS {
+        return "type parameters in one declaration"
+    }
+    if g_full == FULL_MEMBERS {
+        return "fields or variants in one type"
+    }
+    if g_full == FULL_GROUPS {
+        return "nested par groups"
+    }
+    if g_full == FULL_ACCESSES {
+        return "variable accesses in one par group"
+    }
+    if g_full == FULL_MISSING {
+        return "undefined function names"
+    }
+    if g_full == FULL_DIAGS {
+        return "reported problems"
+    }
+    if g_full == FULL_BINDINGS {
+        return "capability interface bindings"
+    }
+    if g_full == FULL_IMPORTS {
+        return "imported names"
+    }
+    if g_full == FULL_WORDS {
+        return "bytes of state, unit and import names"
+    }
+    if g_full == FULL_TUPLES {
+        return "linear values in tuple literals"
+    }
+    if g_full == FULL_STATES {
+        return "saved flow states in one function"
+    }
+    if g_full == FULL_GLOBALS {
+        return "package variables and constants"
+    }
+    if g_full == FULL_FACTS {
+        return "optional value tests in one function"
+    }
+    if g_full == FULL_PATTERNS {
+        return "names in one pattern"
+    }
+    if g_full == FULL_EFFECTS {
+        return "package variables reached from par branches"
+    }
+    if g_full == FULL_UNITS {
+        return "base units"
+    }
+    if g_full == FULL_DIMS {
+        return "expressions with units"
+    }
+    if g_full == FULL_CHAIN {
+        return "levels of struct or trait nesting"
+    }
+    if g_full == FULL_TYPE_NAMES {
+        return "distinct type names in one package"
+    }
+    return "lowered functions, constants, statements or expressions for @prove_fused"
+}
+
+struct ParseResult {
+    ok: bool,
+    root: u32,
+    root_sym: u32,
+    node_count: u32,
+    visible_count: u32,
+    named_count: u32,
+    error_count: u32,
+    digest: u64,
+}
+
+struct LexToken {
+    sym: u32,
+    start_byte: u32,
+    end_byte: u32,
+    ok: bool,
+    builtin_end: bool,
+    dropped_imm: bool,
+    is_skip: bool,
+}
+
+// ── Decoded GTSV3 header & section offsets (zero-copy into caller blob) ────
+var g_loaded: u32 = 0
+
+var g_sym_count: u32 = 0
+
+var g_tok_count: u32 = 0
+
+var g_state_count: u32 = 0
+
+var g_large_state_count: u32 = 0
+
+var g_init_state: u32 = 0
+
+var g_kw_capture_tok: u32 = 0
+
+var g_max_rw_size: u32 = 0
+
+var g_lex_mode_count: u32 = 0
+
+var g_lex_state_count: u32 = 0
+
+var g_lex_trans_count: u32 = 0
+
+var g_kw_state_count: u32 = 0
+
+var g_kw_trans_count: u32 = 0
+
+var g_act_entry_count: u32 = 0
+
+var g_act_count: u32 = 0
+
+var g_small_tbl_len: u32 = 0
+
+var g_small_map_len: u32 = 0
+
+var g_large_goto_count: u32 = 0
+
+var g_imm_tok_count: u32 = 0
+
+var g_extra_nt_count: u32 = 0
+
+var g_reserved_count: u32 = 0
+
+var g_alias_slice_count: u32 = 0
+
+var g_alias_entry_count: u32 = 0
+
+var g_meta_count: u32 = 0
+
+var g_inline_unit: [512]bool
+
+// Section byte offsets within blob
+var g_off_sym_meta: u32 = 0
+
+var g_off_extra_nt: u32 = 0
+
+var g_off_imm_tok: u32 = 0
+
+var g_off_lex_modes: u32 = 0
+
+var g_off_lex_states: u32 = 0
+
+var g_off_lex_trans: u32 = 0
+
+var g_off_lex_ascii: u32 = 0
+
+var g_off_kw_states: u32 = 0
+
+var g_off_kw_trans: u32 = 0
+
+var g_off_kw_ascii: u32 = 0
+
+var g_off_act_entries: u32 = 0
+
+var g_off_actions: u32 = 0
+
+var g_off_large_tbl: u32 = 0
+
+var g_off_small_tbl: u32 = 0
+
+var g_off_small_map: u32 = 0
+
+var g_off_large_gotos: u32 = 0
+
+var g_off_reserved: u32 = 0
+
+var g_off_alias_slices: u32 = 0
+
+var g_off_alias_entries: u32 = 0
+
+var g_off_sym_name_offs: u32 = 0
+
+var g_off_sym_names: u32 = 0
+
+// Static .bss CST slab (SoA layout, sentinel handle 0 = nil)
+// Narrowed fields: sym/parse_state <= 512/2048 fit in u16; 4 flag bits fit in u8.
+var cst_sym: [GTSV3_MAX_NODES]u16
+
+var cst_pad: [GTSV3_MAX_NODES]u32
+
+var cst_size: [GTSV3_MAX_NODES]u32
+
+var cst_kids_start: [GTSV3_MAX_NODES]u32
+
+var cst_kids_len: [GTSV3_MAX_NODES]u32
+
+var cst_prod_id: [GTSV3_MAX_NODES]u32
+
+var cst_flags: [GTSV3_MAX_NODES]u8
+
+var cst_parse_state: [GTSV3_MAX_NODES]u16
+
+var cst_vis_desc: [GTSV3_MAX_NODES]u32
+
+var g_node_count: u32 = 1
+
+var cst_kids: [GTSV3_MAX_KIDS]u32
+
+var g_kid_count: u32 = 0
+
+// Deterministic GLR=0 LR(1) parser stack
+var stk_state: [8192]u32
+
+var stk_sub: [8192]u32
+
+var stk_pos: [8192]u32
+
+var stk_top: u32 = 0
+
+// Scratch buffers for reduce/accept/DFS traversal
+var g_subs: [256]u32
+
+var g_spliced: [256]u32
+
+var g_trav_node: [GTSV3_MAX_TRAV]u32
+
+var g_trav_kind: [GTSV3_MAX_TRAV]u32
+
+var g_trav_alias: [GTSV3_MAX_TRAV]u32
+
+var g_trav_start: [GTSV3_MAX_TRAV]u32
+
+// Single-token lookahead cache
+var g_cache_tok: u32 = 0
+
+var g_cache_at: u32 = 0
+
+// UTF-8 decode output registers (zero heap alloc)
+var g_utf8_len: u32 = 1
+
+// Lexer output registers (zero struct copies on hot loop)
+var g_lx_ok: bool = false
+
+var g_lx_sym: u32 = 0
+
+var g_lx_start: u32 = 0
+
+var g_lx_end: u32 = 0
+
+var g_lx_bend: bool = false
+
+var g_lx_dropped: bool = false
+
+var g_lx_skip: bool = false
+
+// Last parse result counters
+var g_last_root: u32 = 0
+
+var g_error_offset: u32 = 0
+
+var g_last_errors: u32 = 0
+
+var g_last_visible: u32 = 0
+
+var g_last_named: u32 = 0
+
+var g_last_digest: u64 = 0
+
+// ── Bounds-safe little-endian readers ───────────────────────────────────────
+func rd_u8(b: []u8, off: u32) -> u32 {
+    if (off as usize) >= b.len {
+        return 0u32
+    }
+    return b[off as usize] as u32
+}
+
+func rd_u16_le(b: []u8, off: u32) -> u32 {
+    if ((off as usize) + 2usize) > b.len {
+        return 0u32
+    }
+    let b0: u32 = b[off as usize] as u32
+    let b1: u32 = b[(off as usize) + 1] as u32
+    return b0 | (b1 << 8)
+}
+
+func rd_i16_le(b: []u8, off: u32) -> i32 {
+    let v: u32 = rd_u16_le(b, off)
+    if v >= 32768u32 {
+        return (v as i32) - 65536
+    }
+    return v as i32
+}
+
+func rd_u32_le(b: []u8, off: u32) -> u32 {
+    if ((off as usize) + 4usize) > b.len {
+        return 0u32
+    }
+    let b0: u32 = b[off as usize] as u32
+    let b1: u32 = b[(off as usize) + 1] as u32
+    let b2: u32 = b[(off as usize) + 2usize] as u32
+    let b3: u32 = b[(off as usize) + 3usize] as u32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func rd_i32_le(b: []u8, off: u32) -> i32 {
+    return rd_u32_le(b, off) as i32
+}
+
+func check_span(b: []u8, off: u32, length: u32) -> bool {
+    let blen: usize = b.len
+    if (off as usize) > blen {
+        return false
+    }
+    if (length as usize) > (blen - (off as usize)) {
+        return false
+    }
+    return true
+}
+
+// ── Binary GTSV3RAW Decoder ─────────────────────────────────────────────────
+func gtsv3_load(blob: []u8) -> i32 {
+    g_loaded = 0u32
+    // Section offsets and all byte cursors must fit in u32.
+    if blob.len < (GTSV3_MIN_BYTES as usize) || blob.len > 4294967295usize {
+        return -1
+    }
+    // Magic "GTSV3RAW"
+    if blob[0] != 71u8 || blob[1] != 84u8 || blob[2] != 83u8 || blob[3] != 86u8 || blob[4] != 51u8 || blob[5] != 82u8 || blob[6] != 65u8 || blob[7] != 87u8 {
+        return -2
+    }
+    let ver: u32 = rd_u32_le(blob, 8u32)
+    if ver != 1u32 {
+        return -3
+    }
+    g_sym_count = rd_u32_le(blob, 16u32)
+    g_tok_count = rd_u32_le(blob, 20u32)
+    g_state_count = rd_u32_le(blob, 24u32)
+    g_large_state_count = rd_u32_le(blob, 28u32)
+    g_init_state = rd_u32_le(blob, 32u32)
+    g_kw_capture_tok = rd_u32_le(blob, 36u32)
+    g_max_rw_size = rd_u32_le(blob, 40u32)
+    g_lex_mode_count = rd_u32_le(blob, 44u32)
+    g_lex_state_count = rd_u32_le(blob, 48u32)
+    g_lex_trans_count = rd_u32_le(blob, 52u32)
+    g_kw_state_count = rd_u32_le(blob, 56u32)
+    g_kw_trans_count = rd_u32_le(blob, 60u32)
+    g_act_entry_count = rd_u32_le(blob, 64u32)
+    g_act_count = rd_u32_le(blob, 68u32)
+    g_small_tbl_len = rd_u32_le(blob, 72u32)
+    g_small_map_len = rd_u32_le(blob, 76u32)
+    g_large_goto_count = rd_u32_le(blob, 80u32)
+    g_imm_tok_count = rd_u32_le(blob, 84u32)
+    g_extra_nt_count = rd_u32_le(blob, 88u32)
+    g_reserved_count = rd_u32_le(blob, 92u32)
+    g_alias_slice_count = rd_u32_le(blob, 96u32)
+    g_alias_entry_count = rd_u32_le(blob, 100u32)
+    let sym_names_bytes: u32 = rd_u32_le(blob, 104u32)
+    if g_sym_count == 0 || g_sym_count > GTSV3_MAX_SYMS {
+        return -4
+    }
+    if g_state_count == 0 || g_state_count > GTSV3_MAX_STATES {
+        return -5
+    }
+    if g_large_state_count > g_state_count {
+        return -9
+    }
+    if g_init_state >= g_state_count {
+        return -7
+    }
+    // Read 19 section (off, len) pairs at offset 112..264
+    var d: u32 = GTSV3_DIR_OFF
+    g_off_sym_meta = rd_u32_le(blob, d)
+    let l0: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_extra_nt = rd_u32_le(blob, d)
+    let l1: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_imm_tok = rd_u32_le(blob, d)
+    let l2: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_lex_modes = rd_u32_le(blob, d)
+    let l3: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_lex_states = rd_u32_le(blob, d)
+    let l4: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_lex_trans = rd_u32_le(blob, d)
+    let l5: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_lex_ascii = rd_u32_le(blob, d)
+    let l6: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_kw_states = rd_u32_le(blob, d)
+    let l7: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_kw_trans = rd_u32_le(blob, d)
+    let l8: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_kw_ascii = rd_u32_le(blob, d)
+    let l9: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_act_entries = rd_u32_le(blob, d)
+    let l10: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_actions = rd_u32_le(blob, d)
+    let l11: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_large_tbl = rd_u32_le(blob, d)
+    let l12: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_small_tbl = rd_u32_le(blob, d)
+    let l13: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_small_map = rd_u32_le(blob, d)
+    let l14: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_large_gotos = rd_u32_le(blob, d)
+    let l15: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_reserved = rd_u32_le(blob, d)
+    let l16: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_alias_slices = rd_u32_le(blob, d)
+    let l17: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_alias_entries = rd_u32_le(blob, d)
+    let l18: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    // Extra 2 sections: symbol name offsets & UTF-8 symbol name table
+    guard check_span(blob, d, 16u32) else {
+        return -8
+    }
+    g_off_sym_name_offs = rd_u32_le(blob, d)
+    let l19: u32 = rd_u32_le(blob, d + 4u32)
+    d += 8u32
+    g_off_sym_names = rd_u32_le(blob, d)
+    let l20: u32 = rd_u32_le(blob, d + 4u32)
+    if !check_span(blob, g_off_sym_meta, l0) || l0 < g_sym_count {
+        return -9
+    }
+    if !check_span(blob, g_off_extra_nt, l1) || l1 < g_extra_nt_count {
+        return -9
+    }
+    if !check_span(blob, g_off_imm_tok, l2) || l2 < g_imm_tok_count {
+        return -9
+    }
+    if !check_span(blob, g_off_lex_modes, l3) || l3 < (g_lex_mode_count * 8u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_lex_states, l4) || l4 < (g_lex_state_count * 16u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_lex_trans, l5) || l5 < (g_lex_trans_count * 12u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_lex_ascii, l6) || l6 < (g_lex_state_count * 256u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_kw_states, l7) || l7 < (g_kw_state_count * 16u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_kw_trans, l8) || l8 < (g_kw_trans_count * 12u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_kw_ascii, l9) || l9 < (g_kw_state_count * 256u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_act_entries, l10) || l10 < (g_act_entry_count * 8u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_actions, l11) || l11 < (g_act_count * 12u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_large_tbl, l12) || g_large_state_count > (l12 / 2u32) / g_sym_count {
+        return -9
+    }
+    if !check_span(blob, g_off_small_tbl, l13) || g_small_tbl_len > l13 / 2u32 {
+        return -9
+    }
+    if !check_span(blob, g_off_small_map, l14) || g_small_map_len > l14 / 4u32 {
+        return -9
+    }
+    if !check_span(blob, g_off_large_gotos, l15) || l15 < (g_large_goto_count * 12u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_reserved, l16) || l16 < (g_reserved_count * 2u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_alias_slices, l17) || l17 < (g_alias_slice_count * 8u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_alias_entries, l18) || l18 < (g_alias_entry_count * 2u32) {
+        return -9
+    }
+    if !check_span(blob, g_off_sym_name_offs, l19) || l0 > l19 / 8u32 {
+        return -9
+    }
+    if !check_span(blob, g_off_sym_names, l20) || l20 < sym_names_bytes {
+        return -9
+    }
+    // Alias symbols have metadata and names but no parse-table columns.
+    g_meta_count = l0
+    // The native grammar keeps unit productions in the LR automaton.
+    // Fold hidden, single-child helpers when building the tree, as the
+    // earlier tables did during generation. Keep expression and type
+    // boundaries that consumers use to distinguish operands and arguments.
+    for i in 0..g_sym_count {
+        let pos = g_off_sym_name_offs + (i as u32) * 8u32
+        let start = rd_u32_le(blob, pos)
+        let size = rd_u32_le(blob, pos + 4u32)
+        if start > l20 || size > l20 - start {
+            return -9
+        }
+        let at = g_off_sym_names + start
+        let name = blob[at..at + size].as_str()
+        g_inline_unit[i] = (sym_meta(blob, i as u32) & 1u32) == 0 && name.starts_with("_") && name != "_expr" && name != "_type"
+    }
+    g_loaded = 1u32
+    return 0
+}
+
+// ── Table accessors ─────────────────────────────────────────────────────────
+func sym_meta(blob: []u8, sym: u32) -> u32 {
+    if sym >= g_meta_count {
+        return 0u32
+    }
+    return rd_u8(blob, g_off_sym_meta + sym)
+}
+
+func is_extra_nt(blob: []u8, sym: u32) -> bool {
+    if sym >= g_extra_nt_count {
+        return false
+    }
+    return rd_u8(blob, g_off_extra_nt + sym) != 0
+}
+
+func is_imm_tok(blob: []u8, sym: u32) -> bool {
+    if sym >= g_imm_tok_count {
+        return false
+    }
+    return rd_u8(blob, g_off_imm_tok + sym) != 0
+}
+
+func alias_at(blob: []u8, prod_id: u32, structural_idx: u32) -> u32 {
+    if prod_id >= g_alias_slice_count {
+        return 0u32
+    }
+    let soff: u32 = g_off_alias_slices + (prod_id * 8u32)
+    let astart: u32 = rd_u32_le(blob, soff)
+    let alen: u32 = rd_u32_le(blob, soff + 4u32)
+    if structural_idx >= alen {
+        return 0u32
+    }
+    if (astart + structural_idx) >= g_alias_entry_count {
+        return 0u32
+    }
+    return rd_u16_le(blob, g_off_alias_entries + ((astart + structural_idx) * 2u32))
+}
+
+func tbl_act_idx(blob: []u8, state: u32, sym: u32) -> u32 {
+    if state >= g_state_count || sym >= g_sym_count {
+        return 0u32
+    }
+    // The loader checked the full dense section and both compressed sections.
+    if state < g_large_state_count {
+        return rd_u16_le(blob, g_off_large_tbl + ((state * g_sym_count + sym) * 2u32))
+    }
+    let small_idx: u32 = state - g_large_state_count
+    if small_idx >= g_small_map_len {
+        return 0u32
+    }
+    let tbl_off: u32 = rd_u32_le(blob, g_off_small_map + small_idx * 4u32)
+    if tbl_off >= g_small_tbl_len {
+        return 0u32
+    }
+    // Small rows use u16 word offsets. The first nonzero action wins.
+    var groups: u32 = rd_u16_le(blob, g_off_small_tbl + tbl_off * 2u32)
+    var pos: u32 = tbl_off + 1
+    while groups > 0u32 {
+        if g_small_tbl_len - pos < 2u32 {
+            return 0u32
+        }
+        let val: u32 = rd_u16_le(blob, g_off_small_tbl + pos * 2u32)
+        let cnt: u32 = rd_u16_le(blob, g_off_small_tbl + (pos + 1) * 2u32)
+        pos += 2u32
+        if cnt > g_small_tbl_len - pos {
+            return 0u32
+        }
+        let end_pos: u32 = pos + cnt
+        while pos < end_pos {
+            if rd_u16_le(blob, g_off_small_tbl + pos * 2u32) == sym && val != 0 {
+                return val
+            }
+            pos += 1
+        }
+        groups -= 1
+    }
+    return 0u32
+}
+
+func has_actions(blob: []u8, state: u32, sym: u32) -> bool {
+    return tbl_act_idx(blob, state, sym) != 0
+}
+
+func lookup_large_goto(blob: []u8, state: u32, sym: u32) -> u32 {
+    if g_large_goto_count == 0 {
+        return 0u32
+    }
+    var lo: u32 = 0
+    var hi: u32 = g_large_goto_count
+    while lo < hi {
+        let mid: u32 = lo + ((hi - lo) >> 1)
+        let moff: u32 = g_off_large_gotos + (mid * 12u32)
+        let ms: u32 = rd_u32_le(blob, moff)
+        let msym: u32 = rd_u16_le(blob, moff + 4u32)
+        if ms < state || (ms == state && msym < sym) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < g_large_goto_count {
+        let loff: u32 = g_off_large_gotos + (lo * 12u32)
+        if rd_u32_le(blob, loff) == state && rd_u16_le(blob, loff + 4u32) == sym {
+            return rd_u32_le(blob, loff + 8u32)
+        }
+    }
+    return 0u32
+}
+
+func next_state_goto(blob: []u8, state: u32, sym: u32) -> u32 {
+    if sym >= 65534u32 {
+        return 0u32
+    }
+    if sym < g_tok_count {
+        let idx: u32 = tbl_act_idx(blob, state, sym)
+        if idx < g_act_entry_count {
+            let eoff: u32 = g_off_act_entries + (idx * 8u32)
+            let astart: u32 = rd_u32_le(blob, eoff)
+            let acnt: u32 = rd_u16_le(blob, eoff + 4u32)
+            if acnt > 0u32 {
+                let aoff: u32 = g_off_actions + ((astart + acnt - 1) * 12u32)
+                if rd_u8(blob, aoff) == GTSV3_ACT_SHIFT {
+                    if rd_u8(blob, aoff + 1) != 0 {
+                        return state
+                    }
+                    return rd_u16_le(blob, aoff + 6u32)
+                }
+            }
+        }
+        return 0u32
+    }
+    let wide: u32 = lookup_large_goto(blob, state, sym)
+    if wide != 0 {
+        return wide
+    }
+    let g: u32 = tbl_act_idx(blob, state, sym)
+    if g == 0 && is_extra_nt(blob, sym) {
+        return state
+    }
+    return g
+}
+
+func is_reserved_word(blob: []u8, state: u32, sym: u32) -> bool {
+    if state >= g_lex_mode_count || g_max_rw_size == 0 {
+        return false
+    }
+    let moff: u32 = g_off_lex_modes + (state * 8u32)
+    let set_id: u32 = rd_u16_le(blob, moff + 4u32)
+    if set_id == 0 {
+        return false
+    }
+    let start: u32 = set_id * g_max_rw_size
+    var i: u32 = 0
+    while i < g_max_rw_size && (start + i) < g_reserved_count {
+        let w: u32 = rd_u16_le(blob, g_off_reserved + ((start + i) * 2u32))
+        if w == 0 {
+            break
+        }
+        if w == sym {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// ── CST slab allocation (zero malloc) ───────────────────────────────────────
+func reset_parser() -> void {
+    g_node_count = 1u32
+    g_kid_count = 0u32
+    stk_top = 0u32
+    g_cache_tok = 0u32
+    g_cache_at = 0u32
+    g_last_root = 0u32
+    g_last_errors = 0u32
+    g_last_visible = 0u32
+    g_last_named = 0u32
+    g_last_digest = 0u64
+}
+
+// Byte offset of the parser in the normalized source.
+func parse_at() -> u32 {
+    if stk_top == 0 {
+        return 0u32
+    }
+    return stk_pos[(stk_top - 1) as usize]
+}
+
+// Report a full node table. Handle 0 is the nil node, so callers must stop.
+func nodes_full() -> bool {
+    if g_node_count < GTSV3_MAX_NODES {
+        return false
+    }
+    table_full(FULL_NODES, GTSV3_MAX_NODES, parse_at())
+    return true
+}
+
+func new_leaf(blob: []u8, sym: u32, pad: u32, size: u32, pstate: u32, is_kw: bool) -> u32 {
+    if nodes_full() || sym > 65535u32 || pstate > 65535u32 {
+        return 0u32
+    }
+    let id: u32 = g_node_count
+    g_node_count += 1
+    let m: u32 = sym_meta(blob, sym)
+    var fl: u32 = 0
+    if (m & 1u32) != 0 {
+        fl |= GTSV3_NODE_VISIBLE
+    }
+    if (m & 2u32) != 0 {
+        fl |= GTSV3_NODE_NAMED
+    }
+    if is_kw {
+        fl |= GTSV3_NODE_KEYWORD
+    }
+    let idx: usize = id as usize
+    cst_sym[idx] = sym as u16
+    cst_pad[idx] = pad
+    cst_size[idx] = size
+    cst_kids_start[idx] = 0u32
+    cst_kids_len[idx] = 0u32
+    cst_prod_id[idx] = 0u32
+    cst_flags[idx] = fl as u8
+    cst_parse_state[idx] = pstate as u16
+    cst_vis_desc[idx] = 0u32
+    return id
+}
+
+func clone_leaf_extra(h: u32, extra: bool) -> u32 {
+    if h == 0 || !extra {
+        return h
+    }
+    if ((cst_flags[h as usize] as u32) & GTSV3_NODE_EXTRA) != 0 {
+        return h
+    }
+    if nodes_full() {
+        return 0u32
+    }
+    let id: u32 = g_node_count
+    g_node_count += 1
+    let si: usize = h as usize
+    let di: usize = id as usize
+    cst_sym[di] = cst_sym[si]
+    cst_pad[di] = cst_pad[si]
+    cst_size[di] = cst_size[si]
+    cst_kids_start[di] = cst_kids_start[si]
+    cst_kids_len[di] = cst_kids_len[si]
+    cst_prod_id[di] = cst_prod_id[si]
+    cst_flags[di] = ((cst_flags[si] as u32) | GTSV3_NODE_EXTRA) as u8
+    cst_parse_state[di] = cst_parse_state[si]
+    cst_vis_desc[di] = cst_vis_desc[si]
+    return id
+}
+
+func clone_leaf_sym(blob: []u8, h: u32, sym: u32) -> u32 {
+    if h == 0 || nodes_full() || sym > 65535u32 {
+        return 0u32
+    }
+    let id: u32 = g_node_count
+    g_node_count += 1
+    let si: usize = h as usize
+    let di: usize = id as usize
+    let m: u32 = sym_meta(blob, sym)
+    var fl: u32 = (cst_flags[si] as u32) & (GTSV3_NODE_EXTRA | GTSV3_NODE_KEYWORD)
+    if (m & 1u32) != 0 {
+        fl |= GTSV3_NODE_VISIBLE
+    }
+    if (m & 2u32) != 0 {
+        fl |= GTSV3_NODE_NAMED
+    }
+    cst_sym[di] = sym as u16
+    cst_pad[di] = cst_pad[si]
+    cst_size[di] = cst_size[si]
+    cst_kids_start[di] = cst_kids_start[si]
+    cst_kids_len[di] = cst_kids_len[si]
+    cst_prod_id[di] = cst_prod_id[si]
+    cst_flags[di] = fl as u8
+    cst_parse_state[di] = cst_parse_state[si]
+    cst_vis_desc[di] = cst_vis_desc[si]
+    return id
+}
+
+func new_node_from_buf(blob: []u8, sym: u32, use_spliced: bool, count: u32, prod_id: u32, pstate: u32) -> u32 {
+    if g_kid_count + count > GTSV3_MAX_KIDS {
+        table_full(FULL_KIDS, GTSV3_MAX_KIDS, parse_at())
+        return 0u32
+    }
+    if nodes_full() || sym > 65535u32 || pstate > 65535u32 {
+        return 0u32
+    }
+    let id: u32 = g_node_count
+    g_node_count += 1
+    let kstart: u32 = g_kid_count
+    var pad: u32 = 0
+    var size: u32 = 0
+    var vis_desc: u32 = 0
+    var structural: u32 = 0
+    for i in 0..count {
+        var child: u32 = 0
+        if use_spliced {
+            child = g_spliced[i as usize]
+        } else {
+            child = g_subs[i as usize]
+        }
+        cst_kids[(kstart + i) as usize] = child
+        let ci: usize = child as usize
+        if i == 0 {
+            pad = cst_pad[ci]
+            size = cst_size[ci]
+        } else {
+            size = size + cst_pad[ci] + cst_size[ci]
+        }
+        if cst_kids_len[ci] > 0u32 {
+            vis_desc += cst_vis_desc[ci]
+        }
+        let cextra: bool = ((cst_flags[ci] as u32) & GTSV3_NODE_EXTRA) != 0
+        var al: u32 = 0
+        if !cextra && (cst_sym[ci] as u32) != 0 {
+            al = alias_at(blob, prod_id, structural)
+        }
+        if al != 0 || ((cst_flags[ci] as u32) & GTSV3_NODE_VISIBLE) != 0 {
+            vis_desc += 1
+        }
+        if !cextra {
+            structural += 1
+        }
+    }
+    g_kid_count += count
+    let m: u32 = sym_meta(blob, sym)
+    var fl: u32 = 0
+    if (m & 1u32) != 0 {
+        fl |= GTSV3_NODE_VISIBLE
+    }
+    if (m & 2u32) != 0 {
+        fl |= GTSV3_NODE_NAMED
+    }
+    let idx: usize = id as usize
+    cst_sym[idx] = sym as u16
+    cst_pad[idx] = pad
+    cst_size[idx] = size
+    cst_kids_start[idx] = kstart
+    cst_kids_len[idx] = count
+    cst_prod_id[idx] = prod_id
+    cst_flags[idx] = fl as u8
+    cst_parse_state[idx] = pstate as u16
+    cst_vis_desc[idx] = vis_desc
+    return id
+}
+
+// ── UTF-8 Decoder & Table-Driven DFA Lexer ──────────────────────────────────
+func decode_utf8(src: []u8, pos: u32) -> i32 {
+    let blen: u32 = src.len as u32
+    if pos >= blen {
+        g_utf8_len = 0u32
+        return -1
+    }
+    let b0: u32 = src[pos as usize] as u32
+    if b0 < 128u32 {
+        g_utf8_len = 1u32
+        return b0 as i32
+    }
+    if (b0 & 224u32) == 192u32 && (pos + 2u32) <= blen {
+        let b1: u32 = src[(pos + 1) as usize] as u32
+        if (b1 & 192u32) == 128u32 {
+            let cp: u32 = ((b0 & 31u32) << 6) | (b1 & 63u32)
+            if cp >= 128u32 {
+                g_utf8_len = 2u32
+                return cp as i32
+            }
+        }
+    } else if (b0 & 240u32) == 224u32 && (pos + 3u32) <= blen {
+        let b1: u32 = src[(pos + 1) as usize] as u32
+        let b2: u32 = src[(pos + 2u32) as usize] as u32
+        if (b1 & 192u32) == 128u32 && (b2 & 192u32) == 128u32 {
+            let cp: u32 = ((b0 & 15u32) << 12) | ((b1 & 63u32) << 6) | (b2 & 63u32)
+            if cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32) {
+                g_utf8_len = 3u32
+                return cp as i32
+            }
+        }
+    } else if (b0 & 248u32) == 240u32 && (pos + 4u32) <= blen {
+        let b1: u32 = src[(pos + 1) as usize] as u32
+        let b2: u32 = src[(pos + 2u32) as usize] as u32
+        let b3: u32 = src[(pos + 3u32) as usize] as u32
+        if (b1 & 192u32) == 128u32 && (b2 & 192u32) == 128u32 && (b3 & 192u32) == 128u32 {
+            let cp: u32 = ((b0 & 7u32) << 18) | ((b1 & 63u32) << 12) | ((b2 & 63u32) << 6) | (b3 & 63u32)
+            if cp >= 65536u32 && cp <= 1114111u32 {
+                g_utf8_len = 4u32
+                return cp as i32
+            }
+        }
+    }
+    g_utf8_len = 1u32
+    return -1
+}
+
+func scan_dfa(blob: []u8, is_kw: bool, src: []u8, start_state: u32, start_pos: u32, allow_bom: bool, check_imm: bool, disallow_imm: bool) -> bool {
+    var states_off: u32 = g_off_lex_states
+    var trans_off: u32 = g_off_lex_trans
+    var ascii_off: u32 = g_off_lex_ascii
+    var state_cnt: u32 = g_lex_state_count
+    if is_kw {
+        states_off = g_off_kw_states
+        trans_off = g_off_kw_trans
+        ascii_off = g_off_kw_ascii
+        state_cnt = g_kw_state_count
+    }
+    g_lx_ok = false
+    g_lx_sym = 0u32
+    g_lx_start = 0u32
+    g_lx_end = 0u32
+    g_lx_bend = false
+    g_lx_dropped = false
+    g_lx_skip = false
+    if state_cnt == 0 || start_state >= state_cnt {
+        return false
+    }
+    let slen: u32 = src.len as u32
+    var cur_state: i32 = start_state as i32
+    var scan_pos: u32 = start_pos
+    if allow_bom && start_pos == 0 && slen >= 3u32 && src[0] == 239u8 && src[1] == 187u8 && src[2] == 191u8 {
+        scan_pos = 3u32
+    }
+    var token_start_pos: u32 = scan_pos
+    var has_accept: bool = false
+    var accept_pos: u32 = 0
+    var accept_start_pos: u32 = 0
+    var accept_sym: u32 = 0
+    var accept_skip: bool = false
+    var accept_end: bool = false
+    var best_prio: i32 = 32767
+    var dropped_imm: bool = false
+    var eof_hops: u32 = 0
+    while cur_state >= 0 && (cur_state as u32) < state_cnt {
+        let st_off: u32 = states_off + ((cur_state as u32) * 16u32)
+        let tr_start: u32 = rd_u32_le(blob, st_off)
+        let tr_len: u32 = rd_u16_le(blob, st_off + 4u32)
+        let acc_tok: u32 = rd_u16_le(blob, st_off + 6u32)
+        let acc_prio: i32 = rd_i16_le(blob, st_off + 8u32)
+        let def_state: i32 = rd_i16_le(blob, st_off + 10u32)
+        let eof_state: i32 = rd_i16_le(blob, st_off + 12u32)
+        let fl: u32 = rd_u8(blob, st_off + 14u32)
+        if acc_tok > 0u32 || (fl & (GTSV3_LEX_SKIP | GTSV3_LEX_ACCEPT_END)) != 0 || ((fl & GTSV3_LEX_ACCEPT_EOF) != 0 && scan_pos >= slen) {
+            var is_imm: bool = false
+            if check_imm && acc_tok > 0u32 && is_imm_tok(blob, acc_tok) {
+                is_imm = true
+            }
+            let wins: bool = !has_accept || (accept_pos == accept_start_pos && scan_pos > token_start_pos) || (acc_prio < best_prio) || (acc_prio == best_prio && scan_pos >= accept_pos)
+            if is_imm && (disallow_imm || token_start_pos > start_pos) {
+                if wins && token_start_pos > start_pos {
+                    dropped_imm = true
+                }
+            } else if wins {
+                has_accept = true
+                accept_pos = scan_pos
+                accept_start_pos = token_start_pos
+                accept_sym = acc_tok
+                accept_skip = (fl & GTSV3_LEX_SKIP) != 0
+                accept_end = (fl & GTSV3_LEX_ACCEPT_END) != 0
+                best_prio = acc_prio
+            }
+        }
+        if scan_pos >= slen {
+            if eof_hops > state_cnt {
+                break
+            }
+            if eof_state >= 0 {
+                cur_state = eof_state
+                eof_hops += 1
+                if cur_state >= 0 && (cur_state as u32) < state_cnt {
+                    let tg_off: u32 = states_off + ((cur_state as u32) * 16u32)
+                    let tg_tok: u32 = rd_u16_le(blob, tg_off + 6u32)
+                    let tg_fl: u32 = rd_u8(blob, tg_off + 14u32)
+                    if tg_tok == 0 && (tg_fl & GTSV3_LEX_SKIP) == 0 {
+                        has_accept = true
+                        accept_pos = scan_pos
+                        accept_start_pos = token_start_pos
+                        accept_sym = 0u32
+                        accept_skip = false
+                        accept_end = (tg_fl & GTSV3_LEX_ACCEPT_END) != 0
+                        best_prio = rd_i16_le(blob, tg_off + 8u32)
+                    }
+                }
+                continue
+            }
+            var nul_next: i32 = -1
+            for ti in 0..tr_len {
+                let toff: u32 = trans_off + ((tr_start + ti) * 12u32)
+                let lo: i32 = rd_i32_le(blob, toff)
+                let hi: i32 = rd_i32_le(blob, toff + 4u32)
+                if lo <= 0 && hi >= 0 {
+                    if rd_u8(blob, toff + 10u32) == 0 {
+                        nul_next = rd_u16_le(blob, toff + 8u32) as i32
+                    }
+                    break
+                }
+            }
+            if nul_next < 0 {
+                nul_next = def_state
+            }
+            if nul_next < 0 {
+                break
+            }
+            eof_hops += 1
+            cur_state = nul_next
+            continue
+        }
+        eof_hops = 0u32
+        let b0: u32 = src[scan_pos as usize] as u32
+        var next_state: i32 = -1
+        var skip_trans: bool = false
+        if b0 < 128u32 {
+            let row_off: u32 = ascii_off + ((cur_state as u32) * 256u32)
+            let raw_v: u32 = rd_u16_le(blob, row_off + (b0 * 2u32))
+            if raw_v != 32767u32 {
+                next_state = (raw_v & 32767u32) as i32
+                skip_trans = (raw_v & 32768u32) != 0
+            }
+            if next_state < 0 && def_state >= 0 {
+                next_state = def_state
+                skip_trans = false
+            }
+            if next_state < 0 {
+                break
+            }
+            scan_pos += 1
+            // Self-loop ASCII run fast path
+            if next_state == cur_state && raw_v != 32767u32 && (!skip_trans || (acc_tok == 0 && (fl & (GTSV3_LEX_SKIP | GTSV3_LEX_ACCEPT_END)) == 0)) {
+                while scan_pos < slen {
+                    let nb: u32 = src[scan_pos as usize] as u32
+                    if nb >= 128u32 || rd_u16_le(blob, row_off + (nb * 2u32)) != raw_v {
+                        break
+                    }
+                    scan_pos += 1
+                }
+            }
+        } else {
+            let cp: i32 = decode_utf8(src, scan_pos)
+            var ti: u32 = 0
+            while ti < tr_len {
+                let toff: u32 = trans_off + ((tr_start + ti) * 12u32)
+                let lo: i32 = rd_i32_le(blob, toff)
+                let hi: i32 = rd_i32_le(blob, toff + 4u32)
+                if cp >= lo && cp <= hi {
+                    next_state = rd_u16_le(blob, toff + 8u32) as i32
+                    skip_trans = rd_u8(blob, toff + 10u32) != 0
+                    break
+                }
+                ti += 1
+            }
+            if next_state < 0 && cp < 0 {
+                ti = 0u32
+                while ti < tr_len {
+                    let toff: u32 = trans_off + ((tr_start + ti) * 12u32)
+                    if rd_i32_le(blob, toff + 4u32) >= 1114111 {
+                        next_state = rd_u16_le(blob, toff + 8u32) as i32
+                        skip_trans = rd_u8(blob, toff + 10u32) != 0
+                        break
+                    }
+                    ti += 1
+                }
+            }
+            if next_state < 0 && def_state >= 0 {
+                next_state = def_state
+                skip_trans = false
+            }
+            if next_state < 0 {
+                break
+            }
+            scan_pos += g_utf8_len
+        }
+        if skip_trans {
+            token_start_pos = scan_pos
+            if accept_skip {
+                has_accept = false
+                accept_sym = 0u32
+                accept_skip = false
+                accept_end = false
+            } else if has_accept {
+                accept_start_pos = accept_pos
+            }
+        }
+        cur_state = next_state
+    }
+    if !has_accept && eof_hops > 0u32 {
+        has_accept = true
+        accept_pos = scan_pos
+        accept_start_pos = token_start_pos
+        accept_sym = 0u32
+        accept_skip = true
+        accept_end = false
+    }
+    guard has_accept else {
+        return false
+    }
+    g_lx_ok = true
+    g_lx_sym = accept_sym
+    if accept_skip {
+        g_lx_sym = 0u32
+    }
+    g_lx_start = accept_start_pos
+    g_lx_end = accept_pos
+    g_lx_bend = accept_end
+    g_lx_dropped = dropped_imm
+    g_lx_skip = accept_skip
+    return true
+}
+
+func gtsv3_lex_next(blob: []u8, src: []u8, lex_state: u32, pos: u32) -> LexToken {
+    let ok: bool = scan_dfa(blob, false, src, lex_state, pos, true, true, false)
+    return LexToken.{ ok: ok, sym: g_lx_sym, start_byte: g_lx_start, end_byte: g_lx_end, builtin_end: g_lx_bend, dropped_imm: g_lx_dropped, is_skip: g_lx_skip }
+}
+
+func follows_whitespace(src: []u8, pos: u32) -> bool {
+    if pos == 0 || (pos as usize) > src.len {
+        return false
+    }
+    let ch: u32 = src[(pos - 1) as usize] as u32
+    if ch != 32u32 && ch != 9u32 && ch != 10u32 && ch != 13u32 && ch != 11u32 && ch != 12u32 {
+        return false
+    }
+    var n: i32 = (stk_top as i32) - 1
+    while n > 0 {
+        let sub: u32 = stk_sub[n as usize]
+        if sub == 0 {
+            return false
+        }
+        let si: usize = sub as usize
+        if cst_size[si] > 0u32 {
+            return ((cst_flags[si] as u32) & GTSV3_NODE_EXTRA) != 0
+        }
+        if cst_pad[si] > 0u32 {
+            return false
+        }
+        n -= 1
+    }
+    return false
+}
+
+func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
+    if parse_state >= g_lex_mode_count || stk_top == 0 {
+        return 0u32
+    }
+    var moff: u32 = g_off_lex_modes + (parse_state * 8u32)
+    var lex_state: u32 = rd_u16_le(blob, moff)
+    var after_ws: u32 = rd_u16_le(blob, moff + 2u32)
+    var no_la: bool = (rd_u16_le(blob, moff + 6u32) & 1u32) != 0
+    if no_la {
+        return 0u32
+    }
+    let slen: u32 = src.len as u32
+    let start_pos: u32 = stk_pos[(stk_top - 1) as usize]
+    var pos: u32 = start_pos
+    var error_mode: bool = parse_state == 0
+    while true {
+        let followed_ws: bool = (after_ws != 0 || g_imm_tok_count > 0u32) && (pos > start_pos || follows_whitespace(src, pos))
+        var lex_idx: u32 = lex_state
+        if after_ws != 0 && followed_ws {
+            lex_idx = after_ws
+        }
+        var lexed: bool = scan_dfa(blob, false, src, lex_idx, pos, true, true, followed_ws)
+        var tok_sym: u32 = g_lx_sym
+        var tok_st: u32 = g_lx_start
+        var tok_en: u32 = g_lx_end
+        var tok_bend: bool = g_lx_bend
+        let tok_drop: bool = g_lx_dropped
+        if after_ws != 0 && !followed_ws {
+            if lexed && (tok_st > pos || tok_drop) {
+                let aok: bool = scan_dfa(blob, false, src, after_ws, pos, true, true, followed_ws)
+                if tok_st > pos {
+                    if aok {
+                        tok_sym = g_lx_sym
+                        tok_st = g_lx_start
+                        tok_en = g_lx_end
+                        tok_bend = g_lx_bend
+                    } else {
+                        lexed = false
+                    }
+                } else if aok && (g_lx_end > g_lx_start || g_lx_bend) {
+                    tok_sym = g_lx_sym
+                    tok_st = g_lx_start
+                    tok_en = g_lx_end
+                    tok_bend = g_lx_bend
+                }
+            } else if !lexed {
+                let aok: bool = scan_dfa(blob, false, src, after_ws, pos, true, true, followed_ws)
+                if aok && g_lx_start > pos {
+                    tok_sym = g_lx_sym
+                    tok_st = g_lx_start
+                    tok_en = g_lx_end
+                    tok_bend = g_lx_bend
+                    lexed = true
+                }
+            }
+        }
+        if lexed && is_imm_tok(blob, tok_sym) && (tok_st > start_pos || followed_ws) {
+            lexed = false
+        }
+        if !lexed && error_mode && pos >= slen {
+            lexed = true
+            tok_sym = 0u32
+            tok_st = pos
+            tok_en = pos
+            tok_bend = false
+        }
+        if lexed && pos >= slen {
+            if tok_sym == 0 {
+                tok_st = pos
+                tok_en = pos
+                tok_bend = false
+            }
+            var is_kw: bool = false
+            if tok_sym == g_kw_capture_tok && tok_sym != 0 && g_kw_state_count > 0u32 {
+                let kw_ok: bool = scan_dfa(blob, true, src, 0u32, tok_st, false, false, false)
+                if kw_ok && (g_lx_sym != 0 || g_lx_bend) {
+                    is_kw = true
+                    if g_lx_end == tok_en && (has_actions(blob, parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
+                        tok_sym = g_lx_sym
+                    }
+                }
+            }
+            return new_leaf(blob, tok_sym, tok_st - start_pos, tok_en - tok_st, parse_state, is_kw)
+        }
+        if !lexed {
+            if !error_mode {
+                error_mode = true
+                moff = g_off_lex_modes
+                lex_state = rd_u16_le(blob, moff)
+                after_ws = rd_u16_le(blob, moff + 2u32)
+                no_la = (rd_u16_le(blob, moff + 6u32) & 1u32) != 0
+                pos = start_pos
+                if no_la {
+                    return 0u32
+                }
+                continue
+            }
+            return 0u32
+        }
+        if tok_sym == 0 && !tok_bend {
+            if tok_en <= pos {
+                return 0u32
+            }
+            pos = tok_en
+            continue
+        }
+        var is_kw: bool = false
+        if tok_sym == g_kw_capture_tok && tok_sym != 0 && g_kw_state_count > 0u32 {
+            let kw_ok: bool = scan_dfa(blob, true, src, 0u32, tok_st, false, false, false)
+            if kw_ok && (g_lx_sym != 0 || g_lx_bend) {
+                is_kw = true
+                if g_lx_end == tok_en && (has_actions(blob, parse_state, g_lx_sym) || is_reserved_word(blob, parse_state, g_lx_sym)) {
+                    tok_sym = g_lx_sym
+                }
+            }
+        }
+        return new_leaf(blob, tok_sym, tok_st - start_pos, tok_en - tok_st, parse_state, is_kw)
+    }
+    return 0u32
+}
+
+func can_reuse_cached(blob: []u8, state: u32, leaf: u32, entry_cnt: u32, reusable: bool) -> bool {
+    let lf_state: u32 = cst_parse_state[leaf as usize] as u32
+    if state >= g_lex_mode_count || lf_state >= g_lex_mode_count {
+        return false
+    }
+    let cur_off: u32 = g_off_lex_modes + (state * 8u32)
+    let lf_off: u32 = g_off_lex_modes + (lf_state * 8u32)
+    if (rd_u16_le(blob, cur_off + 6u32) & 1u32) != 0 {
+        return false
+    }
+    let modes_eq: bool = rd_u16_le(blob, cur_off) == rd_u16_le(blob, lf_off) && rd_u16_le(blob, cur_off + 2u32) == rd_u16_le(blob, lf_off + 2u32) && rd_u16_le(blob, cur_off + 4u32) == rd_u16_le(blob, lf_off + 4u32)
+    let is_kw: bool = ((cst_flags[leaf as usize] as u32) & GTSV3_NODE_KEYWORD) != 0
+    let lsym: u32 = cst_sym[leaf as usize] as u32
+    if entry_cnt > 0u32 && modes_eq && (lsym != g_kw_capture_tok || (!is_kw && lf_state == state)) {
+        return true
+    }
+    if cst_size[leaf as usize] == 0 && lsym != 0 {
+        return false
+    }
+    return reusable
+}
+
+func stk_push(state: u32, sub: u32) -> bool {
+    if stk_top >= GTSV3_MAX_STACK {
+        table_full(FULL_NEST, GTSV3_MAX_STACK, parse_at())
+        return false
+    }
+    var pos: u32 = 0
+    if stk_top > 0u32 {
+        pos = stk_pos[(stk_top - 1) as usize]
+    }
+    if sub != 0 {
+        pos = pos + cst_pad[sub as usize] + cst_size[sub as usize]
+    }
+    let idx: usize = stk_top as usize
+    stk_state[idx] = state
+    stk_sub[idx] = sub
+    stk_pos[idx] = pos
+    stk_top += 1
+    return true
+}
+
+func reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra: bool) -> bool {
+    var n_subs: u32 = 0
+    var non_extra: u32 = 0
+    var idx: i32 = (stk_top as i32) - 1
+    while non_extra < count {
+        if idx <= 0 {
+            return false
+        }
+        let sub: u32 = stk_sub[idx as usize]
+        if sub == 0 {
+            return false
+        }
+        if n_subs >= GTSV3_MAX_SUBS {
+            table_full(FULL_PARTS, GTSV3_MAX_SUBS, parse_at())
+            return false
+        }
+        g_subs[n_subs as usize] = sub
+        n_subs += 1
+        if ((cst_flags[sub as usize] as u32) & GTSV3_NODE_EXTRA) == 0 {
+            non_extra += 1
+        }
+        idx -= 1
+    }
+    // Reverse popped children into source order
+    var a: u32 = 0
+    var b: u32 = n_subs
+    while a + 1 < b {
+        b -= 1
+        let tmp: u32 = g_subs[a as usize]
+        g_subs[a as usize] = g_subs[b as usize]
+        g_subs[b as usize] = tmp
+        a += 1
+    }
+    // Separate trailing extras so they remain attached after the reduced parent
+    var child_len: u32 = n_subs
+    while child_len > 0u32 && ((cst_flags[g_subs[(child_len - 1) as usize] as usize] as u32) & GTSV3_NODE_EXTRA) != 0 {
+        child_len -= 1
+    }
+    let trailing_start: u32 = child_len
+    let trailing_count: u32 = n_subs - child_len
+    let new_top: u32 = (idx + 1) as u32
+    let base_state: u32 = stk_state[idx as usize]
+    let nxt: u32 = next_state_goto(blob, base_state, sym)
+    var parent: u32 = 0
+    if sym < g_sym_count && g_inline_unit[sym] && child_len == 1u32 && !end_of_nt_extra && alias_at(blob, prod_id, 0u32) == 0 {
+        parent = g_subs[0]
+    } else {
+        parent = new_node_from_buf(blob, sym, false, child_len, prod_id, base_state)
+    }
+    if parent == 0 {
+        return false
+    }
+    if end_of_nt_extra && nxt == base_state {
+        cst_flags[parent as usize] = ((cst_flags[parent as usize] as u32) | GTSV3_NODE_EXTRA) as u8
+    }
+    stk_top = new_top
+    guard stk_push(nxt, parent) else {
+        return false
+    }
+    for t in 0..trailing_count {
+        if !stk_push(nxt, g_subs[(trailing_start + t) as usize]) {
+            return false
+        }
+    }
+    return true
+}
+
+func accept_glr0(blob: []u8, lookahead: u32) -> u32 {
+    if lookahead != 0 && (cst_sym[lookahead as usize] as u32) == 0 {
+        guard stk_push(1u32, lookahead) else {
+            return 0u32
+        }
+    }
+    // Collect stack subtrees bottom-to-top (skip sentinel slot 0)
+    let tcount: u32 = stk_top - 1
+    if tcount == 0 {
+        return 0u32
+    }
+    if tcount > GTSV3_MAX_SUBS {
+        table_full(FULL_PARTS, GTSV3_MAX_SUBS, stk_pos[GTSV3_MAX_SUBS as usize])
+        return 0u32
+    }
+    var j: i32 = (tcount as i32) - 1
+    while j >= 0 {
+        let tr: u32 = stk_sub[(j + 1) as usize]
+        if tr != 0 && (cst_sym[tr as usize] as u32) != 0 && ((cst_flags[tr as usize] as u32) & GTSV3_NODE_EXTRA) == 0 {
+            let ri: usize = tr as usize
+            let rc: u32 = cst_kids_len[ri]
+            let rs: u32 = cst_kids_start[ri]
+            let total: u32 = (tcount - 1) + rc
+            if total > GTSV3_MAX_SUBS {
+                table_full(FULL_PARTS, GTSV3_MAX_SUBS, stk_pos[tcount as usize])
+                return 0u32
+            }
+            var k: u32 = 0
+            for x in 0..j {
+                g_spliced[k as usize] = stk_sub[(x + 1) as usize]
+                k += 1
+            }
+            for c in 0..rc {
+                g_spliced[k as usize] = cst_kids[(rs + c) as usize]
+                k += 1
+            }
+            var y: u32 = (j as u32) + 1
+            while y < tcount {
+                g_spliced[k as usize] = stk_sub[(y + 1) as usize]
+                k += 1
+                y += 1
+            }
+            return new_node_from_buf(blob, cst_sym[ri] as u32, true, k, cst_prod_id[ri], cst_parse_state[ri] as u32)
+        }
+        j -= 1
+    }
+    return 0u32
+}
+
+// ── FNV-64a structural + symbol-name + byte-span digest over visible CST ────
+func fnv_byte(h: u64, b: u32) -> u64 {
+    return (h ^ (b as u64)) * GTSV3_FNV_PRIME
+}
+
+func fnv_u32(h: u64, v: u32) -> u64 {
+    var x: u64 = h
+    x = fnv_byte(x, v & 255u32)
+    x = fnv_byte(x, (v >> 8) & 255u32)
+    x = fnv_byte(x, (v >> 16) & 255u32)
+    x = fnv_byte(x, (v >> 24) & 255u32)
+    return x
+}
+
+func fnv_sym_name(blob: []u8, h: u64, sym: u32) -> u64 {
+    if sym >= g_meta_count {
+        return h
+    }
+    let noff: u32 = g_off_sym_name_offs + (sym * 8u32)
+    let soff: u32 = rd_u32_le(blob, noff)
+    let slen: u32 = rd_u32_le(blob, noff + 4u32)
+    var x: u64 = h
+    for i in 0..slen {
+        x = fnv_byte(x, rd_u8(blob, g_off_sym_names + soff + i))
+    }
+    return x
+}
+
+func compute_cst_stats(blob: []u8, root: u32) -> void {
+    g_last_visible = 0u32
+    g_last_named = 0u32
+    g_last_digest = GTSV3_FNV_OFFSET
+    if root == 0 {
+        return
+    }
+    var sp: u32 = 0
+    g_trav_node[0] = root
+    g_trav_kind[0] = 0u32
+    g_trav_alias[0] = 0u32
+    g_trav_start[0] = 0u32
+    sp = 1u32
+    var h: u64 = GTSV3_FNV_OFFSET
+    var vis: u32 = 0
+    var named: u32 = 0
+    while sp > 0u32 {
+        sp -= 1
+        let nd: u32 = g_trav_node[sp as usize]
+        let kind: u32 = g_trav_kind[sp as usize]
+        let al: u32 = g_trav_alias[sp as usize]
+        let st_byte: u32 = g_trav_start[sp as usize]
+        if kind == 1u32 {
+            // Closing paren of a visible named node
+            h = fnv_byte(h, 41u32)
+            continue
+        }
+        let ni: usize = nd as usize
+        var eff_sym: u32 = cst_sym[ni] as u32
+        if al != 0 {
+            eff_sym = al
+        }
+        let m: u32 = sym_meta(blob, eff_sym)
+        let is_vis: bool = al != 0 || ((cst_flags[ni] as u32) & GTSV3_NODE_VISIBLE) != 0
+        let is_named: bool = (m & 2u32) != 0
+        let node_start: u32 = st_byte + cst_pad[ni]
+        let node_end: u32 = node_start + cst_size[ni]
+        if is_vis {
+            vis += 1
+            if is_named {
+                named += 1
+                h = fnv_byte(h, 40u32)
+                h = fnv_sym_name(blob, h, eff_sym)
+                h = fnv_byte(h, 64u32)
+                h = fnv_u32(h, node_start)
+                h = fnv_byte(h, 58u32)
+                h = fnv_u32(h, node_end)
+                if sp < GTSV3_MAX_TRAV {
+                    g_trav_node[sp as usize] = nd
+                    g_trav_kind[sp as usize] = 1u32
+                    g_trav_alias[sp as usize] = 0u32
+                    g_trav_start[sp as usize] = 0u32
+                    sp += 1
+                }
+            }
+        }
+        // Push children in reverse order so DFS visits left-to-right
+        let kc: u32 = cst_kids_len[ni]
+        let ks: u32 = cst_kids_start[ni]
+        let pid: u32 = cst_prod_id[ni]
+        if kc > 0u32 {
+            // First compute child start offsets and structural indices forward
+            var cur_off: u32 = st_byte
+            var structural: u32 = 0
+            for ci in 0..kc {
+                let ch: u32 = cst_kids[(ks + ci) as usize]
+                let ch_i: usize = ch as usize
+                let ch_extra: bool = ((cst_flags[ch_i] as u32) & GTSV3_NODE_EXTRA) != 0
+                var ch_al: u32 = 0
+                if !ch_extra && (cst_sym[ch_i] as u32) != 0 {
+                    ch_al = alias_at(blob, pid, structural)
+                }
+                if (sp + (kc - 1 - ci)) < GTSV3_MAX_TRAV {
+                    let dst: usize = (sp + (kc - 1 - ci)) as usize
+                    g_trav_node[dst] = ch
+                    g_trav_kind[dst] = 0u32
+                    g_trav_alias[dst] = ch_al
+                    g_trav_start[dst] = cur_off
+                }
+                cur_off = cur_off + cst_pad[ch_i] + cst_size[ch_i]
+                if !ch_extra {
+                    structural += 1
+                }
+            }
+            if (sp + kc) <= GTSV3_MAX_TRAV {
+                sp += kc
+            }
+        }
+    }
+    g_last_visible = vis
+    g_last_named = named
+    g_last_digest = h
+}
+
+// ── Public GLR=0 Batch Parse Entrypoint ─────────────────────────────────────
+func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
+    g_error_offset = 0
+    g_full = 0
+    if g_loaded == 0 {
+        return ParseResult.{ ok: false, root: 0u32, root_sym: 0u32, node_count: 0u32, visible_count: 0u32, named_count: 0u32, error_count: 1u32, digest: 0u64 }
+    }
+    reset_parser()
+    if !stk_push(g_init_state, 0u32) {
+        return ParseResult.{ ok: false, root: 0u32, root_sym: 0u32, node_count: 0u32, visible_count: 0u32, named_count: 0u32, error_count: 1u32, digest: 0u64 }
+    }
+    var steps: u32 = 0
+    let max_steps: u32 = ((src.len as u32) * 64u32) + 65536u32
+    var finished: u32 = 0
+    var errors: u32 = 0
+    while finished == 0 && steps < max_steps {
+        steps += 1
+        if stk_top == 0 {
+            errors += 1
+            break
+        }
+        var state: u32 = stk_state[(stk_top - 1) as usize]
+        let position: u32 = stk_pos[(stk_top - 1) as usize]
+        var lookahead: u32 = 0
+        var la_sym: u32 = 0
+        var act_idx: u32 = 0
+        if g_cache_tok != 0 && g_cache_at == position {
+            let lsym: u32 = cst_sym[g_cache_tok as usize] as u32
+            let cand_idx: u32 = tbl_act_idx(blob, state, lsym)
+            var cand_cnt: u32 = 0
+            var cand_reus: bool = false
+            if cand_idx < g_act_entry_count {
+                let coff: u32 = g_off_act_entries + (cand_idx * 8u32)
+                cand_cnt = rd_u16_le(blob, coff + 4u32)
+                cand_reus = rd_u8(blob, coff + 6u32) != 0
+            }
+            if can_reuse_cached(blob, state, g_cache_tok, cand_cnt, cand_reus) {
+                lookahead = g_cache_tok
+                la_sym = lsym
+                act_idx = cand_idx
+            }
+        }
+        var needs_lex: bool = lookahead == 0
+        var advanced: bool = false
+        while !advanced {
+            if needs_lex {
+                needs_lex = false
+                lookahead = lex_for_state(blob, state, src)
+                if lookahead != 0 {
+                    g_cache_tok = lookahead
+                    g_cache_at = position
+                    la_sym = cst_sym[lookahead as usize] as u32
+                } else {
+                    la_sym = 0u32
+                }
+                act_idx = tbl_act_idx(blob, state, la_sym)
+            }
+            // A full table leaves the nil node behind. Do not read it as the
+            // end of the input.
+            if g_full != 0 {
+                errors += 1
+                steps = max_steps
+                advanced = true
+                continue
+            }
+            var astart: u32 = 0
+            var acnt: u32 = 0
+            if act_idx < g_act_entry_count {
+                let eoff: u32 = g_off_act_entries + (act_idx * 8u32)
+                astart = rd_u32_le(blob, eoff)
+                acnt = rd_u16_le(blob, eoff + 4u32)
+            }
+            // Pick GLR=0 deterministic action (handling repeat reduce+shift pair)
+            var chosen: i32 = -1
+            if acnt == 1u32 {
+                chosen = 0
+            } else if acnt == 2u32 {
+                let o0: u32 = g_off_actions + (astart * 12u32)
+                let o1: u32 = g_off_actions + ((astart + 1) * 12u32)
+                let t0: u32 = rd_u8(blob, o0)
+                let t1: u32 = rd_u8(blob, o1)
+                let rep0: bool = (rd_u8(blob, o0 + 3u32) & 1u32) != 0
+                let rep1: bool = (rd_u8(blob, o1 + 3u32) & 1u32) != 0
+                if t0 == GTSV3_ACT_REDUCE && t1 == GTSV3_ACT_SHIFT && rep1 {
+                    chosen = 0
+                } else if t1 == GTSV3_ACT_REDUCE && t0 == GTSV3_ACT_SHIFT && rep0 {
+                    chosen = 1
+                } else {
+                    chosen = 0
+                }
+            } else if acnt > 2u32 {
+                chosen = 0
+            }
+            if chosen >= 0 {
+                let aoff: u32 = g_off_actions + ((astart + (chosen as u32)) * 12u32)
+                let atype: u32 = rd_u8(blob, aoff)
+                let aextra: bool = rd_u8(blob, aoff + 1) != 0
+                let achild: u32 = rd_u8(blob, aoff + 2u32)
+                let asym: u32 = rd_u16_le(blob, aoff + 4u32)
+                let astate: u32 = rd_u16_le(blob, aoff + 6u32)
+                let aprod: u32 = rd_u16_le(blob, aoff + 8u32)
+                if atype == GTSV3_ACT_SHIFT {
+                    var nxt: u32 = astate
+                    if aextra {
+                        nxt = state
+                    }
+                    let sh: u32 = clone_leaf_extra(lookahead, aextra)
+                    if !stk_push(nxt, sh) {
+                        errors += 1
+                        finished = 0u32
+                        steps = max_steps
+                    }
+                    advanced = true
+                    continue
+                }
+                if atype == GTSV3_ACT_REDUCE {
+                    let eont: bool = lookahead == 0 || aextra
+                    if !reduce_glr0(blob, asym, achild, aprod, eont) {
+                        errors += 1
+                        steps = max_steps
+                        advanced = true
+                        continue
+                    }
+                    state = stk_state[(stk_top - 1) as usize]
+                    if lookahead == 0 {
+                        needs_lex = true
+                    } else {
+                        act_idx = tbl_act_idx(blob, state, la_sym)
+                        // A reduction can move from a shared expression state
+                        // to a type-only state. Lex again there so nested
+                        // generic closers split while shifts remain intact.
+                        if act_idx == 0 && cst_size[lookahead] > 1 && state < g_lex_mode_count {
+                            let old = cst_parse_state[lookahead] as u32
+                            if old < g_lex_mode_count && rd_u16_le(blob, g_off_lex_modes + old * 8) != rd_u16_le(blob, g_off_lex_modes + state * 8) {
+                                needs_lex = true
+                            }
+                        }
+                    }
+                    continue
+                }
+                if atype == GTSV3_ACT_ACCEPT {
+                    // A failed token scan also returns zero. Accept only if
+                    // the lexer reached the end of the input, including padding.
+                    var end = stk_pos[(stk_top - 1) as usize]
+                    if lookahead != 0 {
+                        end = end + cst_pad[lookahead] + cst_size[lookahead]
+                    }
+                    if end == 0 && src.len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+                        end = 3
+                    }
+                    while end < (src.len as u32) {
+                        let c = src[end]
+                        if c != 32 && (c < 9 || c > 13) {
+                            break
+                        }
+                        end += 1
+                    }
+                    if end != (src.len as u32) {
+                        g_error_offset = end
+                        errors += 1
+                        steps = max_steps
+                        advanced = true
+                        continue
+                    }
+                    finished = accept_glr0(blob, lookahead)
+                    if finished == 0 {
+                        errors += 1
+                    }
+                    advanced = true
+                    continue
+                }
+                errors += 1
+                steps = max_steps
+                advanced = true
+                continue
+            }
+            // Keyword fallback to identifier (keyword_capture_token)
+            if lookahead != 0 && ((cst_flags[lookahead as usize] as u32) & GTSV3_NODE_KEYWORD) != 0 && la_sym != g_kw_capture_tok && !is_reserved_word(blob, state, la_sym) {
+                let kw_idx: u32 = tbl_act_idx(blob, state, g_kw_capture_tok)
+                if kw_idx < g_act_entry_count && rd_u16_le(blob, g_off_act_entries + (kw_idx * 8u32) + 4u32) > 0u32 {
+                    lookahead = clone_leaf_sym(blob, lookahead, g_kw_capture_tok)
+                    la_sym = g_kw_capture_tok
+                    act_idx = kw_idx
+                    continue
+                }
+            }
+            g_error_offset = position
+            if lookahead != 0 {
+                g_error_offset = position + cst_pad[lookahead as usize]
+            }
+            errors += 1
+            steps = max_steps
+            advanced = true
+        }
+    }
+    if g_full != 0 {
+        finished = 0u32
+        g_error_offset = g_full_at
+    }
+    if finished == 0 && errors == 0 {
+        errors = 1u32
+    }
+    g_last_root = finished
+    g_last_errors = errors
+    compute_cst_stats(blob, finished)
+    var rsym: u32 = 0
+    if finished != 0 {
+        rsym = cst_sym[finished as usize] as u32
+    }
+    return ParseResult.{ ok: finished != 0 && errors == 0, root: finished, root_sym: rsym, node_count: g_node_count - 1, visible_count: g_last_visible, named_count: g_last_named, error_count: errors, digest: g_last_digest }
+}
+
+// ── Accessors for downstream Stage 1 Kuda compiler passes ───────────────────
+func gtsv3_node_sym(id: u32) -> u32 {
+    if id == 0 || id >= g_node_count {
+        return 0u32
+    }
+    return cst_sym[id as usize] as u32
+}
+
+func gtsv3_node_child_count(id: u32) -> u32 {
+    if id == 0 || id >= g_node_count {
+        return 0u32
+    }
+    return cst_kids_len[id as usize]
+}
+
+func gtsv3_node_child(id: u32, idx: u32) -> u32 {
+    if id == 0 || id >= g_node_count || idx >= cst_kids_len[id as usize] {
+        return 0u32
+    }
+    return cst_kids[(cst_kids_start[id as usize] + idx) as usize]
+}
+
+func gtsv3_node_size(id: u32) -> u32 {
+    if id == 0 || id >= g_node_count {
+        return 0u32
+    }
+    return cst_size[id as usize]
+}
+
+func gtsv3_root() -> u32 {
+    return g_last_root
+}
+
+func gtsv3_digest() -> u64 {
+    return g_last_digest
+}
+
+func gtsv3_visible_count() -> u32 {
+    return g_last_visible
+}
+
+func gtsv3_named_count() -> u32 {
+    return g_last_named
+}
+
+func GtsNodePad(id: u32) -> u32 {
+    if id == 0 || id >= g_node_count {
+        return 0u32
+    }
+    return cst_pad[id as usize]
+}
+
+func GtsNodeFlags(id: u32) -> u32 {
+    if id == 0 || id >= g_node_count {
+        return 0u32
+    }
+    return cst_flags[id as usize] as u32
+}
+
+func GtsNodeProdID(id: u32) -> u32 {
+    if id == 0 || id >= g_node_count {
+        return 0u32
+    }
+    return cst_prod_id[id as usize]
+}
+
+func GtsNodeIsExtra(id: u32) -> bool {
+    return (GtsNodeFlags(id) & GTSV3_NODE_EXTRA) != 0
+}
+
+func GtsNodeIsVisible(id: u32) -> bool {
+    return (GtsNodeFlags(id) & GTSV3_NODE_VISIBLE) != 0
+}
+
+func GtsSymMeta(blob: []u8, sym: u32) -> u32 {
+    return sym_meta(blob, sym)
+}
+
+func GtsSymIsVisible(blob: []u8, sym: u32) -> bool {
+    return (sym_meta(blob, sym) & 1u32) != 0
+}
+
+func GtsSymIsNamed(blob: []u8, sym: u32) -> bool {
+    return (sym_meta(blob, sym) & 2u32) != 0
+}
+
+func GtsSymName(blob: []u8, sym: u32) -> str {
+    if sym >= g_sym_count {
+        return ""
+    }
+    let off = rd_u32_le(blob, g_off_sym_name_offs + sym * 8u32)
+    let ln = rd_u32_le(blob, g_off_sym_name_offs + sym * 8u32 + 4u32)
+    if ln == 0 || !check_span(blob, g_off_sym_names + off, ln) {
+        return ""
+    }
+    return str.from_bytes(blob[(g_off_sym_names + off) as usize..(g_off_sym_names + off + ln) as usize])
+}
+
+func GtsAliasAt(blob: []u8, prod_id: u32, structural_idx: u32) -> u32 {
+    return alias_at(blob, prod_id, structural_idx)
+}
+
+func GtsErrorOffset() -> u32 {
+    return g_error_offset
+}
+
+func GtsErrorCount() -> u32 {
+    return g_last_errors
+}
+
+func GtsLoaded() -> bool {
+    return g_loaded != 0u32
+}
+
+func GtsLoad(blob: []u8) -> i32 {
+    return gtsv3_load(blob)
+}
+
+func GtsParse(blob: []u8, src: []u8) -> ParseResult {
+    return gtsv3_parse(blob, src)
+}
+
+func GtsNodeSym(id: u32) -> u32 {
+    return gtsv3_node_sym(id)
+}
+
+func GtsNodeChildCount(id: u32) -> u32 {
+    return gtsv3_node_child_count(id)
+}
+
+func GtsNodeChild(id: u32, idx: u32) -> u32 {
+    return gtsv3_node_child(id, idx)
+}
+
+func GtsNodeSize(id: u32) -> u32 {
+    return gtsv3_node_size(id)
+}
+
+func GtsRoot() -> u32 {
+    return gtsv3_root()
+}
+
+func GtsFieldOffset(blob: []u8, sym: u32) -> u32 {
+    let _ = blob
+    let _ = sym
+    return 0u32
+}

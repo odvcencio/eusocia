@@ -8,15 +8,16 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 
 ## Run your first recipe
 
-Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With Go 1.26.11 or later, you can also install from source.
+Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.16.0** (`deltadb@v0.6.0`), build from source with zero Go and zero CGO:
 
 ```sh
-go install github.com/odvcencio/eusocia/cmd/eusocia@v0.9.0
-eusocia version
-eusocia init
-eusocia check pipeline.eus
-eusocia explain pipeline.eus
-eusocia run --format json pipeline.eus
+./scripts/build-kuda.sh dist/eusocia
+dist/eusocia version
+dist/eusocia init
+dist/eusocia check pipeline.eus
+dist/eusocia explain pipeline.eus
+dist/eusocia run --format json pipeline.eus
+dist/eusocia cluster self-check
 ```
 
 `init` creates [pipeline.eus](examples/pipeline.eus) in the current directory and refuses to overwrite a file. The example runs `echo` from your path. On Windows, use a shell environment with an `echo` executable or change `argv` to a command on your path.

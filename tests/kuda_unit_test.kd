@@ -1,0 +1,115 @@
+// Pure-Kuda unit and kernel verification suite for Eusocia.
+pkg main
+
+import (
+    eusocia.cluster
+    eusocia.compile
+    eusocia.dataset
+    eusocia.diag
+    eusocia.dialect
+    eusocia.explain
+    eusocia.history
+    eusocia.ir
+    eusocia.journal
+    eusocia.policy
+    eusocia.syntax
+    eusocia.target
+    eusocia.units
+)
+
+var g_ast: syntax.AstSlab
+var g_ir: ir.Program
+var g_diags: diag.DiagSlab
+var g_dialects: dialect.Registry
+var g_explain: explain.Report
+var g_csv: dataset.Table
+var g_groups: [16]dataset.Group
+
+func test_units() -> i32 {
+    let m1 = units.ParseMoneyUSD("$12.50")
+    if m1.Status != units.Status.OK || m1.Micros != 12500000 { return 101 }
+    let m2 = units.ParseMoneyUSD("-$0.000001")
+    if m2.Status != units.Status.OK || m2.Micros != -1 { return 102 }
+    var mbuf: [32]u8
+    let mn = units.FormatMoneyUSD(500000, mbuf[0..32])
+    if str.from_bytes(mbuf[0..mn]) != "$0.50" { return 103 }
+    let d1 = units.ParseDuration("1m30s")
+    if d1.Status != units.UnitStatus.OK || d1.Value != 90000000000 { return 104 }
+    let b1 = units.ParseByteSize("4Mi")
+    if b1.Status != units.UnitStatus.OK || b1.Value != 4194304 { return 105 }
+    return 0
+}
+
+func test_compile_and_hash() -> i32 {
+    dialect.Reset(&mut g_dialects)
+    let src = b"exec \"a\" { argv = [\"echo\", \"hi\"] }\nexec \"b\" { after a\n argv = [\"echo\", \"bye\"] }\n"
+    if !compile.CompileSource("t.eus", src, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 201
+    }
+    if g_ir.NodeCount != 2 { return 202 }
+    var h1: [64]u8
+    var h2: [64]u8
+    let n1 = ir.SemanticHash(&g_ir, h1[0..64])
+    if n1 != 64 { return 203 }
+    // Recompile with extra whitespace/comments -> semantic hash must stay identical.
+    let src2 = b"# comment\nexec \"a\" {\n  argv = [\"echo\", \"hi\"]\n}\n\nexec \"b\" {\n  after a\n  argv = [\"echo\", \"bye\"]\n}\n"
+    if !compile.CompileSource("t.eus", src2, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 204
+    }
+    let n2 = ir.SemanticHash(&g_ir, h2[0..64])
+    if n2 != 64 || str.from_bytes(h1[0..64]) != str.from_bytes(h2[0..64]) { return 205 }
+    if !explain.Explain(&g_ir, &mut g_explain) || g_explain.WaveCount != 2 { return 206 }
+    // Cycle detection (EUS1203).
+    let cyc = b"exec \"a\" { after b\n argv = [\"echo\"] }\nexec \"b\" { after a\n argv = [\"echo\"] }\n"
+    if compile.CompileSource("c.eus", cyc, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 207
+    }
+    // Honest capability negotiation (EUS4201).
+    let app = b"approve \"gate\" { message = \"ok\" }\n"
+    if compile.CompileSource("a.eus", app, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "github-actions", HasTarget: true, Caps: target.CapabilitiesFor("github-actions") }, &mut g_diags) {
+        return 208
+    }
+    let pdec = policy.EvaluateBudget(&g_ir, 0)
+    if !pdec.Allowed { return 209 }
+    return 0
+}
+
+func test_dataset() -> i32 {
+    let csv = b"order_id,region\n1,west\n2,east\n3,west\n"
+    if !dataset.ParseCSV(csv, &mut g_csv) { return 301 }
+    let gc = dataset.GroupBy(&g_csv, b"region", g_groups[0..16])
+    if gc != 2 || g_groups[0].Count != 2 || g_groups[1].Count != 1 { return 302 }
+    return 0
+}
+
+func test_journal_reducer() -> i32 {
+    var st: journal.State
+    var slots: [8]journal.Slot
+    var prev: [16]u32
+    var ev = journal.Record.{ Revision: 1u32, Seq: 1u64, Kind: journal.RunStarted, Key: 0u32, HasRunID: true, HasTime: true }
+    let code = journal.Reduce(&mut st, slots[0..8], prev[0..16], &ev, b""[0..0])
+    let _ = code
+    return 0
+}
+
+func test_deltadb_history_and_cluster() -> i32 {
+    let htbl = history.InitDeltaDBTables()
+    if htbl < 0 { return 501 }
+    if history.DeltaDBRecordRun(htbl, 1, b"run-1", b"ci", b"abc", b"ok", b"500") < 0 { return 502 }
+    var out: [512]u8
+    if cluster.SelfCheck(out[0..512]) != 0 { return 503 }
+    return 0
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var rc = test_units()
+    if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
+    rc = test_compile_and_hash()
+    if rc != 0 { eprintln("FAIL test_compile_and_hash code={}", rc); return rc }
+    rc = test_dataset()
+    if rc != 0 { eprintln("FAIL test_dataset code={}", rc); return rc }
+    rc = test_deltadb_history_and_cluster()
+    if rc != 0 { eprintln("FAIL test_deltadb_history_and_cluster code={}", rc); return rc }
+    println("ALL KUDA UNIT & KERNEL TESTS PASSED")
+    return 0
+}

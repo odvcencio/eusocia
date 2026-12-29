@@ -1,0 +1,182 @@
+// Static adapter.schema.json manifest loader (pure data, never executes adapters).
+pkg dialect
+
+import (
+    std.json
+    std.crypto
+)
+
+const (
+    MAX_ADAPTERS: usize = 64
+    MAX_ADAPTER_KINDS: usize = 256
+    MANIFEST_POOL: usize = 65536
+)
+
+struct SpanRef {
+    Off: u32,
+    Len: u32,
+}
+
+struct AdapterKind {
+    Dialect: SpanRef,
+    Name: SpanRef,
+    Version: SpanRef,
+    Digest: SpanRef,
+    Effect: SpanRef,
+}
+
+struct AdapterManifest {
+    Name: SpanRef,
+    Dialect: SpanRef,
+    Version: SpanRef,
+    Digest: SpanRef,
+}
+
+struct Registry {
+    Pool: [65536]u8,
+    PoolUsed: usize,
+    Manifests: [64]AdapterManifest,
+    ManifestCount: usize,
+    Kinds: [256]AdapterKind,
+    KindCount: usize,
+}
+
+func Reset(r: &mut Registry) {
+    r.PoolUsed = 0
+    r.ManifestCount = 0
+    r.KindCount = 0
+}
+
+func put_bytes(r: &mut Registry, data: []u8) -> SpanRef {
+    if data.len == 0 || r.PoolUsed + data.len > MANIFEST_POOL {
+        return SpanRef.{ Off: 0, Len: 0 }
+    }
+    let off = r.PoolUsed
+    for i in 0usize..data.len {
+        r.Pool[off + i] = data[i]
+    }
+    r.PoolUsed = off + data.len
+    return SpanRef.{ Off: off as u32, Len: data.len as u32 }
+}
+
+func GetBytes(r: &Registry, s: SpanRef) -> []u8 {
+    let off = s.Off as usize
+    let n = s.Len as usize
+    if n == 0 || off + n > r.PoolUsed {
+        return b""
+    }
+    return r.Pool[off..off + n]
+}
+
+func GetStr(r: &Registry, s: SpanRef) -> str {
+    return str.from_bytes(GetBytes(r, s))
+}
+
+func sha256_hex(data: []u8, mut out: []mut u8) -> usize {
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut d)
+    let hex = b"0123456789abcdef"
+    if out.len < 64 { return 0 }
+    for i in 0usize..32 {
+        let b = d.bytes[i]
+        out[i * 2] = hex[(b >> 4) as usize]
+        out[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 64
+}
+
+func bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func json_str_field(data: []u8, key: []u8) -> []u8 {
+    let sp = json.FindFieldValue(data, key) ?? json.JsonSpan.{ start: 0, end: 0 }
+    if sp.end <= sp.start {
+        return b""
+    }
+    let raw = data[sp.start..sp.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+// LoadManifestBytes validates and registers a static adapter.schema.json payload.
+// Returns true on valid eusocia.adapter/v1 manifest.
+func LoadManifestBytes(r: &mut Registry, data: []u8) -> bool {
+    if r.ManifestCount >= MAX_ADAPTERS {
+        return false
+    }
+    let ver = json_str_field(data, b"version")
+    let name = json_str_field(data, b"name")
+    let dial = json_str_field(data, b"dialect")
+    if !bytes_eq(ver, b"eusocia.adapter/v1") || name.len == 0 || dial.len == 0 {
+        return false
+    }
+    var dig: [64]u8
+    let dn = sha256_hex(data, dig[0..64])
+    let nref = put_bytes(r, name)
+    let dref = put_bytes(r, dial)
+    let vref = put_bytes(r, ver)
+    let gref = put_bytes(r, dig[0..dn])
+    r.Manifests[r.ManifestCount] = AdapterManifest.{ Name: nref, Dialect: dref, Version: vref, Digest: gref }
+    r.ManifestCount = r.ManifestCount + 1
+
+    // Register kinds array entries (each object has "name").
+    let ksp = json.FindFieldValue(data, b"kinds") ?? json.JsonSpan.{ start: 0, end: 0 }
+    if ksp.end > ksp.start && data[ksp.start] == 91u8 {
+        var pos = json.SkipWs(data, ksp.start + 1)
+        while pos < ksp.end && data[pos] != 93u8 {
+            if data[pos] == 44u8 {
+                pos = json.SkipWs(data, pos + 1)
+                continue
+            }
+            if data[pos] == 123u8 {
+                let end = json.SkipValue(data, pos)
+                if end <= pos { break }
+                let obj = data[pos..end]
+                let kname = json_str_field(obj, b"name")
+                if kname.len > 0 && r.KindCount < MAX_ADAPTER_KINDS {
+                    let kr = put_bytes(r, kname)
+                    r.Kinds[r.KindCount] = AdapterKind.{
+                        Dialect: dref,
+                        Name: kr,
+                        Version: vref,
+                        Digest: gref,
+                        Effect: put_bytes(r, b"external.write"),
+                    }
+                    r.KindCount = r.KindCount + 1
+                }
+                pos = json.SkipWs(data, end)
+            } else {
+                break
+            }
+        }
+    }
+    return true
+}
+
+func HasDialect(r: &Registry, name: []u8) -> bool {
+    if bytes_eq(name, b"core") || bytes_eq(name, b"std") {
+        return true
+    }
+    for i in 0usize..r.ManifestCount {
+        if bytes_eq(GetBytes(r, r.Manifests[i].Dialect), name) {
+            return true
+        }
+    }
+    return false
+}
+
+func FindKind(r: &Registry, dial: []u8, name: []u8) -> i32 {
+    for i in 0usize..r.KindCount {
+        if bytes_eq(GetBytes(r, r.Kinds[i].Dialect), dial) && bytes_eq(GetBytes(r, r.Kinds[i].Name), name) {
+            return i as i32
+        }
+    }
+    return -1
+}

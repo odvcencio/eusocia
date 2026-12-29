@@ -1,0 +1,80 @@
+// Pure-Kuda webhook daemon with constant-time HMAC-SHA256 verification.
+pkg serve
+
+import (
+    std.crypto
+    std.http
+)
+
+var g_req: [65536]u8
+
+func hex_decode_byte(hi: u8, lo: u8) -> i32 {
+    var a = -1i32
+    var b = -1i32
+    if hi >= 48u8 && hi <= 57u8 { a = (hi - 48u8) as i32 }
+    else if hi >= 97u8 && hi <= 102u8 { a = (hi - 87u8) as i32 }
+    else if hi >= 65u8 && hi <= 70u8 { a = (hi - 55u8) as i32 }
+    if lo >= 48u8 && lo <= 57u8 { b = (lo - 48u8) as i32 }
+    else if lo >= 97u8 && lo <= 102u8 { b = (lo - 87u8) as i32 }
+    else if lo >= 65u8 && lo <= 70u8 { b = (lo - 55u8) as i32 }
+    if a < 0 || b < 0 { return -1 }
+    return a * 16 + b
+}
+
+func VerifyWebhookHMAC(secret: []u8, body: []u8, sig_hex: []u8) -> bool {
+    var s = sig_hex
+    if s.len > 7 && str.starts_with(str.from_bytes(s), "sha256=") {
+        s = s[7..s.len]
+    }
+    if s.len != 64 {
+        return false
+    }
+    var provided: [32]u8
+    for i in 0usize..32 {
+        let v = hex_decode_byte(s[i * 2], s[i * 2 + 1])
+        if v < 0 { return false }
+        provided[i] = v as u8
+    }
+    var dig: crypto.Sha256Digest
+    crypto.HmacSha256(secret, body, &mut dig)
+    return crypto.ConstTimeEq(dig.bytes[0..32], provided[0..32])
+}
+
+func Serve(listen_addr: str, secret: str) -> i32 uses /net:rw, /io/stdout:wo, /io/stderr:wo {
+    let ln = http.Bind(listen_addr)
+    if ln.err != 0 {
+        eprintln("eusocia serve: bind failed on {}", listen_addr)
+        return 1
+    }
+    let listener = ln.val
+    println("eusocia serve listening on http://{}", listen_addr)
+    while true {
+        let conn = net.accept(listener.fd) ?? -1i32
+        if conn < 0 { continue }
+        let req_opt = http.ReadRequest(conn, g_req[0..g_req.len], 5000)
+        if req_opt.is_none() {
+            net.close(conn)
+            continue
+        }
+        let req = req_opt.unwrap_or(http.Request.{})
+        let path = http.StripQuery(req.target)
+        let ps = str.from_bytes(path)
+        if ps == "/healthz" {
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+        } else if ps == "/webhook" && req.method == http.Method.Post {
+            if secret.len > 0 {
+                let sig = http.Header(g_req[0..g_req.len], req.headersOff, b"X-Hub-Signature-256")
+                if !VerifyWebhookHMAC(secret.as_bytes(), req.body, sig) {
+                    let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"invalid signature\"}")
+                    net.close(conn)
+                    continue
+                }
+            }
+            let _ = http.SendJSON(conn, 202, b"", b"{\"accepted\":true}")
+        } else {
+            let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+        }
+        net.close(conn)
+    }
+    return 0
+}

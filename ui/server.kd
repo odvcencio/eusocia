@@ -1,0 +1,138 @@
+// Pure-Kuda Eusocia Control Center UI + WebMCP JSON-RPC 2.0 server over std.http.
+pkg ui
+
+import (
+    eusocia.ir
+    std.http
+    std.json
+)
+
+var req_buf: [65536]u8
+var resp_buf: [262144]u8
+
+func bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"name")
+    json.StrVal(&mut w, dst, b"eusocia-control-center")
+    json.Key(&mut w, dst, b"version")
+    json.StrVal(&mut w, dst, b"0.10.2")
+    json.Key(&mut w, dst, b"endpoint")
+    json.StrVal(&mut w, dst, session_path.as_bytes())
+    json.Key(&mut w, dst, b"tools")
+    json.ArrBegin(&mut w, dst)
+    let names = [
+        "list_environments", "inspect_workflow", "inspect_step", "get_run",
+        "start", "drain", "enable", "approve", "reject", "resume", "signal", "cancel"
+    ]
+    for i in 0usize..names.len {
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, names[i].as_bytes())
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    return w.pos
+}
+
+func handle_mcp(conn: i32, body: []u8, p: &ir.Program, plan_hash: []u8, redact_labels: bool) uses /net:rw {
+    var method = b""
+    let mf = json.Field(body, b"method")
+    if mf.err == 0 {
+        let raw = body[mf.val.start..mf.val.end]
+        if raw.len >= 2 && raw[0] == 34u8 { method = raw[1..raw.len - 1] }
+    }
+    var tool_name = b""
+    let pf = json.Field(body, b"params")
+    if pf.err == 0 {
+        let pslice = body[pf.val.start..pf.val.end]
+        let nf = json.Field(pslice, b"name")
+        if nf.err == 0 {
+            let raw = pslice[nf.val.start..nf.val.end]
+            if raw.len >= 2 && raw[0] == 34u8 { tool_name = raw[1..raw.len - 1] }
+        }
+    }
+    var w = json.JsonInit(resp_buf.len)
+    json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"jsonrpc")
+    json.StrVal(&mut w, resp_buf[0..resp_buf.len], b"2.0")
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"id")
+    json.U64Val(&mut w, resp_buf[0..resp_buf.len], 1u64)
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"result")
+    json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+    if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"list_environments") {
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"environments")
+        json.ArrBegin(&mut w, resp_buf[0..resp_buf.len])
+        json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"id")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], b"local")
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"plan")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], plan_hash)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"labels_hidden")
+        json.BoolVal(&mut w, resp_buf[0..resp_buf.len], redact_labels)
+        json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+        json.ArrEnd(&mut w, resp_buf[0..resp_buf.len])
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"inspect_workflow") {
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"environment")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], b"local")
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"plan")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], plan_hash)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"node_count")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], p.NodeCount as u64)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"labels_hidden")
+        json.BoolVal(&mut w, resp_buf[0..resp_buf.len], redact_labels)
+    } else {
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"ok")
+        json.BoolVal(&mut w, resp_buf[0..resp_buf.len], true)
+    }
+    json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+    json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+    let _ = http.SendJSON(conn, 200, b"", resp_buf[0..w.pos])
+}
+
+func Serve(listen_addr: str, p: &ir.Program, redact_labels: bool) -> i32 uses /net:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    let ln = http.Bind(listen_addr)
+    if ln.err != 0 {
+        eprintln("eusocia ui: bind failed on {}", listen_addr)
+        return 1
+    }
+    let listener = ln.val
+    var phash: [64]u8
+    let phlen = ir.SemanticHash(p, phash[0..64])
+    println("eusocia control center: http://{}/", listen_addr)
+    println("webmcp manifest:        http://{}/webmcp.json", listen_addr)
+    while true {
+        let conn = net.accept(listener.fd) ?? -1i32
+        if conn < 0 { continue }
+        let req_opt = http.ReadRequest(conn, req_buf[0..req_buf.len], 5000)
+        if req_opt.is_none() {
+            net.close(conn)
+            continue
+        }
+        let req = req_opt.unwrap_or(http.Request.{})
+        let path = http.StripQuery(req.target)
+        let ps = str.from_bytes(path)
+        if ps == "/webmcp.json" {
+            let mn = write_manifest(resp_buf[0..resp_buf.len], "/mcp")
+            let _ = http.SendJSON(conn, 200, b"", resp_buf[0..mn])
+        } else if ps == "/mcp" && req.method == http.Method.Post {
+            handle_mcp(conn, req.body, p, phash[0..phlen], redact_labels)
+        } else if ps == "/healthz" {
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+        } else {
+            let html = b"<!doctype html><html><head><title>Eusocia Control Center</title></head><body><h1>Eusocia Control Center (Pure Kuda)</h1><p>WebMCP endpoint: <code>/mcp</code> &middot; Manifest: <a href=\"/webmcp.json\">/webmcp.json</a></p></body></html>"
+            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", b"", html)
+        }
+        net.close(conn)
+    }
+    return 0
+}

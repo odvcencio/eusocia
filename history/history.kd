@@ -1,0 +1,161 @@
+// Native run telemetry, history, compaction, sunsetting (JSON + DeltaDB backends).
+pkg history
+
+import (
+    deltadb.storage
+    std.crypto
+    std.json
+)
+
+const (
+    BackendJSON: str = "json"
+    BackendDeltaDB: str = "deltadb"
+)
+
+struct EnvSnapshot {
+    Target: [32]u8,
+    TargetLen: usize,
+    OS: [32]u8,
+    OSLen: usize,
+    Arch: [32]u8,
+    ArchLen: usize,
+    Fingerprint: [64]u8,
+    FingerprintLen: usize,
+}
+
+func copy_b(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func CaptureEnv(target: str, out: &mut EnvSnapshot) {
+    out.TargetLen = copy_b(out.Target[0..32], target.as_bytes())
+    var os_name = b"linux"
+    if os.darwin() { os_name = b"darwin" }
+    out.OSLen = copy_b(out.OS[0..32], os_name)
+    var arch_name = b"amd64"
+    if os.arm64() { arch_name = b"arm64" }
+    out.ArchLen = copy_b(out.Arch[0..32], arch_name)
+    var raw: [128]u8
+    var p = 0usize
+    p = p + copy_b(raw[p..128], out.Target[0..out.TargetLen])
+    raw[p] = 124u8
+    p = p + 1
+    p = p + copy_b(raw[p..128], out.OS[0..out.OSLen])
+    raw[p] = 124u8
+    p = p + 1
+    p = p + copy_b(raw[p..128], out.Arch[0..out.ArchLen])
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(raw[0..p], &mut d)
+    let hex = b"0123456789abcdef"
+    for i in 0usize..32 {
+        let b = d.bytes[i]
+        out.Fingerprint[i * 2] = hex[(b >> 4) as usize]
+        out.Fingerprint[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    out.FingerprintLen = 64
+}
+
+func join_path(a: str, b: str, mut buf: []mut u8) -> str {
+    var p = copy_b(buf, a.as_bytes())
+    if p > 0 && buf[p - 1] != 47u8 && p < buf.len {
+        buf[p] = 47u8
+        p = p + 1
+    }
+    let n = copy_b(buf[p..buf.len], b.as_bytes())
+    return str.from_bytes(buf[0..p + n])
+}
+
+func RecordRunJSON(history_dir: str, run_id: str, pipeline: str, plan_hash: str, status: str, cost_micros: i64, dur_ms: i64) -> bool uses /fs:rw {
+    var dbuf: [512]u8
+    let runs_dir = join_path(history_dir, "runs", dbuf[0..512])
+    let _ = fs.mkdir_all(runs_dir)
+    var env: EnvSnapshot
+    CaptureEnv("local-shell", &mut env)
+    var buf: [2048]u8
+    var w = json.JsonInit(2048)
+    json.ObjBegin(&mut w, buf[0..2048])
+    json.Key(&mut w, buf[0..2048], b"run_id")
+    json.StrVal(&mut w, buf[0..2048], run_id.as_bytes())
+    json.Key(&mut w, buf[0..2048], b"pipeline_id")
+    json.StrVal(&mut w, buf[0..2048], pipeline.as_bytes())
+    json.Key(&mut w, buf[0..2048], b"semantic_plan_hash")
+    json.StrVal(&mut w, buf[0..2048], plan_hash.as_bytes())
+    json.Key(&mut w, buf[0..2048], b"status")
+    json.StrVal(&mut w, buf[0..2048], status.as_bytes())
+    json.Key(&mut w, buf[0..2048], b"total_cost_micros_usd")
+    json.I64Val(&mut w, buf[0..2048], cost_micros)
+    json.Key(&mut w, buf[0..2048], b"total_duration_ms")
+    json.I64Val(&mut w, buf[0..2048], dur_ms)
+    json.Key(&mut w, buf[0..2048], b"env_fingerprint")
+    json.StrVal(&mut w, buf[0..2048], env.Fingerprint[0..env.FingerprintLen])
+    json.ObjEnd(&mut w, buf[0..2048])
+    var pbuf: [600]u8
+    var fbuf: [160]u8
+    var fp = copy_b(fbuf[0..160], run_id.as_bytes())
+    fp = fp + copy_b(fbuf[fp..160], b".json")
+    let path = join_path(runs_dir, str.from_bytes(fbuf[0..fp]), pbuf[0..600])
+    let n = fs.write_file(path, buf[0..w.pos]) ?? 0usize
+    return n == w.pos
+}
+
+func RecordSunsetJSON(history_dir: str, pipeline: str, source_path: str, reason: str, replaced_by: str, digest: str) -> bool uses /fs:rw {
+    var dbuf: [512]u8
+    let sunset_dir = join_path(history_dir, "sunset", dbuf[0..512])
+    let _ = fs.mkdir_all(sunset_dir)
+    var buf: [2048]u8
+    var w = json.JsonInit(2048)
+    json.ObjBegin(&mut w, buf[0..2048])
+    json.Key(&mut w, buf[0..2048], b"pipeline_id")
+    json.StrVal(&mut w, buf[0..2048], pipeline.as_bytes())
+    json.Key(&mut w, buf[0..2048], b"source_path")
+    json.StrVal(&mut w, buf[0..2048], source_path.as_bytes())
+    json.Key(&mut w, buf[0..2048], b"reason")
+    json.StrVal(&mut w, buf[0..2048], reason.as_bytes())
+    if replaced_by.len > 0 {
+        json.Key(&mut w, buf[0..2048], b"replaced_by")
+        json.StrVal(&mut w, buf[0..2048], replaced_by.as_bytes())
+    }
+    json.Key(&mut w, buf[0..2048], b"source_digest")
+    json.StrVal(&mut w, buf[0..2048], digest.as_bytes())
+    json.ObjEnd(&mut w, buf[0..2048])
+    var pbuf: [600]u8
+    var fbuf: [160]u8
+    var fp = copy_b(fbuf[0..160], pipeline.as_bytes())
+    fp = fp + copy_b(fbuf[fp..160], b".json")
+    let path = join_path(sunset_dir, str.from_bytes(fbuf[0..fp]), pbuf[0..600])
+    let n = fs.write_file(path, buf[0..w.pos]) ?? 0usize
+    return n == w.pos
+}
+
+// InitDeltaDBTables creates DeltaDB history tables (runs, rollups, sunsets).
+func InitDeltaDBTables() -> i32 {
+    storage.TblReset()
+    let runs = storage.TblCreate(b"history_runs", true)
+    let rollups = storage.TblCreate(b"history_rollups", true)
+    let sunsets = storage.TblCreate(b"history_sunsets", true)
+    if runs < 0 || rollups < 0 || sunsets < 0 {
+        return -1
+    }
+    let _ = storage.TblAddCol(runs, b"run_id", 2, true)
+    let _ = storage.TblAddCol(runs, b"pipeline_id", 2, false)
+    let _ = storage.TblAddCol(runs, b"plan_hash", 2, false)
+    let _ = storage.TblAddCol(runs, b"status", 2, false)
+    let _ = storage.TblAddCol(runs, b"cost_micros", 1, false)
+    let _ = storage.TblAddCol(sunsets, b"pipeline_id", 2, true)
+    let _ = storage.TblAddCol(sunsets, b"reason", 2, false)
+    return runs
+}
+
+func DeltaDBRecordRun(tbl: i32, pk: i64, run_id: []u8, pipeline: []u8, plan_hash: []u8, status: []u8, cost: []u8) -> i32 {
+    let row = storage.TblInsert(tbl, pk)
+    if row < 0 { return row }
+    let _ = storage.TblSetCell(row, 0, run_id)
+    let _ = storage.TblSetCell(row, 1, pipeline)
+    let _ = storage.TblSetCell(row, 2, plan_hash)
+    let _ = storage.TblSetCell(row, 3, status)
+    let _ = storage.TblSetCell(row, 4, cost)
+    return row
+}

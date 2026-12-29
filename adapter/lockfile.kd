@@ -1,0 +1,147 @@
+// Pinned out-of-process adapter lockfile (eusocia.adapters.lock) verification & pinning.
+pkg adapter
+
+import (
+    std.crypto
+    std.json
+)
+
+const (
+    MAX_ENTRIES: usize = 64
+    LOCK_POOL: usize = 65536
+)
+
+struct SpanRef {
+    Off: u32,
+    Len: u32,
+}
+
+struct LockEntry {
+    Dialect: SpanRef,
+    Name: SpanRef,
+    Command: SpanRef,
+    SHA256: SpanRef,
+    SchemaPath: SpanRef,
+}
+
+struct Lockfile {
+    Pool: [65536]u8,
+    PoolUsed: usize,
+    Entries: [64]LockEntry,
+    Count: usize,
+}
+
+func Reset(l: &mut Lockfile) {
+    l.PoolUsed = 0
+    l.Count = 0
+}
+
+func put_b(l: &mut Lockfile, data: []u8) -> SpanRef {
+    if data.len == 0 || l.PoolUsed + data.len > LOCK_POOL {
+        return SpanRef.{ Off: 0, Len: 0 }
+    }
+    let off = l.PoolUsed
+    for i in 0usize..data.len { l.Pool[off + i] = data[i] }
+    l.PoolUsed = off + data.len
+    return SpanRef.{ Off: off as u32, Len: data.len as u32 }
+}
+
+func GetBytes(l: &Lockfile, s: SpanRef) -> []u8 {
+    let off = s.Off as usize
+    let n = s.Len as usize
+    if n == 0 || off + n > l.PoolUsed { return b"" }
+    return l.Pool[off..off + n]
+}
+
+func json_str(data: []u8, key: []u8) -> []u8 {
+    let f = json.Field(data, key)
+    if f.err != 0 { return b"" }
+    let raw = data[f.val.start..f.val.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func ParseLockfile(data: []u8, l: &mut Lockfile) -> bool {
+    Reset(l)
+    let af = json.Field(data, b"adapters")
+    if af.err != 0 {
+        return false
+    }
+    if data[af.val.start] != 91u8 {
+        return false
+    }
+    var pos = json.SkipWs(data, af.val.start + 1)
+    while pos < af.val.end && data[pos] != 93u8 && l.Count < MAX_ENTRIES {
+        if data[pos] == 44u8 { pos = json.SkipWs(data, pos + 1); continue }
+        let vs = json.ReadValue(data, pos)
+        if vs.err != 0 { return false }
+        let obj = data[vs.val.start..vs.val.end]
+        l.Entries[l.Count] = LockEntry.{
+            Dialect: put_b(l, json_str(obj, b"dialect")),
+            Name: put_b(l, json_str(obj, b"name")),
+            Command: put_b(l, json_str(obj, b"command")),
+            SHA256: put_b(l, json_str(obj, b"sha256")),
+            SchemaPath: put_b(l, json_str(obj, b"schema_path")),
+        }
+        l.Count = l.Count + 1
+        pos = json.SkipWs(data, vs.val.end)
+    }
+    return true
+}
+
+var hash_buf: [8388608]u8
+
+func FileSHA256Hex(path: str, mut out: []mut u8) -> usize uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return 0 }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var off = 0u64
+    while true {
+        let got = fs.pread(fd, off, hash_buf[0..65536]) ?? 0usize
+        if got == 0 { break }
+        crypto.Sha256Update(&mut st, hash_buf[0..got])
+        off = off + (got as u64)
+    }
+    fs.close(fd)
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hex = b"0123456789abcdef"
+    if out.len < 64 { return 0 }
+    for i in 0usize..32 {
+        let b = dig.bytes[i]
+        out[i * 2] = hex[(b >> 4) as usize]
+        out[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 64
+}
+
+func bytes_eq_ci(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        var ca = a[i]
+        var cb = b[i]
+        if ca >= 65u8 && ca <= 90u8 { ca = ca + 32u8 }
+        if cb >= 65u8 && cb <= 90u8 { cb = cb + 32u8 }
+        if ca != cb { return false }
+    }
+    return true
+}
+
+// VerifyEntry checks that entry's binary matches its pinned SHA-256 hex digest.
+func VerifyEntry(l: &Lockfile, idx: usize) -> bool uses /fs:ro {
+    let e = l.Entries[idx]
+    let cmd = str.from_bytes(GetBytes(l, e.Command))
+    let want = GetBytes(l, e.SHA256)
+    if cmd.len == 0 || want.len != 64 {
+        return false
+    }
+    var got: [64]u8
+    let gn = FileSHA256Hex(cmd, got[0..64])
+    if gn != 64 {
+        return false
+    }
+    return bytes_eq_ci(got[0..64], want)
+}

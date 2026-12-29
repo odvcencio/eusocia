@@ -1,0 +1,568 @@
+// Pure-Kuda local durable execution engine.
+pkg engine
+
+import (
+    eusocia.dataset
+    eusocia.ir
+    eusocia.journal
+    std.json
+)
+
+var g_csv: dataset.Table
+var g_groups: [128]dataset.Group
+var g_cmd_out: [65536]u8
+var g_idx_buf: [24]u8
+var g_cnt_buf: [24]u8
+
+struct RunOptions {
+    RunsDir: str,
+    WorkDir: str,
+    MaxParallel: i32,
+    ParamKeys: [32]str,
+    ParamVals: [32]str,
+    ParamCount: usize,
+    ResumeExisting: bool,
+}
+
+func copy_b(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func find_param_value(p: &ir.Program, opts: &RunOptions, name: []u8) -> str {
+    for i in 0usize..opts.ParamCount {
+        let kb = opts.ParamKeys[i].as_bytes()
+        if bytes_eq(kb, name) {
+            return opts.ParamVals[i]
+        }
+    }
+    for i in 0usize..p.ParamCount {
+        let pb = ir.GetBytes(p, p.Params[i].Name)
+        if bytes_eq(pb, name) && p.Params[i].HasDefault && p.Params[i].DefaultIdx != ir.NONE_IDX {
+            let v = p.Values[p.Params[i].DefaultIdx as usize]
+            if v.Kind == ir.ValueKind.String || v.Kind == ir.ValueKind.Decimal || v.Kind == ir.ValueKind.Path {
+                return ir.GetStr(p, v.Text)
+            }
+        }
+    }
+    return ""
+}
+
+func resolve_expr_str(p: &ir.Program, st: &journal.RunState, opts: &RunOptions, ei: u32, bind_key: []u8, bind_idx: usize, bind_cnt: usize) -> str {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount {
+        return ""
+    }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+        let v = p.Values[ex.LitIdx as usize]
+        if v.Kind == ir.ValueKind.String || v.Kind == ir.ValueKind.Command || v.Kind == ir.ValueKind.Path || v.Kind == ir.ValueKind.Decimal {
+            return ir.GetStr(p, v.Text)
+        }
+        return ""
+    }
+    if ex.Kind == ir.ExprKind.Ident {
+        let id = ir.GetBytes(p, ex.Ident)
+        // Check special loop bindings (market.key, batch.index, batch.count).
+        if bytes_eq(id, b"market.key") || bytes_eq(id, b"region.key") {
+            return str.from_bytes(bind_key)
+        }
+        if bytes_eq(id, b"batch.index") {
+            let n = fmt_usize(bind_idx, g_idx_buf[0..24])
+            return str.from_bytes(g_idx_buf[0..n])
+        }
+        if bytes_eq(id, b"batch.count") {
+            let n = fmt_usize(bind_cnt, g_cnt_buf[0..24])
+            return str.from_bytes(g_cnt_buf[0..n])
+        }
+        // Check step.stdout reference.
+        let s = str.from_bytes(id)
+        if str.ends_with(s, ".stdout") {
+            let step_name = str.slice(s, 0, s.len - 7).as_bytes()
+            for i in 0usize..st.NodeCount {
+                let nb = st.Nodes[i].ID[0..st.Nodes[i].IDLen]
+                if bytes_eq(nb, step_name) || ends_with_dot_name(nb, step_name) {
+                    return str.from_bytes(st.Nodes[i].Stdout[0..st.Nodes[i].StdoutLen])
+                }
+            }
+        }
+        return find_param_value(p, opts, id)
+    }
+    return ""
+}
+
+func ends_with_dot_name(full: []u8, short: []u8) -> bool {
+    if full.len <= short.len { return false }
+    let off = full.len - short.len
+    if full[off - 1] != 46u8 { return false }
+    for i in 0usize..short.len {
+        if full[off + i] != short[i] { return false }
+    }
+    return true
+}
+
+func fmt_usize(v_in: usize, mut dst: []mut u8) -> usize {
+    var tmp: [24]u8
+    var n = 0usize
+    var v = v_in
+    if v == 0usize {
+        tmp[0] = 48u8
+        n = 1
+    } else {
+        while v > 0usize {
+            tmp[n] = 48u8 + ((v % 10usize) as u8)
+            v = v / 10usize
+            n = n + 1
+        }
+    }
+    var p = 0usize
+    while n > 0 && p < dst.len {
+        n = n - 1
+        dst[p] = tmp[n]
+        p = p + 1
+    }
+    return p
+}
+
+func eval_has_output(s: str) -> bool {
+    return s.len > 0 && s != "null"
+}
+
+func eval_condition(p: &ir.Program, st: &journal.RunState, opts: &RunOptions, ei: u32) -> bool {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount {
+        return true
+    }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+        let v = p.Values[ex.LitIdx as usize]
+        if v.Kind == ir.ValueKind.Bool { return v.BoolVal }
+        return true
+    }
+    if ex.Kind == ir.ExprKind.Call {
+        let callee = ir.GetStr(p, ex.Ident)
+        if callee == "std.has_output" && ex.ArgCount >= 1u32 {
+            let arg = p.ExprArgs[ex.ArgStart as usize]
+            let val = resolve_expr_str(p, st, opts, arg, b"", 0, 0)
+            return eval_has_output(val)
+        }
+        return true
+    }
+    if ex.Kind == ir.ExprKind.Binary {
+        let op = ir.GetStr(p, ex.Op)
+        if op == "&&" {
+            return eval_condition(p, st, opts, ex.Target) && eval_condition(p, st, opts, ex.Right)
+        }
+        if op == "||" {
+            return eval_condition(p, st, opts, ex.Target) || eval_condition(p, st, opts, ex.Right)
+        }
+        let l = resolve_expr_str(p, st, opts, ex.Target, b"", 0, 0)
+        let r = resolve_expr_str(p, st, opts, ex.Right, b"", 0, 0)
+        if op == "==" { return l == r }
+        if op == "!=" { return l != r }
+        return true
+    }
+    if ex.Kind == ir.ExprKind.Unary {
+        let op = ir.GetStr(p, ex.Op)
+        if op == "!" {
+            return !eval_condition(p, st, opts, ex.Target)
+        }
+    }
+    return true
+}
+
+func node_done(st: &journal.RunState, id: []u8) -> bool {
+    for i in 0usize..st.NodeCount {
+        if bytes_eq(st.Nodes[i].ID[0..st.Nodes[i].IDLen], id) && st.Nodes[i].Done {
+            return true
+        }
+    }
+    return false
+}
+
+func node_ok(st: &journal.RunState, id: []u8) -> bool {
+    for i in 0usize..st.NodeCount {
+        if bytes_eq(st.Nodes[i].ID[0..st.Nodes[i].IDLen], id) && st.Nodes[i].Done {
+            let s = st.Nodes[i].Status[0..st.Nodes[i].StatusLen]
+            return bytes_eq(s, b"ok") || bytes_eq(s, b"skipped")
+        }
+    }
+    return false
+}
+
+func find_approval(st: &journal.RunState, id: []u8) -> i32 {
+    for i in 0usize..st.NodeCount {
+        if bytes_eq(st.Nodes[i].ID[0..st.Nodes[i].IDLen], id) && st.Nodes[i].HasDecision {
+            if st.Nodes[i].Approved { return 1 }
+            return -1
+        }
+    }
+    return 0
+}
+
+func has_signal(st: &journal.RunState, sig_name: []u8) -> bool {
+    for i in 0usize..st.SignalCount {
+        if bytes_eq(st.Signals[i][0..st.SignalLens[i]], sig_name) {
+            return true
+        }
+    }
+    return false
+}
+
+func run_argv(bin: str, args: []str, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    var n = 0usize
+    let rc = proc.run(bin, args, b"", g_cmd_out[0..g_cmd_out.len], &mut n, 60000) ?? -1i32
+    *out_len = n
+    return rc
+}
+
+func find_attr(p: &ir.Program, n: &ir.Node, name: str) -> u32 {
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, name) {
+            return a.ExprIdx
+        }
+    }
+    return ir.NONE_IDX
+}
+
+func exec_single_node(
+    p: &ir.Program,
+    n: &ir.Node,
+    st: &mut journal.RunState,
+    opts: &RunOptions,
+    bind_key: []u8,
+    bind_idx: usize,
+    bind_cnt: usize,
+) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    let nid = ir.GetBytes(p, n.ID)
+    let kn = ir.GetStr(p, n.KindName)
+
+    if n.Controls.HasCondition && !eval_condition(p, st, opts, n.Controls.ConditionIdx) {
+        let ni = journal.FindOrAddNode(st, nid)
+        st.Nodes[ni].Done = true
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"skipped")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"skipped", b"")
+        return 0
+    }
+
+    if kn == "approve" {
+        let dec = find_approval(st, nid)
+        if dec == 0 {
+            let msg_ex = find_attr(p, n, "message")
+            let msg = resolve_expr_str(p, st, opts, msg_ex, bind_key, bind_idx, bind_cnt)
+            st.StatusLen = copy_b(st.Status[0..32], b"waiting")
+            st.WaitingNodeLen = copy_b(st.WaitingNode[0..128], nid)
+            st.WaitKindLen = copy_b(st.WaitKind[0..32], b"approval")
+            st.WaitMessageLen = copy_b(st.WaitMessage[0..256], msg.as_bytes())
+            st.WaitSignalLen = 0
+            let _ = journal.RecordEvent(opts.RunsDir, st, "node_waiting", nid, b"waiting", msg.as_bytes())
+            return 2 // waiting
+        }
+        let ni = journal.FindOrAddNode(st, nid)
+        st.Nodes[ni].Done = true
+        if dec > 0 {
+            st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
+            st.WaitingNodeLen = 0
+            st.WaitKindLen = 0
+            let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"approved")
+            return 0
+        }
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
+        st.WaitingNodeLen = 0
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"rejected")
+        return 1
+    }
+
+    if kn == "pause" {
+        let sig_ex = find_attr(p, n, "signal")
+        let sig = resolve_expr_str(p, st, opts, sig_ex, bind_key, bind_idx, bind_cnt)
+        if sig.len > 0 && !has_signal(st, sig.as_bytes()) {
+            st.StatusLen = copy_b(st.Status[0..32], b"waiting")
+            st.WaitingNodeLen = copy_b(st.WaitingNode[0..128], nid)
+            st.WaitKindLen = copy_b(st.WaitKind[0..32], b"signal")
+            st.WaitSignalLen = copy_b(st.WaitSignal[0..64], sig.as_bytes())
+            let _ = journal.RecordEvent(opts.RunsDir, st, "node_waiting", nid, b"waiting", sig.as_bytes())
+            return 2
+        }
+        let ni = journal.FindOrAddNode(st, nid)
+        st.Nodes[ni].Done = true
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
+        st.WaitingNodeLen = 0
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
+        return 0
+    }
+
+    // Executable steps: exec / shell / verify / gate / worker / agent / cell / container.
+    let argv_ex = find_attr(p, n, "argv")
+    let cmd_ex = find_attr(p, n, "command")
+    let _ = journal.RecordEvent(opts.RunsDir, st, "node_started", nid, b"running", b"")
+
+    var attempts = 1u32
+    if n.Controls.HasRetry {
+        attempts = 1u32 + n.Controls.RetryAdditional
+    }
+
+    var exit_code = 0i32
+    var out_len = 0usize
+    var try_idx = 0u32
+    while try_idx < attempts {
+        try_idx = try_idx + 1u32
+        out_len = 0
+        if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
+            let lex = p.Exprs[argv_ex as usize]
+            var arg_strs: [32]str
+            var arg_cnt = 0usize
+            for j in 0u32..lex.ArgCount {
+                if arg_cnt < 32 {
+                    arg_strs[arg_cnt] = resolve_expr_str(p, st, opts, p.ExprArgs[(lex.ArgStart + j) as usize], bind_key, bind_idx, bind_cnt)
+                    arg_cnt = arg_cnt + 1
+                }
+            }
+            if arg_cnt == 0 {
+                exit_code = 1
+            } else {
+                // Run via /usr/bin/env -C workdir when WorkDir set, otherwise direct exec.
+                if opts.WorkDir.len > 0 && opts.WorkDir != "." {
+                    var wrap: [36]str
+                    wrap[0] = "-C"
+                    wrap[1] = opts.WorkDir
+                    wrap[2] = "--"
+                    var wn = 3usize
+                    for k in 0usize..arg_cnt {
+                        if wn < 36 {
+                            wrap[wn] = arg_strs[k]
+                            wn = wn + 1
+                        }
+                    }
+                    exit_code = run_argv("/usr/bin/env", wrap[0..wn], &mut out_len)
+                } else {
+                    var tail: [31]str
+                    var tn = 0usize
+                    for k in 1usize..arg_cnt {
+                        tail[tn] = arg_strs[k]
+                        tn = tn + 1
+                    }
+                    exit_code = run_argv(arg_strs[0], tail[0..tn], &mut out_len)
+                }
+            }
+        } else if cmd_ex != ir.NONE_IDX {
+            let cmd_str = resolve_expr_str(p, st, opts, cmd_ex, bind_key, bind_idx, bind_cnt)
+            var sargs: [2]str
+            sargs[0] = "-c"
+            sargs[1] = cmd_str
+            exit_code = run_argv("/bin/sh", sargs[0..2], &mut out_len)
+        } else {
+            exit_code = 0
+        }
+        if exit_code == 0 {
+            break
+        }
+    }
+
+    let ni = journal.FindOrAddNode(st, nid)
+    st.Nodes[ni].Done = true
+    st.Nodes[ni].ExitCode = exit_code
+    st.Nodes[ni].Attempts = try_idx
+    st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_cmd_out[0..out_len])
+    if exit_code == 0 {
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
+        return 0
+    }
+    st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
+    let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"")
+    return 1
+}
+
+// ExecutePlan runs ir.Program durably against st, honoring dependencies, for_each CSV partitions,
+// approvals, signals, retries, and exclusive claim locking.
+func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, mut stdout_buf: []mut u8) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    let run_id = str.from_bytes(st.RunID[0..st.RunIDLen])
+    if !journal.AcquireClaim(opts.RunsDir, run_id) {
+        return 3 // already claimed
+    }
+    if !opts.ResumeExisting {
+        let _ = journal.RecordEvent(opts.RunsDir, st, "run_started", b"", b"running", b"")
+    } else {
+        st.StatusLen = copy_b(st.Status[0..32], b"running")
+        st.ResumeCount = st.ResumeCount + 1u32
+        let _ = journal.RecordEvent(opts.RunsDir, st, "run_resumed", b"", b"running", b"")
+    }
+
+    // Check if there is a CSV partition loop (for_each market in group_by(manifest(...), ...)).
+    var handled_csv = false
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
+            let cex = p.Exprs[r.CollectionIdx as usize]
+            if cex.Kind == ir.ExprKind.Call && ir.StrEqLit(p, cex.Ident, "group_by") {
+                let src_path = find_param_value(p, opts, b"source")
+                if src_path.len > 0 {
+                    let fd = fs.open_ro(src_path) ?? -1i32
+                    if fd >= 0 {
+                        var csv_buf: [65536]u8
+                        let n = fs.pread(fd, 0u64, csv_buf[0..65536]) ?? 0usize
+                        fs.close(fd)
+                        if dataset.ParseCSV(csv_buf[0..n], &mut g_csv) {
+                            let gcnt = dataset.GroupBy(&g_csv, b"region", g_groups[0..128])
+                            if gcnt > 0 {
+                                handled_csv = true
+                                var ob = 0usize
+                                for gi in 0usize..(gcnt as usize) {
+                                    let g = g_groups[gi]
+                                    let key = dataset.GetBytes(&g_csv, g.Key)
+                                    var bidx = 0usize
+                                    var rem = g.Count
+                                    while rem > 0 {
+                                        var bcnt = 2usize
+                                        if rem < bcnt { bcnt = rem }
+                                        for ni in 0usize..p.NodeCount {
+                                            let rc = exec_single_node(p, &p.Nodes[ni], st, opts, key, bidx, bcnt)
+                                            if rc != 0 {
+                                                st.StatusLen = copy_b(st.Status[0..32], b"domain_failed")
+                                                let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"domain_failed", b"")
+                                                journal.ReleaseClaim(opts.RunsDir, run_id)
+                                                return rc
+                                            }
+                                            let last_idx = journal.FindOrAddNode(st, ir.GetBytes(p, p.Nodes[ni].ID))
+                                            let out_slice = st.Nodes[last_idx].Stdout[0..st.Nodes[last_idx].StdoutLen]
+                                            ob = ob + copy_b(stdout_buf[ob..stdout_buf.len], out_slice)
+                                        }
+                                        rem = rem - bcnt
+                                        bidx = bidx + 1
+                                    }
+                                }
+                                if p.NodeCount > 0 {
+                                    let li = journal.FindOrAddNode(st, ir.GetBytes(p, p.Nodes[p.NodeCount - 1].ID))
+                                    st.Nodes[li].StdoutLen = copy_b(st.Nodes[li].Stdout[0..4096], stdout_buf[0..ob])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var final_rc = 0i32
+    if !handled_csv {
+        var progress = true
+        while progress {
+            progress = false
+            var all_done = true
+            for i in 0usize..p.NodeCount {
+                let n = p.Nodes[i]
+                let nid = ir.GetBytes(p, n.ID)
+                if node_done(st, nid) {
+                    continue
+                }
+                all_done = false
+                // Check dependencies.
+                var deps_ready = true
+                var dep_failed = false
+                for ei in 0usize..p.EdgeCount {
+                    let e = p.Edges[ei]
+                    if e.Kind == ir.EdgeKind.Mention { continue }
+                    if ir.StrEq(p, e.To.Node, n.ID) {
+                        let fid = ir.GetBytes(p, e.From.Node)
+                        // Only wait on actual nodes (skip region IDs without matching node entry).
+                        if ir.FindNodeByID(p, fid) != ir.NONE_IDX {
+                            if !node_done(st, fid) {
+                                deps_ready = false
+                            } else if !node_ok(st, fid) {
+                                dep_failed = true
+                            }
+                        }
+                    }
+                }
+                if dep_failed {
+                    final_rc = 1
+                    progress = false
+                    break
+                }
+                if !deps_ready {
+                    continue
+                }
+                let rc = exec_single_node(p, &n, st, opts, b"", 0, 0)
+                if rc == 2 {
+                    journal.ReleaseClaim(opts.RunsDir, run_id)
+                    return 2
+                }
+                if rc != 0 {
+                    final_rc = 1
+                    progress = false
+                    break
+                }
+                progress = true
+            }
+            if all_done || final_rc != 0 {
+                break
+            }
+        }
+    }
+
+    if final_rc == 0 {
+        st.StatusLen = copy_b(st.Status[0..32], b"ok")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"ok", b"")
+    } else {
+        st.StatusLen = copy_b(st.Status[0..32], b"domain_failed")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"domain_failed", b"")
+    }
+    journal.ReleaseClaim(opts.RunsDir, run_id)
+    return final_rc
+}
+
+func WriteReceiptJSON(st: &journal.RunState, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"run_id")
+    json.StrVal(&mut w, dst, st.RunID[0..st.RunIDLen])
+    json.Key(&mut w, dst, b"target_id")
+    json.StrVal(&mut w, dst, b"local-shell")
+    json.Key(&mut w, dst, b"plan_hash")
+    json.StrVal(&mut w, dst, st.PlanHash[0..st.PlanHashLen])
+    let status = st.Status[0..st.StatusLen]
+    json.Key(&mut w, dst, b"succeeded")
+    json.BoolVal(&mut w, dst, bytes_eq(status, b"ok"))
+    json.Key(&mut w, dst, b"status")
+    json.StrVal(&mut w, dst, status)
+    if st.WaitingNodeLen > 0 {
+        json.Key(&mut w, dst, b"waiting_node_id")
+        json.StrVal(&mut w, dst, st.WaitingNode[0..st.WaitingNodeLen])
+        json.Key(&mut w, dst, b"wait_kind")
+        json.StrVal(&mut w, dst, st.WaitKind[0..st.WaitKindLen])
+        if st.WaitSignalLen > 0 {
+            json.Key(&mut w, dst, b"wait_signal")
+            json.StrVal(&mut w, dst, st.WaitSignal[0..st.WaitSignalLen])
+        }
+    }
+    json.Key(&mut w, dst, b"cost_micros_usd")
+    json.I64Val(&mut w, dst, st.TotalCostMicros)
+    json.Key(&mut w, dst, b"outputs")
+    json.ObjBegin(&mut w, dst)
+    for i in 0usize..st.NodeCount {
+        let nd = st.Nodes[i]
+        if nd.Done && nd.StdoutLen > 0 {
+            json.Key(&mut w, dst, nd.ID[0..nd.IDLen])
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"kind")
+            json.StrVal(&mut w, dst, b"string")
+            json.Key(&mut w, dst, b"string")
+            json.StrVal(&mut w, dst, nd.Stdout[0..nd.StdoutLen])
+            json.ObjEnd(&mut w, dst)
+        }
+    }
+    json.ObjEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}

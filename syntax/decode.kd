@@ -1,0 +1,1560 @@
+// Exact literal decoders and CST -> flat AstSlab decoder for Eusocia.
+pkg syntax
+
+import (
+    eusocia.diag
+    eusocia.units
+)
+
+var dec_scratch: [1048576]u8
+
+// --- literal decoders ------------------------------------------------------
+
+func hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8) as i32 }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8) as i32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8) as i32 }
+    return -1
+}
+
+func append_utf8(mut dst: []mut u8, pos: usize, cp: u32) -> usize {
+    if cp <= 0x7fu32 {
+        if pos + 1 > dst.len { return dst.len + 1 }
+        dst[pos] = cp as u8
+        return pos + 1
+    } else if cp <= 0x7ffu32 {
+        if pos + 2 > dst.len { return dst.len + 1 }
+        dst[pos] = (0xc0u32 | (cp >> 6)) as u8
+        dst[pos + 1] = (0x80u32 | (cp & 0x3fu32)) as u8
+        return pos + 2
+    } else if cp <= 0xffffu32 {
+        if pos + 3 > dst.len { return dst.len + 1 }
+        dst[pos] = (0xe0u32 | (cp >> 12)) as u8
+        dst[pos + 1] = (0x80u32 | ((cp >> 6) & 0x3fu32)) as u8
+        dst[pos + 2] = (0x80u32 | (cp & 0x3fu32)) as u8
+        return pos + 3
+    }
+    if pos + 4 > dst.len { return dst.len + 1 }
+    dst[pos] = (0xf0u32 | (cp >> 18)) as u8
+    dst[pos + 1] = (0x80u32 | ((cp >> 12) & 0x3fu32)) as u8
+    dst[pos + 2] = (0x80u32 | ((cp >> 6) & 0x3fu32)) as u8
+    dst[pos + 3] = (0x80u32 | (cp & 0x3fu32)) as u8
+    return pos + 4
+}
+
+func hex4(src: []u8, pos: usize) -> i32 {
+    if pos + 4 > src.len { return -1 }
+    var v = 0i32
+    for j in 0usize..4 {
+        let d = hex_val(src[pos + j])
+        if d < 0 { return -1 }
+        v = v * 16 + d
+    }
+    return v
+}
+
+// DecodeQuotedBytes unescapes a "..." string literal into dst. Returns bytes written or -1 on error.
+func DecodeQuotedBytes(raw: []u8, mut dst: []mut u8) -> i64 {
+    if raw.len < 2 || raw[0] != 34u8 {
+        return -1
+    }
+    var p = 0usize
+    var i = 1usize
+    while i < raw.len {
+        let c = raw[i]
+        if c == 34u8 {
+            if i != raw.len - 1 {
+                return -1
+            }
+            return p as i64
+        }
+        if c == 92u8 {
+            if i + 1 >= raw.len {
+                return -1
+            }
+            let esc = raw[i + 1]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 {
+                if p >= dst.len { return -1 }
+                dst[p] = esc
+                p = p + 1
+                i = i + 2
+            } else if esc == 98u8 {
+                if p >= dst.len { return -1 }
+                dst[p] = 8u8
+                p = p + 1
+                i = i + 2
+            } else if esc == 102u8 {
+                if p >= dst.len { return -1 }
+                dst[p] = 12u8
+                p = p + 1
+                i = i + 2
+            } else if esc == 110u8 {
+                if p >= dst.len { return -1 }
+                dst[p] = 10u8
+                p = p + 1
+                i = i + 2
+            } else if esc == 114u8 {
+                if p >= dst.len { return -1 }
+                dst[p] = 13u8
+                p = p + 1
+                i = i + 2
+            } else if esc == 116u8 {
+                if p >= dst.len { return -1 }
+                dst[p] = 9u8
+                p = p + 1
+                i = i + 2
+            } else if esc == 117u8 {
+                let v = hex4(raw, i + 2)
+                if v < 0 { return -1 }
+                if v >= 0xd800 && v <= 0xdbff {
+                    if i + 7 >= raw.len || raw[i + 6] != 92u8 || raw[i + 7] != 117u8 {
+                        return -1
+                    }
+                    let lo = hex4(raw, i + 8)
+                    if lo < 0xdc00 || lo > 0xdfff {
+                        return -1
+                    }
+                    let cp = 0x10000u32 + (((v - 0xd800) as u32) << 10) + ((lo - 0xdc00) as u32)
+                    p = append_utf8(dst, p, cp)
+                    if p > dst.len { return -1 }
+                    i = i + 12
+                } else if v >= 0xdc00 && v <= 0xdfff {
+                    return -1
+                } else {
+                    p = append_utf8(dst, p, v as u32)
+                    if p > dst.len { return -1 }
+                    i = i + 6
+                }
+            } else {
+                return -1
+            }
+        } else if c < 32u8 {
+            return -1
+        } else {
+            if p >= dst.len { return -1 }
+            dst[p] = c
+            p = p + 1
+            i = i + 1
+        }
+    }
+    return -1
+}
+
+// decode_dedent_lines normalizes CRLF->LF, strips optional opening newline and
+// trailing whitespace-only close line, and strips common leading space/tab indent.
+func decode_dedent_lines(inner: []u8, strip_bounds: bool, mut dst: []mut u8) -> i64 {
+    var s = 0usize
+    var e = inner.len
+    if strip_bounds {
+        if s < e && inner[s] == 13u8 && s + 1 < e && inner[s + 1] == 10u8 {
+            s = s + 2
+        } else if s < e && inner[s] == 10u8 {
+            s = s + 1
+        }
+        var t = e
+        while t > s && (inner[t - 1] == 32u8 || inner[t - 1] == 9u8) {
+            t = t - 1
+        }
+        if t > s && inner[t - 1] == 10u8 {
+            e = t - 1
+            if e > s && inner[e - 1] == 13u8 {
+                e = e - 1
+            }
+        }
+    }
+    // Pass 1: find min common leading indent across non-blank lines.
+    var has_common = false
+    var common_start = 0usize
+    var common_len = 0usize
+    var i = s
+    while i < e {
+        let lstart = i
+        var lend = i
+        while lend < e && inner[lend] != 10u8 {
+            lend = lend + 1
+        }
+        var content_end = lend
+        if content_end > lstart && inner[content_end - 1] == 13u8 {
+            content_end = content_end - 1
+        }
+        var p = lstart
+        while p < content_end && (inner[p] == 32u8 || inner[p] == 9u8) {
+            p = p + 1
+        }
+        if p < content_end {
+            let ind_len = p - lstart
+            if !has_common {
+                has_common = true
+                common_start = lstart
+                common_len = ind_len
+            } else {
+                var k = 0usize
+                while k < common_len && k < ind_len && inner[common_start + k] == inner[lstart + k] {
+                    k = k + 1
+                }
+                common_len = k
+            }
+        }
+        if lend < e {
+            i = lend + 1
+        } else {
+            break
+        }
+    }
+    if !has_common {
+        common_len = 0
+    }
+    // Pass 2: copy lines without common indent, normalizing CRLF -> LF.
+    var out = 0usize
+    i = s
+    while i <= e {
+        if i == e && (s == e || (e > s && inner[e - 1] != 10u8)) {
+            break
+        }
+        if i == e {
+            break
+        }
+        let lstart = i
+        var lend = i
+        while lend < e && inner[lend] != 10u8 {
+            lend = lend + 1
+        }
+        var content_end = lend
+        if content_end > lstart && inner[content_end - 1] == 13u8 {
+            content_end = content_end - 1
+        }
+        var p = lstart
+        while p < content_end && (inner[p] == 32u8 || inner[p] == 9u8) {
+            p = p + 1
+        }
+        if p < content_end {
+            var k = lstart + common_len
+            if k > content_end { k = content_end }
+            while k < content_end {
+                if out >= dst.len { return -1 }
+                dst[out] = inner[k]
+                out = out + 1
+                k = k + 1
+            }
+        }
+        if lend < e {
+            if out >= dst.len { return -1 }
+            dst[out] = 10u8
+            out = out + 1
+            i = lend + 1
+        } else {
+            break
+        }
+    }
+    return out as i64
+}
+
+func DecodeTripleQuoted(raw: []u8, mut dst: []mut u8) -> i64 {
+    if raw.len >= 7 && raw[0] == 114u8 && raw[1] == 34u8 && raw[2] == 34u8 && raw[3] == 34u8 {
+        return decode_dedent_lines(raw[4..raw.len - 3], true, dst)
+    }
+    if raw.len >= 6 && raw[0] == 34u8 && raw[1] == 34u8 && raw[2] == 34u8 {
+        return decode_dedent_lines(raw[3..raw.len - 3], true, dst)
+    }
+    return -1
+}
+
+func DecodeHeredocBytes(raw: []u8, mut dst: []mut u8) -> i64 {
+    if raw.len < 3 || raw[0] != 60u8 || raw[1] != 60u8 {
+        return -1
+    }
+    var nl = 0usize
+    while nl < raw.len && raw[nl] != 10u8 {
+        nl = nl + 1
+    }
+    if nl >= raw.len {
+        return -1
+    }
+    var hstart = 2usize
+    let dedent = hstart < nl && raw[hstart] == 45u8
+    if dedent { hstart = hstart + 1 }
+    var hend = hstart
+    while hend < nl && IsIdentByte(raw[hend]) {
+        hend = hend + 1
+    }
+    if hend == hstart {
+        return -1
+    }
+    let body_start = nl + 1
+    var last_nl = raw.len
+    while last_nl > body_start && raw[last_nl - 1] != 10u8 {
+        last_nl = last_nl - 1
+    }
+    var body_end = last_nl
+    if body_end > body_start && raw[body_end - 1] == 10u8 {
+        body_end = body_end - 1
+        if body_end > body_start && raw[body_end - 1] == 13u8 {
+            body_end = body_end - 1
+        }
+    }
+    if dedent {
+        return decode_dedent_lines(raw[body_start..body_end], false, dst)
+    }
+    // Raw heredoc: normalize CRLF -> LF only.
+    var out = 0usize
+    var i = body_start
+    while i < body_end {
+        if raw[i] == 13u8 && i + 1 < body_end && raw[i + 1] == 10u8 {
+            i = i + 1
+            continue
+        }
+        if out >= dst.len { return -1 }
+        dst[out] = raw[i]
+        out = out + 1
+        i = i + 1
+    }
+    return out as i64
+}
+
+func DecodeRawCommandBytes(raw: []u8, mut dst: []mut u8) -> i64 {
+    if raw.len < 2 || raw[0] != 96u8 || raw[raw.len - 1] != 96u8 {
+        return -1
+    }
+    let n = raw.len - 2
+    if n > dst.len { return -1 }
+    for i in 0usize..n {
+        dst[i] = raw[i + 1]
+    }
+    return n as i64
+}
+
+struct IntRes {
+    ok: bool,
+    val: i64,
+}
+
+func DecodeIntBytes(raw: []u8) -> IntRes {
+    if raw.len == 0 {
+        return IntRes.{ ok: false, val: 0 }
+    }
+    var i = 0usize
+    var neg = false
+    if raw[0] == 45u8 {
+        neg = true
+        i = 1
+    } else if raw[0] == 43u8 {
+        i = 1
+    }
+    if i >= raw.len {
+        return IntRes.{ ok: false, val: 0 }
+    }
+    let max_pos = 9223372036854775807u64
+    var limit = max_pos
+    if neg { limit = 9223372036854775808u64 }
+    var acc = 0u64
+    while i < raw.len {
+        let c = raw[i]
+        if c < 48u8 || c > 57u8 {
+            return IntRes.{ ok: false, val: 0 }
+        }
+        let d = (c - 48u8) as u64
+        if acc > (limit - d) / 10u64 {
+            return IntRes.{ ok: false, val: 0 }
+        }
+        acc = acc * 10u64 + d
+        i = i + 1
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return IntRes.{ ok: true, val: -9223372036854775807i64 - 1i64 }
+        }
+        return IntRes.{ ok: true, val: -(acc as i64) }
+    }
+    return IntRes.{ ok: true, val: acc as i64 }
+}
+
+struct Range {
+    start: u32,
+    count: u32,
+}
+
+func DecodeStringLiteral(raw: []u8, mut dst: []mut u8) -> i64 {
+    if raw.len >= 4 && raw[0] == 114u8 && raw[1] == 34u8 && raw[2] == 34u8 && raw[3] == 34u8 {
+        return DecodeTripleQuoted(raw, dst)
+    }
+    if raw.len >= 3 && raw[0] == 34u8 && raw[1] == 34u8 && raw[2] == 34u8 {
+        return DecodeTripleQuoted(raw, dst)
+    }
+    if raw.len >= 2 && raw[0] == 60u8 && raw[1] == 60u8 {
+        return DecodeHeredocBytes(raw, dst)
+    }
+    if raw.len >= 1 && raw[0] == 34u8 {
+        return DecodeQuotedBytes(raw, dst)
+    }
+    if raw.len >= 1 && raw[0] == 96u8 {
+        return DecodeRawCommandBytes(raw, dst)
+    }
+    return -1
+}
+
+// --- CST -> AstSlab decoder ------------------------------------------------
+
+struct CstNode {
+    id: u32,
+    pre_start: u32,
+    start: u32,
+    end: u32,
+    sym: u32,
+    name: str,
+}
+
+struct Decoder {
+    blob: []u8,
+    orig: []u8,
+    file: str,
+    lines: LineIndex,
+    depth_diag: bool,
+}
+
+func dec_node_info(d: &Decoder, id: u32, pre_start: u32) -> CstNode {
+    let pad = GtsNodePad(id)
+    let st = pre_start + pad
+    let sz = GtsNodeSize(id)
+    let sym = GtsNodeSym(id)
+    return CstNode.{
+        id: id,
+        pre_start: pre_start,
+        start: st,
+        end: st + sz,
+        sym: sym,
+        name: GtsSymName(d.blob, sym),
+    }
+}
+
+func dec_span(d: &Decoder, sb: u32, eb: u32) -> AstSpan {
+    return AstSpan.{
+        StartByte: sb,
+        EndByte: eb,
+        StartLine: ByteToLine(&d.lines, sb),
+        StartCol: ByteToCol(&d.lines, sb),
+        EndLine: ByteToLine(&d.lines, eb),
+        EndCol: ByteToCol(&d.lines, eb),
+    }
+}
+
+func dec_raw(d: &Decoder, sb: u32, eb: u32) -> []u8 {
+    let s = sb as usize
+    let e = eb as usize
+    if s >= e || e > d.orig.len {
+        return b""
+    }
+    return d.orig[s..e]
+}
+
+func dec_lit_diag(d: &Decoder, ds: &mut diag.DiagSlab, sp: AstSpan, msg: str) {
+    diag.Add(ds, "EUS1003", diag.Severity.Error, msg, "", d.file, sp.StartByte, sp.EndByte, sp.StartLine, sp.StartCol, sp.EndLine, sp.EndCol)
+}
+
+func child_start_at(parent_id: u32, parent_start: u32, target_idx: u32) -> u32 {
+    var cur = parent_start
+    for i in 0u32..target_idx {
+        let ch = GtsNodeChild(parent_id, i)
+        cur = cur + GtsNodePad(ch) + GtsNodeSize(ch)
+    }
+    return cur
+}
+
+func collect_kids_into(d: &Decoder, nd_id: u32, nd_pre_start: u32, mut out: []mut CstNode, count_in: usize, depth: u32) -> usize {
+    if depth > 64 {
+        return count_in
+    }
+    let kc = GtsNodeChildCount(nd_id)
+    let pid = GtsNodeProdID(nd_id)
+    var cur = nd_pre_start
+    var structural = 0u32
+    var n = count_in
+    for i in 0u32..kc {
+        let ch = GtsNodeChild(nd_id, i)
+        let ch_pre = cur
+        let pad = GtsNodePad(ch)
+        let sz = GtsNodeSize(ch)
+        cur = ch_pre + pad + sz
+        let is_extra = GtsNodeIsExtra(ch)
+        var ch_alias = 0u32
+        if !is_extra && GtsNodeSym(ch) != 0u32 {
+            ch_alias = GtsAliasAt(d.blob, pid, structural)
+        }
+        if !is_extra {
+            structural = structural + 1u32
+        }
+        if is_extra {
+            continue
+        }
+        var eff_sym = GtsNodeSym(ch)
+        if ch_alias != 0u32 {
+            eff_sym = ch_alias
+        }
+        let is_vis = ch_alias != 0u32 || GtsNodeIsVisible(ch)
+        if !is_vis {
+            n = collect_kids_into(d, ch, ch_pre, out, n, depth + 1)
+            continue
+        }
+        if n < out.len {
+            out[n] = CstNode.{
+                id: ch,
+                pre_start: ch_pre,
+                start: ch_pre + pad,
+                end: ch_pre + pad + sz,
+                sym: eff_sym,
+                name: GtsSymName(d.blob, eff_sym),
+            }
+            n = n + 1
+        }
+    }
+    return n
+}
+
+func collect_kids(d: &Decoder, id: u32, pre_start: u32, mut out: []mut CstNode) -> usize {
+    return collect_kids_into(d, id, pre_start, out, 0usize, 0u32)
+}
+
+func dec_str_raw_token(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode) -> StrRef {
+    let raw = dec_raw(d, n.start, n.end)
+    let len = DecodeStringLiteral(raw, dec_scratch[0..dec_scratch.len])
+    if len < 0 {
+        dec_lit_diag(d, ds, dec_span(d, n.start, n.end), "invalid string literal")
+        return AstPutBytes(a, raw)
+    }
+    return AstPutBytes(a, dec_scratch[0..len as usize])
+}
+
+func dec_type_expr(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> u32 {
+    if depth > 64 {
+        return AST_NONE
+    }
+    var kids: [64]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..64])
+    var name = EmptyStrRef()
+    var arg_ids: [32]u32
+    var argc = 0usize
+    for i in 0usize..kc {
+        let k = kids[i]
+        if k.name == "qualified_name" && name.Len == 0 {
+            name = AstPutBytes(a, dec_raw(d, k.start, k.end))
+        } else if k.name == "type_expr" && argc < 32 {
+            let ti = dec_type_expr(d, a, ds, k, depth + 1)
+            if ti != AST_NONE {
+                arg_ids[argc] = ti
+                argc = argc + 1
+            }
+        }
+    }
+    let ref_start = a.TypeRefCount as u32
+    for i in 0usize..argc {
+        AstPushTypeRef(a, arg_ids[i])
+    }
+    return AstAllocType(a, AstType.{
+        Name: name,
+        ArgStart: ref_start,
+        ArgCount: argc as u32,
+        Span: dec_span(d, n.start, n.end),
+    })
+}
+
+func dec_param_list(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> Range {
+    var kids: [64]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..64])
+    var pbuf: [64]AstParam
+    var pc = 0usize
+    for i in 0usize..kc {
+        if kids[i].name == "typed_param" && pc < 64 {
+            var tk: [16]CstNode
+            let tkc = collect_kids(d, kids[i].id, kids[i].pre_start, tk[0..16])
+            var pname = EmptyStrRef()
+            var ptype = AST_NONE
+            for j in 0usize..tkc {
+                if tk[j].name == "identifier" {
+                    pname = AstPutBytes(a, dec_raw(d, tk[j].start, tk[j].end))
+                } else if tk[j].name == "type_expr" {
+                    ptype = dec_type_expr(d, a, ds, tk[j], depth + 1)
+                }
+            }
+            pbuf[pc] = AstParam.{ Name: pname, TypeIdx: ptype, Span: dec_span(d, kids[i].start, kids[i].end) }
+            pc = pc + 1
+        }
+    }
+    let pstart = a.ParamCount as u32
+    for i in 0usize..pc {
+        AstPushParam(a, pbuf[i])
+    }
+    return Range.{ start: pstart, count: pc as u32 }
+}
+
+func dec_args_parens(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> Range {
+    var kids: [128]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..128])
+    var abuf: [128]AstArg
+    var ac = 0usize
+    for i in 0usize..kc {
+        let k = kids[i]
+        if k.name == "argument" && ac < 128 {
+            var ak: [8]CstNode
+            let akc = collect_kids(d, k.id, k.pre_start, ak[0..8])
+            if akc > 0 && ak[0].name == "named_argument" {
+                var nk: [8]CstNode
+                let nkc = collect_kids(d, ak[0].id, ak[0].pre_start, nk[0..8])
+                var aname = EmptyStrRef()
+                var aexpr = AST_NONE
+                for j in 0usize..nkc {
+                    if nk[j].name == "identifier" {
+                        aname = AstPutBytes(a, dec_raw(d, nk[j].start, nk[j].end))
+                    } else if nk[j].name == "value_expr" {
+                        aexpr = dec_expr(d, a, ds, nk[j], depth + 1)
+                    }
+                }
+                abuf[ac] = AstArg.{ Name: aname, ExprIdx: aexpr, Span: dec_span(d, k.start, k.end) }
+                ac = ac + 1
+            } else if akc > 0 {
+                let aexpr = dec_expr(d, a, ds, ak[0], depth + 1)
+                abuf[ac] = AstArg.{ Name: EmptyStrRef(), ExprIdx: aexpr, Span: dec_span(d, k.start, k.end) }
+                ac = ac + 1
+            }
+        }
+    }
+    let astart = a.ArgCount as u32
+    for i in 0usize..ac {
+        AstPushArg(a, abuf[i])
+    }
+    return Range.{ start: astart, count: ac as u32 }
+}
+
+func dec_literal(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode) -> u32 {
+    var target = n
+    if n.name == "literal" {
+        var lk: [4]CstNode
+        let lkc = collect_kids(d, n.id, n.pre_start, lk[0..4])
+        if lkc > 0 {
+            target = lk[0]
+        }
+    }
+    let raw = dec_raw(d, target.start, target.end)
+    let raw_ref = AstPutBytes(a, raw)
+    let sp = dec_span(d, n.start, n.end)
+    var lk_enum = LitKind.String
+    var val_ref = raw_ref
+    var int_val = 0i64
+    var bool_val = false
+
+    // Check malformed numeric compound suffix (e.g. 5mx split into 5m + x).
+    let has_tail = (target.name == "duration" || target.name == "byte_size" || target.name == "money" || target.name == "integer" || target.name == "decimal") &&
+        (target.end as usize) < d.orig.len && IsIdentByte(d.orig[target.end as usize])
+
+    if target.name == "duration" {
+        lk_enum = LitKind.Duration
+        let uv = units.ParseDuration(str.from_bytes(raw))
+        if has_tail || uv.Status != units.UnitStatus.OK {
+            dec_lit_diag(d, ds, sp, "invalid duration literal")
+        } else {
+            int_val = uv.Value
+        }
+    } else if target.name == "byte_size" {
+        lk_enum = LitKind.ByteSize
+        let uv = units.ParseByteSize(str.from_bytes(raw))
+        if has_tail || uv.Status != units.UnitStatus.OK {
+            dec_lit_diag(d, ds, sp, "invalid byte_size literal")
+        } else {
+            int_val = uv.Value
+        }
+    } else if target.name == "money" {
+        lk_enum = LitKind.Money
+        if raw.len < 2 {
+            dec_lit_diag(d, ds, sp, "invalid money literal")
+        } else {
+            let mv = units.ParseMicros(str.from_bytes(raw[1..raw.len]), false, units.Syntax.Literal)
+            if has_tail || mv.Status != units.Status.OK {
+                dec_lit_diag(d, ds, sp, "invalid money literal")
+            } else {
+                int_val = mv.Micros
+            }
+        }
+    } else if target.name == "integer" {
+        lk_enum = LitKind.Int
+        let iv = DecodeIntBytes(raw)
+        if has_tail || !iv.ok {
+            dec_lit_diag(d, ds, sp, "invalid integer literal")
+        } else {
+            int_val = iv.val
+        }
+    } else if target.name == "decimal" {
+        lk_enum = LitKind.Decimal
+        if has_tail {
+            dec_lit_diag(d, ds, sp, "invalid decimal literal")
+        }
+    } else if target.name == "boolean" {
+        lk_enum = LitKind.Bool
+        bool_val = raw.len == 4 && raw[0] == 116u8
+    } else if target.name == "null" {
+        lk_enum = LitKind.Null
+    } else if target.name == "string" {
+        lk_enum = LitKind.String
+        val_ref = dec_str_raw_token(d, a, ds, target)
+    } else if target.name == "multiline_string" {
+        lk_enum = LitKind.MultilineString
+        val_ref = dec_str_raw_token(d, a, ds, target)
+    } else if target.name == "raw_multiline_string" {
+        lk_enum = LitKind.RawMultilineString
+        val_ref = dec_str_raw_token(d, a, ds, target)
+    } else if target.name == "raw_heredoc" {
+        lk_enum = LitKind.Heredoc
+        val_ref = dec_str_raw_token(d, a, ds, target)
+    } else if target.name == "raw_command" {
+        lk_enum = LitKind.RawCommand
+        val_ref = dec_str_raw_token(d, a, ds, target)
+    }
+    return AstAllocExpr(a, AstExpr.{
+        Kind: ExprKind.Lit,
+        LitKind: lk_enum,
+        Name: val_ref,
+        Raw: raw_ref,
+        Label: EmptyStrRef(),
+        Left: AST_NONE,
+        Right: AST_NONE,
+        ArgStart: 0,
+        ArgCount: 0,
+        AuxStart: 0,
+        AuxCount: 0,
+        IntVal: int_val,
+        BoolVal: bool_val,
+        Span: sp,
+    })
+}
+
+func dec_pipe_atom(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> u32 {
+    var kids: [16]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..16])
+    if n.name == "pipe_atom" && kc > 0 {
+        return dec_pipe_atom(d, a, ds, kids[0], depth + 1)
+    }
+    if n.name == "loop_expr" {
+        return dec_loop_expr(d, a, ds, n, depth + 1)
+    }
+    // invocation_or_ref
+    var name = EmptyStrRef()
+    var label = EmptyStrRef()
+    var has_args = false
+    var arg_start = 0u32
+    var arg_count = 0u32
+    var has_body = false
+    var body_start = 0u32
+    var body_count = 0u32
+    for i in 0usize..kc {
+        let k = kids[i]
+        if k.name == "qualified_name" && name.Len == 0 {
+            name = AstPutBytes(a, dec_raw(d, k.start, k.end))
+        } else if k.name == "string" && label.Len == 0 {
+            label = dec_str_raw_token(d, a, ds, k)
+        } else if k.name == "args_parens" {
+            has_args = true
+            let ar = dec_args_parens(d, a, ds, k, depth + 1)
+            arg_start = ar.start
+            arg_count = ar.count
+        } else if k.name == "block_body" {
+            has_body = true
+            let bd = dec_block_body(d, a, ds, k, depth + 1)
+            body_start = bd.start
+            body_count = bd.count
+        }
+    }
+    if has_body || label.Len > 0 {
+        var body_flag = 0i64
+        if has_body { body_flag = 1i64 }
+        return AstAllocExpr(a, AstExpr.{
+            Kind: ExprKind.Block,
+            LitKind: LitKind.String,
+            Name: name,
+            Raw: EmptyStrRef(),
+            Label: label,
+            Left: AST_NONE,
+            Right: AST_NONE,
+            ArgStart: body_start,
+            ArgCount: body_count,
+            AuxStart: arg_start,
+            AuxCount: arg_count,
+            IntVal: body_flag,
+            BoolVal: has_args,
+            Span: dec_span(d, n.start, n.end),
+        })
+    }
+    if has_args {
+        return AstAllocExpr(a, AstExpr.{
+            Kind: ExprKind.Call,
+            LitKind: LitKind.String,
+            Name: name,
+            Raw: EmptyStrRef(),
+            Label: EmptyStrRef(),
+            Left: AST_NONE,
+            Right: AST_NONE,
+            ArgStart: arg_start,
+            ArgCount: arg_count,
+            AuxStart: 0,
+            AuxCount: 0,
+            IntVal: 0,
+            BoolVal: false,
+            Span: dec_span(d, n.start, n.end),
+        })
+    }
+    return AstAllocExpr(a, AstExpr.{
+        Kind: ExprKind.Ident,
+        LitKind: LitKind.String,
+        Name: name,
+        Raw: EmptyStrRef(),
+        Label: EmptyStrRef(),
+        Left: AST_NONE,
+        Right: AST_NONE,
+        ArgStart: 0,
+        ArgCount: 0,
+        AuxStart: 0,
+        AuxCount: 0,
+        IntVal: 0,
+        BoolVal: false,
+        Span: dec_span(d, n.start, n.end),
+    })
+}
+
+func dec_pipe_rhs(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> Range {
+    var kids: [32]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..32])
+    var target_ids: [32]u32
+    var tc = 0usize
+    if kc > 0 && kids[0].name == "fan_out" {
+        var fk: [64]CstNode
+        let fkc = collect_kids(d, kids[0].id, kids[0].pre_start, fk[0..64])
+        for i in 0usize..fkc {
+            if fk[i].name == "pipe_atom" && tc < 32 {
+                let ei = dec_pipe_atom(d, a, ds, fk[i], depth + 1)
+                if ei != AST_NONE {
+                    target_ids[tc] = ei
+                    tc = tc + 1
+                }
+            }
+        }
+    } else if kc > 0 {
+        let ei = dec_pipe_atom(d, a, ds, kids[0], depth + 1)
+        if ei != AST_NONE {
+            target_ids[0] = ei
+            tc = 1
+        }
+    }
+    let start = a.ExprRefCount as u32
+    for i in 0usize..tc {
+        AstPushExprRef(a, target_ids[i])
+    }
+    return Range.{ start: start, count: tc as u32 }
+}
+
+func dec_loop_expr(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> u32 {
+    if depth > 64 {
+        return AST_NONE
+    }
+    var kids: [16]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..16])
+    var label = EmptyStrRef()
+    var arg_start = 0u32
+    var arg_count = 0u32
+    var body_start = 0u32
+    var body_count = 0u32
+    var cond = AST_NONE
+    for i in 0usize..kc {
+        let k = kids[i]
+        if k.name == "string" && label.Len == 0 {
+            label = dec_str_raw_token(d, a, ds, k)
+        } else if k.name == "args_parens" {
+            let ar = dec_args_parens(d, a, ds, k, depth + 1)
+            arg_start = ar.start
+            arg_count = ar.count
+        } else if k.name == "block_body" {
+            let bd = dec_block_body(d, a, ds, k, depth + 1)
+            body_start = bd.start
+            body_count = bd.count
+        } else if k.name == "value_expr" {
+            cond = dec_expr(d, a, ds, k, depth + 1)
+        }
+    }
+    return AstAllocExpr(a, AstExpr.{
+        Kind: ExprKind.Loop,
+        LitKind: LitKind.String,
+        Name: AstPutStr(a, "loop"),
+        Raw: EmptyStrRef(),
+        Label: label,
+        Left: AST_NONE,
+        Right: cond,
+        ArgStart: body_start,
+        ArgCount: body_count,
+        AuxStart: arg_start,
+        AuxCount: arg_count,
+        IntVal: 0,
+        BoolVal: false,
+        Span: dec_span(d, n.start, n.end),
+    })
+}
+
+func dec_expr(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> u32 {
+    if depth > 96 {
+        if !d.depth_diag {
+            dec_lit_diag(d, ds, dec_span(d, n.start, n.end), "maximum nesting depth exceeded")
+        }
+        return AST_NONE
+    }
+    let nm = n.name
+    if nm == "literal" || nm == "duration" || nm == "byte_size" || nm == "money" || nm == "integer" ||
+        nm == "decimal" || nm == "boolean" || nm == "null" || nm == "string" || nm == "multiline_string" ||
+        nm == "raw_multiline_string" || nm == "raw_heredoc" || nm == "raw_command" {
+        return dec_literal(d, a, ds, n)
+    }
+    var kids: [64]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..64])
+    if nm == "value_expr" || nm == "primary_expr" || nm == "pipe_or_expr" {
+        for i in 0usize..kc {
+            if kids[i].name != "(" && kids[i].name != ")" {
+                return dec_expr(d, a, ds, kids[i], depth + 1)
+            }
+        }
+        return AST_NONE
+    }
+    if nm == "parenthesized_expr" {
+        for i in 0usize..kc {
+            if kids[i].name == "value_expr" {
+                return dec_expr(d, a, ds, kids[i], depth + 1)
+            }
+        }
+        return AST_NONE
+    }
+    if nm == "or_expr" || nm == "and_expr" || nm == "eq_expr" || nm == "cmp_expr" {
+        if kc == 1 {
+            return dec_expr(d, a, ds, kids[0], depth + 1)
+        }
+        if kc >= 3 {
+            let lhs = dec_expr(d, a, ds, kids[0], depth + 1)
+            let op = AstPutBytes(a, dec_raw(d, kids[1].start, kids[1].end))
+            let rhs = dec_expr(d, a, ds, kids[2], depth + 1)
+            return AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Binary, LitKind: LitKind.String, Name: op, Raw: EmptyStrRef(), Label: EmptyStrRef(),
+                Left: lhs, Right: rhs, ArgStart: 0, ArgCount: 0, AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false,
+                Span: dec_span(d, n.start, n.end),
+            })
+        }
+        return AST_NONE
+    }
+    if nm == "unary_expr" {
+        if kc == 1 {
+            return dec_expr(d, a, ds, kids[0], depth + 1)
+        }
+        if kc >= 2 {
+            let op = AstPutBytes(a, dec_raw(d, kids[0].start, kids[0].end))
+            let operand = dec_expr(d, a, ds, kids[1], depth + 1)
+            return AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Unary, LitKind: LitKind.String, Name: op, Raw: EmptyStrRef(), Label: EmptyStrRef(),
+                Left: operand, Right: AST_NONE, ArgStart: 0, ArgCount: 0, AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false,
+                Span: dec_span(d, n.start, n.end),
+            })
+        }
+        return AST_NONE
+    }
+    if nm == "list_expr" {
+        var elems: [64]u32
+        var ec = 0usize
+        for i in 0usize..kc {
+            if kids[i].name == "value_expr" && ec < 64 {
+                let ei = dec_expr(d, a, ds, kids[i], depth + 1)
+                if ei != AST_NONE {
+                    elems[ec] = ei
+                    ec = ec + 1
+                }
+            }
+        }
+        let estart = a.ExprRefCount as u32
+        for i in 0usize..ec {
+            AstPushExprRef(a, elems[i])
+        }
+        return AstAllocExpr(a, AstExpr.{
+            Kind: ExprKind.List, LitKind: LitKind.String, Name: EmptyStrRef(), Raw: EmptyStrRef(), Label: EmptyStrRef(),
+            Left: AST_NONE, Right: AST_NONE, ArgStart: estart, ArgCount: ec as u32, AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false,
+            Span: dec_span(d, n.start, n.end),
+        })
+    }
+    if nm == "record_expr" {
+        var fbuf: [64]AstField
+        var fc = 0usize
+        for i in 0usize..kc {
+            if kids[i].name == "record_entry" && fc < 64 {
+                var rk: [8]CstNode
+                let rkc = collect_kids(d, kids[i].id, kids[i].pre_start, rk[0..8])
+                var fkey = EmptyStrRef()
+                var quoted = false
+                var fval = AST_NONE
+                for j in 0usize..rkc {
+                    if rk[j].name == "string" && fkey.Len == 0 {
+                        fkey = dec_str_raw_token(d, a, ds, rk[j])
+                        quoted = true
+                    } else if (rk[j].name == "identifier" || rk[j].name == "kw_attr") && fkey.Len == 0 {
+                        fkey = AstPutBytes(a, dec_raw(d, rk[j].start, rk[j].end))
+                    } else if rk[j].name == "value_expr" {
+                        fval = dec_expr(d, a, ds, rk[j], depth + 1)
+                    }
+                }
+                fbuf[fc] = AstField.{ Key: fkey, Quoted: quoted, ExprIdx: fval, Span: dec_span(d, kids[i].start, kids[i].end) }
+                fc = fc + 1
+            }
+        }
+        let fstart = a.FieldCount as u32
+        for i in 0usize..fc {
+            AstPushField(a, fbuf[i])
+        }
+        return AstAllocExpr(a, AstExpr.{
+            Kind: ExprKind.Record, LitKind: LitKind.String, Name: EmptyStrRef(), Raw: EmptyStrRef(), Label: EmptyStrRef(),
+            Left: AST_NONE, Right: AST_NONE, ArgStart: 0, ArgCount: 0, AuxStart: fstart, AuxCount: fc as u32, IntVal: 0, BoolVal: false,
+            Span: dec_span(d, n.start, n.end),
+        })
+    }
+    if nm == "call_or_ref" {
+        var name = EmptyStrRef()
+        var has_args = false
+        var arg_start = 0u32
+        var arg_count = 0u32
+        for i in 0usize..kc {
+            if kids[i].name == "qualified_name" && name.Len == 0 {
+                name = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "args_parens" {
+                has_args = true
+                let ar = dec_args_parens(d, a, ds, kids[i], depth + 1)
+                arg_start = ar.start
+                arg_count = ar.count
+            }
+        }
+        if has_args {
+            return AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Call, LitKind: LitKind.String, Name: name, Raw: EmptyStrRef(), Label: EmptyStrRef(),
+                Left: AST_NONE, Right: AST_NONE, ArgStart: arg_start, ArgCount: arg_count, AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false,
+                Span: dec_span(d, n.start, n.end),
+            })
+        }
+        return AstAllocExpr(a, AstExpr.{
+            Kind: ExprKind.Ident, LitKind: LitKind.String, Name: name, Raw: EmptyStrRef(), Label: EmptyStrRef(),
+            Left: AST_NONE, Right: AST_NONE, ArgStart: 0, ArgCount: 0, AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false,
+            Span: dec_span(d, n.start, n.end),
+        })
+    }
+    if nm == "pipe_expr" {
+        var head = AST_NONE
+        var sbuf: [64]AstPipeStep
+        var sc = 0usize
+        for i in 0usize..kc {
+            if kids[i].name == "pipe_atom" && head == AST_NONE {
+                head = dec_pipe_atom(d, a, ds, kids[i], depth + 1)
+            } else if kids[i].name == "pipe_rhs" && sc < 64 {
+                let pr = dec_pipe_rhs(d, a, ds, kids[i], depth + 1)
+                sbuf[sc] = AstPipeStep.{ TargetStart: pr.start, TargetCount: pr.count, Span: dec_span(d, kids[i].start, kids[i].end) }
+                sc = sc + 1
+            }
+        }
+        let sstart = a.PipeStepCount as u32
+        for i in 0usize..sc {
+            AstPushPipeStep(a, sbuf[i])
+        }
+        return AstAllocExpr(a, AstExpr.{
+            Kind: ExprKind.Pipe, LitKind: LitKind.String, Name: EmptyStrRef(), Raw: EmptyStrRef(), Label: EmptyStrRef(),
+            Left: head, Right: AST_NONE, ArgStart: sstart, ArgCount: sc as u32, AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false,
+            Span: dec_span(d, n.start, n.end),
+        })
+    }
+    if nm == "pipe_atom" || nm == "invocation_or_ref" {
+        return dec_pipe_atom(d, a, ds, n, depth + 1)
+    }
+    if nm == "loop_expr" {
+        return dec_loop_expr(d, a, ds, n, depth + 1)
+    }
+    return AST_NONE
+}
+
+func dec_block_body(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> Range {
+    if depth > 64 {
+        return Range.{ start: 0, count: 0 }
+    }
+    var kids: [512]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..512])
+    var ibuf: [512]u32
+    var ic = 0usize
+    for i in 0usize..kc {
+        if kids[i].name == "item" && ic < 512 {
+            let idx = dec_item(d, a, ds, kids[i], depth + 1)
+            if idx != AST_NONE {
+                ibuf[ic] = idx
+                ic = ic + 1
+            }
+        }
+    }
+    let start = a.ItemRefCount as u32
+    for i in 0usize..ic {
+        AstPushItemRef(a, ibuf[i])
+    }
+    return Range.{ start: start, count: ic as u32 }
+}
+
+func dec_item(d: &Decoder, a: &mut AstSlab, ds: &mut diag.DiagSlab, n: CstNode, depth: u32) -> u32 {
+    if depth > 64 {
+        return AST_NONE
+    }
+    var kids: [64]CstNode
+    let kc = collect_kids(d, n.id, n.pre_start, kids[0..64])
+    if n.name == "item" && kc > 0 {
+        return dec_item(d, a, ds, kids[0], depth)
+    }
+    let sp = dec_span(d, n.start, n.end)
+    let nm = n.name
+
+    if nm == "use_decl" {
+        var prov = EmptyStrRef()
+        var alias = EmptyStrRef()
+        for i in 0usize..kc {
+            if kids[i].name == "qualified_name" {
+                prov = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "identifier" {
+                alias = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Use, Name: prov, Alias: alias, TypeIdx: AST_NONE, ExprIdx: AST_NONE,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "target_decl" {
+        var tgt = EmptyStrRef()
+        for i in 0usize..kc {
+            if kids[i].name == "string" {
+                tgt = dec_str_raw_token(d, a, ds, kids[i])
+            } else if kids[i].name == "identifier" {
+                tgt = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Target, Name: tgt, Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: AST_NONE,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "param_decl" {
+        var pname = EmptyStrRef()
+        var ptype = AST_NONE
+        var pdef = AST_NONE
+        for i in 0usize..kc {
+            if kids[i].name == "typed_param" {
+                var tk: [8]CstNode
+                let tkc = collect_kids(d, kids[i].id, kids[i].pre_start, tk[0..8])
+                for j in 0usize..tkc {
+                    if tk[j].name == "identifier" {
+                        pname = AstPutBytes(a, dec_raw(d, tk[j].start, tk[j].end))
+                    } else if tk[j].name == "type_expr" {
+                        ptype = dec_type_expr(d, a, ds, tk[j], depth + 1)
+                    }
+                }
+            } else if kids[i].name == "pipe_or_expr" {
+                pdef = dec_expr(d, a, ds, kids[i], depth + 1)
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Param, Name: pname, Alias: EmptyStrRef(), TypeIdx: ptype, ExprIdx: pdef,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "let_decl" {
+        var lname = EmptyStrRef()
+        var ltype = AST_NONE
+        var lval = AST_NONE
+        for i in 0usize..kc {
+            if kids[i].name == "identifier" && lname.Len == 0 {
+                lname = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "type_expr" {
+                ltype = dec_type_expr(d, a, ds, kids[i], depth + 1)
+            } else if kids[i].name == "pipe_or_expr" {
+                lval = dec_expr(d, a, ds, kids[i], depth + 1)
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Let, Name: lname, Alias: EmptyStrRef(), TypeIdx: ltype, ExprIdx: lval,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "defaults_decl" {
+        var kind = EmptyStrRef()
+        var bstart = 0u32
+        var bcount = 0u32
+        for i in 0usize..kc {
+            if kids[i].name == "string" {
+                kind = dec_str_raw_token(d, a, ds, kids[i])
+            } else if kids[i].name == "identifier" {
+                kind = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "block_body" {
+                let bd = dec_block_body(d, a, ds, kids[i], depth + 1)
+                bstart = bd.start
+                bcount = bd.count
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Defaults, Name: kind, Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: AST_NONE,
+            BodyStart: bstart, BodyCount: bcount, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "template_decl" {
+        var tname = EmptyStrRef()
+        var pstart = 0u32
+        var pcount = 0u32
+        var bstart = 0u32
+        var bcount = 0u32
+        for i in 0usize..kc {
+            if kids[i].name == "identifier" && tname.Len == 0 {
+                tname = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "param_list" {
+                let pl = dec_param_list(d, a, ds, kids[i], depth + 1)
+                pstart = pl.start
+                pcount = pl.count
+            } else if kids[i].name == "block_body" {
+                let bd = dec_block_body(d, a, ds, kids[i], depth + 1)
+                bstart = bd.start
+                bcount = bd.count
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Template, Name: tname, Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: AST_NONE,
+            BodyStart: bstart, BodyCount: bcount, ParamStart: pstart, ParamCount: pcount,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "fn_decl" {
+        var fname = EmptyStrRef()
+        var pstart = 0u32
+        var pcount = 0u32
+        var rtype = AST_NONE
+        var fbody = AST_NONE
+        for i in 0usize..kc {
+            if kids[i].name == "identifier" && fname.Len == 0 {
+                fname = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "param_list" {
+                let pl = dec_param_list(d, a, ds, kids[i], depth + 1)
+                pstart = pl.start
+                pcount = pl.count
+            } else if kids[i].name == "type_expr" {
+                rtype = dec_type_expr(d, a, ds, kids[i], depth + 1)
+            } else if kids[i].name == "pipe_or_expr" {
+                fbody = dec_expr(d, a, ds, kids[i], depth + 1)
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Fn, Name: fname, Alias: EmptyStrRef(), TypeIdx: rtype, ExprIdx: fbody,
+            BodyStart: 0, BodyCount: 0, ParamStart: pstart, ParamCount: pcount,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "for_decl" {
+        var kw = EmptyStrRef()
+        var binding = EmptyStrRef()
+        var coll = AST_NONE
+        var bstart = 0u32
+        var bcount = 0u32
+        for i in 0usize..kc {
+            if (kids[i].name == "for" || kids[i].name == "for_each") && kw.Len == 0 {
+                kw = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "identifier" && binding.Len == 0 {
+                binding = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "value_expr" {
+                coll = dec_expr(d, a, ds, kids[i], depth + 1)
+            } else if kids[i].name == "block_body" {
+                let bd = dec_block_body(d, a, ds, kids[i], depth + 1)
+                bstart = bd.start
+                bcount = bd.count
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.For, Name: kw, Alias: binding, TypeIdx: AST_NONE, ExprIdx: coll,
+            BodyStart: bstart, BodyCount: bcount, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "after_clause" {
+        var dbuf: [64]StrRef
+        var dc = 0usize
+        for i in 0usize..kc {
+            if kids[i].name == "identifier" && dc < 64 {
+                dbuf[dc] = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+                dc = dc + 1
+            }
+        }
+        let dstart = a.StrRefCount as u32
+        for i in 0usize..dc {
+            AstPushStrRef(a, dbuf[i])
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.After, Name: EmptyStrRef(), Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: AST_NONE,
+            BodyStart: dstart, BodyCount: dc as u32, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "retry_clause" {
+        var rcount = 0u32
+        var has_backoff = false
+        var backoff_ns = 0i64
+        var backoff_raw = EmptyStrRef()
+        var fallback = AST_NONE
+        for i in 0usize..kc {
+            if kids[i].name == "integer" {
+                let iv = DecodeIntBytes(dec_raw(d, kids[i].start, kids[i].end))
+                if !iv.ok || iv.val < 0 {
+                    dec_lit_diag(d, ds, dec_span(d, kids[i].start, kids[i].end), "invalid retry count")
+                } else {
+                    rcount = iv.val as u32
+                }
+            } else if kids[i].name == "duration" {
+                has_backoff = true
+                let braw = dec_raw(d, kids[i].start, kids[i].end)
+                backoff_raw = AstPutBytes(a, braw)
+                let uv = units.ParseDuration(str.from_bytes(braw))
+                if uv.Status != units.UnitStatus.OK {
+                    dec_lit_diag(d, ds, dec_span(d, kids[i].start, kids[i].end), "invalid retry backoff")
+                } else {
+                    backoff_ns = uv.Value
+                }
+            } else if kids[i].name == "call_or_ref" {
+                fallback = dec_expr(d, a, ds, kids[i], depth + 1)
+            }
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.Retry, Name: EmptyStrRef(), Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: fallback,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: rcount, HasBackoff: has_backoff, BackoffNs: backoff_ns, BackoffRaw: backoff_raw, Span: sp,
+        })
+    }
+    if nm == "kw_attr_stmt" {
+        var head = EmptyStrRef()
+        var val = AST_NONE
+        for i in 0usize..kc {
+            if kids[i].name == "kw_attr" {
+                head = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "attribute_tail" {
+                var tk: [4]CstNode
+                let tkc = collect_kids(d, kids[i].id, kids[i].pre_start, tk[0..4])
+                for j in 0usize..tkc {
+                    if tk[j].name == "pipe_or_expr" {
+                        val = dec_expr(d, a, ds, tk[j], depth + 1)
+                    }
+                }
+            }
+        }
+        var kind = ItemKind.Attr
+        if AstStrEqLit(a, head, "yield") {
+            kind = ItemKind.Yield
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: kind, Name: head, Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: val,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "ident_or_attr_stmt" {
+        var head = EmptyStrRef()
+        var is_attr = false
+        var attr_val = AST_NONE
+        var tail_node = CstNode.{ id: 0, pre_start: 0, start: 0, end: 0, sym: 0, name: "" }
+        for i in 0usize..kc {
+            if kids[i].name == "qualified_name" {
+                head = AstPutBytes(a, dec_raw(d, kids[i].start, kids[i].end))
+            } else if kids[i].name == "attribute_tail" {
+                is_attr = true
+                var tk: [4]CstNode
+                let tkc = collect_kids(d, kids[i].id, kids[i].pre_start, tk[0..4])
+                for j in 0usize..tkc {
+                    if tk[j].name == "pipe_or_expr" {
+                        attr_val = dec_expr(d, a, ds, tk[j], depth + 1)
+                    }
+                }
+            } else if kids[i].name == "invocation_pipe_tail" {
+                tail_node = kids[i]
+            }
+        }
+        if is_attr {
+            var kind = ItemKind.Attr
+            if AstStrEqLit(a, head, "yield") {
+                kind = ItemKind.Yield
+            }
+            return AstAllocItem(a, AstItem.{
+                Kind: kind, Name: head, Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: attr_val,
+                BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+                RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+            })
+        }
+        // Decode invocation_pipe_tail
+        var label = EmptyStrRef()
+        var has_args = false
+        var arg_start = 0u32
+        var arg_count = 0u32
+        var has_body = false
+        var body_start = 0u32
+        var body_count = 0u32
+        var pbuf: [64]AstPipeStep
+        var pc = 0usize
+        if tail_node.id != 0 {
+            var tk: [64]CstNode
+            let tkc = collect_kids(d, tail_node.id, tail_node.pre_start, tk[0..64])
+            for j in 0usize..tkc {
+                let t = tk[j]
+                if t.name == "string" && label.Len == 0 {
+                    label = dec_str_raw_token(d, a, ds, t)
+                } else if t.name == "args_parens" {
+                    has_args = true
+                    let ar = dec_args_parens(d, a, ds, t, depth + 1)
+                    arg_start = ar.start
+                    arg_count = ar.count
+                } else if t.name == "block_body" {
+                    has_body = true
+                    let bd = dec_block_body(d, a, ds, t, depth + 1)
+                    body_start = bd.start
+                    body_count = bd.count
+                } else if t.name == "pipe_rhs" && pc < 64 {
+                    let pr = dec_pipe_rhs(d, a, ds, t, depth + 1)
+                    pbuf[pc] = AstPipeStep.{ TargetStart: pr.start, TargetCount: pr.count, Span: dec_span(d, t.start, t.end) }
+                    pc = pc + 1
+                }
+            }
+        }
+        var head_expr = AST_NONE
+        if has_body || label.Len > 0 {
+            var body_flag = 0i64
+            if has_body { body_flag = 1i64 }
+            head_expr = AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Block, LitKind: LitKind.String, Name: head, Raw: EmptyStrRef(), Label: label,
+                Left: AST_NONE, Right: AST_NONE, ArgStart: body_start, ArgCount: body_count,
+                AuxStart: arg_start, AuxCount: arg_count, IntVal: body_flag, BoolVal: has_args, Span: sp,
+            })
+        } else if has_args {
+            head_expr = AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Call, LitKind: LitKind.String, Name: head, Raw: EmptyStrRef(), Label: EmptyStrRef(),
+                Left: AST_NONE, Right: AST_NONE, ArgStart: arg_start, ArgCount: arg_count,
+                AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false, Span: sp,
+            })
+        } else {
+            head_expr = AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Ident, LitKind: LitKind.String, Name: head, Raw: EmptyStrRef(), Label: EmptyStrRef(),
+                Left: AST_NONE, Right: AST_NONE, ArgStart: 0, ArgCount: 0,
+                AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false, Span: sp,
+            })
+        }
+        var final_expr = head_expr
+        if pc > 0 {
+            let pstart = a.PipeStepCount as u32
+            for j in 0usize..pc {
+                AstPushPipeStep(a, pbuf[j])
+            }
+            final_expr = AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Pipe, LitKind: LitKind.String, Name: EmptyStrRef(), Raw: EmptyStrRef(), Label: EmptyStrRef(),
+                Left: head_expr, Right: AST_NONE, ArgStart: pstart, ArgCount: pc as u32,
+                AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false, Span: sp,
+            })
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.ExprItem, Name: EmptyStrRef(), Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: final_expr,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    if nm == "loop_stmt" {
+        var lexpr = AST_NONE
+        var pbuf: [64]AstPipeStep
+        var pc = 0usize
+        for i in 0usize..kc {
+            if kids[i].name == "loop_expr" {
+                lexpr = dec_loop_expr(d, a, ds, kids[i], depth + 1)
+            } else if kids[i].name == "pipe_rhs" && pc < 64 {
+                let pr = dec_pipe_rhs(d, a, ds, kids[i], depth + 1)
+                pbuf[pc] = AstPipeStep.{ TargetStart: pr.start, TargetCount: pr.count, Span: dec_span(d, kids[i].start, kids[i].end) }
+                pc = pc + 1
+            }
+        }
+        var final_expr = lexpr
+        if pc > 0 {
+            let pstart = a.PipeStepCount as u32
+            for j in 0usize..pc {
+                AstPushPipeStep(a, pbuf[j])
+            }
+            final_expr = AstAllocExpr(a, AstExpr.{
+                Kind: ExprKind.Pipe, LitKind: LitKind.String, Name: EmptyStrRef(), Raw: EmptyStrRef(), Label: EmptyStrRef(),
+                Left: lexpr, Right: AST_NONE, ArgStart: pstart, ArgCount: pc as u32,
+                AuxStart: 0, AuxCount: 0, IntVal: 0, BoolVal: false, Span: sp,
+            })
+        }
+        return AstAllocItem(a, AstItem.{
+            Kind: ItemKind.ExprItem, Name: EmptyStrRef(), Alias: EmptyStrRef(), TypeIdx: AST_NONE, ExprIdx: final_expr,
+            BodyStart: 0, BodyCount: 0, ParamStart: 0, ParamCount: 0,
+            RetryCount: 0, HasBackoff: false, BackoffNs: 0, BackoffRaw: EmptyStrRef(), Span: sp,
+        })
+    }
+    return AST_NONE
+}
+
+// ParseAndDecode parses orig bytes (masking heredocs into scratch) and decodes into AstSlab.
+var parse_mask_buf: [8388608]u8
+
+func ParseAndDecode(file: str, orig: []u8, a: &mut AstSlab, ds: &mut diag.DiagSlab) -> bool {
+    AstReset(a)
+    a.FilePath = AstPutStr(a, file)
+    if orig.len > parse_mask_buf.len {
+        diag.Add(ds, "EUS1001", diag.Severity.Error, "source exceeds 8 MiB limit", "", file, 0, 0, 1, 1, 1, 1)
+        return false
+    }
+    if HasEmbeddedNul(orig) {
+        diag.Add(ds, "EUS1001", diag.Severity.Error, "embedded NUL byte in source", "", file, 0, 0, 1, 1, 1, 1)
+        return false
+    }
+    if !MaskHeredocsCopy(orig, parse_mask_buf[0..orig.len]) {
+        diag.Add(ds, "EUS1004", diag.Severity.Error, "unterminated heredoc", "", file, 0, 0, 1, 1, 1, 1)
+        return false
+    }
+    let blob = GrammarTables()
+    if !GtsLoaded() {
+        if GtsLoad(blob) != 0 {
+            diag.Add(ds, "EUS1001", diag.Severity.Error, "invalid grammar tables", "", file, 0, 0, 1, 1, 1, 1)
+            return false
+        }
+    }
+    let res = GtsParse(blob, parse_mask_buf[0..orig.len])
+    if !res.ok || res.error_count != 0 {
+        var li: LineIndex
+        BuildLineIndex(orig, &mut li)
+        let off = GtsErrorOffset()
+        let line = ByteToLine(&li, off)
+        let col = ByteToCol(&li, off)
+        diag.Add(ds, "EUS1001", diag.Severity.Error, "invalid syntax or parser capacity exceeded", "", file, off, off, line, col, line, col)
+        return false
+    }
+    var dec = Decoder.{ blob: blob, orig: orig, file: file, depth_diag: false }
+    BuildLineIndex(orig, &mut dec.lines)
+    let root = res.root
+    let root_name = GtsSymName(blob, GtsNodeSym(root))
+    if root_name == "source" {
+        var kids: [1024]CstNode
+        let kc = collect_kids(&dec, root, 0u32, kids[0..1024])
+        var ibuf: [1024]u32
+        var ic = 0usize
+        for i in 0usize..kc {
+            if kids[i].name == "item" && ic < 1024 {
+                let idx = dec_item(&dec, a, ds, kids[i], 0)
+                if idx != AST_NONE {
+                    ibuf[ic] = idx
+                    ic = ic + 1
+                }
+            }
+        }
+        a.RootStart = a.ItemRefCount as u32
+        a.RootCount = ic as u32
+        for i in 0usize..ic {
+            AstPushItemRef(a, ibuf[i])
+        }
+    }
+    return true
+}

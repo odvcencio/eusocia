@@ -1,0 +1,37 @@
+// Effect policy evaluation ported from internal/effects/policy.go.
+pkg compile
+
+import eusocia.ir
+
+struct EffectPolicy {
+    Cache: bool,
+    Retry: bool,
+    RegionRetry: bool,
+}
+
+func PolicyForNode(p: &ir.Program, n: &ir.Node) -> EffectPolicy {
+    var pol = EffectPolicy.{ Cache: true, Retry: true, RegionRetry: true }
+    var idempotent = false
+    for i in 0u32..n.EffectCount {
+        if ir.StrEqLit(p, p.Effects[(n.EffectStart + i) as usize], "idempotent") {
+            idempotent = true
+        }
+    }
+    for i in 0u32..n.EffectCount {
+        let e = ir.GetStr(p, p.Effects[(n.EffectStart + i) as usize])
+        if e == "pure" || e == "execute" {
+            continue
+        } else if e == "idempotent" || e == "clock" || e == "random" ||
+            e == "filesystem.read" || e == "network.read" || e == "external.read" {
+            pol.Cache = false
+        } else if e == "network" || e == "network.write" || e == "filesystem.write" ||
+            e == "external.write" || e == "write" {
+            pol.Cache = false
+            pol.Retry = idempotent
+            pol.RegionRetry = false
+        } else {
+            return EffectPolicy.{ Cache: false, Retry: false, RegionRetry: false }
+        }
+    }
+    return pol
+}

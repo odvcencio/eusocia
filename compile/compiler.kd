@@ -1,0 +1,1179 @@
+// Eusocia static compiler: AST binding, IR graph lowering, cycle & capability checking.
+// Pure compilation: zero /proc:exec, /net, /env, or /fs capabilities.
+pkg compile
+
+import (
+    eusocia.diag
+    eusocia.dialect
+    eusocia.ir
+    eusocia.syntax
+)
+
+struct CompileOptions {
+    AllowSunset: bool,
+    TargetName: str,
+    HasTarget: bool,
+    Caps: ir.Capabilities,
+}
+
+struct SymEntry {
+    Name: ir.StrId,
+    NodeID: ir.StrId,
+    RegionIdx: u32,
+}
+
+struct LetEntry {
+    Name: ir.StrId,
+    ExprIdx: u32,
+}
+
+struct PendingAfter {
+    ToNodeID: ir.StrId,
+    DepName: ir.StrId,
+    ScopePrefix: ir.StrId,
+}
+
+struct Compiler {
+    ast: &syntax.AstSlab,
+    reg: &dialect.Registry,
+    opts: CompileOptions,
+
+    // Track last node ID for pipe chaining & stage ordering.
+    Syms: [2048]SymEntry,
+    SymCount: usize,
+    Lets: [512]LetEntry,
+    LetCount: usize,
+    Afters: [2048]PendingAfter,
+    AfterCount: usize,
+    UsedDialects: [64]ir.StrId,
+    UsedDialectCount: usize,
+    UsedAliases: [64]ir.StrId,
+    UsedAliasCount: usize,
+    RegionSeqCounter: u32,
+    NodeSeqCounter: u32,
+}
+
+var g_dag_offsets: [1025]u64
+var g_dag_targets: [4096]u64
+var g_dag_work: [1024]Visit
+var g_dag_paths: [2048]u64
+var g_edge_u: [4096]u32
+var g_edge_v: [4096]u32
+
+func join_id(p: &mut ir.Program, prefix: ir.StrId, name: []u8) -> ir.StrId {
+    var buf: [512]u8
+    let pb = ir.GetBytes(p, prefix)
+    var pos = 0usize
+    if pb.len > 0 && pb.len + 1 + name.len <= 512 {
+        for i in 0usize..pb.len {
+            buf[pos] = pb[i]
+            pos = pos + 1
+        }
+        buf[pos] = 46u8 // '.'
+        pos = pos + 1
+    }
+    for i in 0usize..name.len {
+        if pos < 512 {
+            buf[pos] = name[i]
+            pos = pos + 1
+        }
+    }
+    return ir.PutBytes(p, buf[0..pos])
+}
+
+func sanitize_segment(raw: []u8, mut out: []mut u8) -> usize {
+    var pos = 0usize
+    var prev_us = false
+    for i in 0usize..raw.len {
+        let c = raw[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        let upper = c >= 65u8 && c <= 90u8
+        if ok && pos < out.len {
+            out[pos] = c
+            pos = pos + 1
+            prev_us = false
+        } else if upper && pos < out.len {
+            out[pos] = c + 32u8
+            pos = pos + 1
+            prev_us = false
+        } else if !prev_us && pos > 0 && pos < out.len {
+            out[pos] = 95u8
+            pos = pos + 1
+            prev_us = true
+        }
+    }
+    while pos > 0 && out[pos - 1] == 95u8 {
+        pos = pos - 1
+    }
+    return pos
+}
+
+func region_kind_for(name: str) -> ir.RegionKind {
+    if name == "stage" { return ir.RegionKind.Stage }
+    if name == "parallel" { return ir.RegionKind.Parallel }
+    if name == "group" { return ir.RegionKind.Group }
+    if name == "matrix" { return ir.RegionKind.Matrix }
+    if name == "scatter" { return ir.RegionKind.Scatter }
+    if name == "race" { return ir.RegionKind.Race }
+    if name == "loop" { return ir.RegionKind.Loop }
+    if name == "pipeline" { return ir.RegionKind.Seq }
+    return ir.RegionKind.Graph
+}
+
+func split_dot(raw: []u8) -> i32 {
+    for i in 0usize..raw.len {
+        if raw[i] == 46u8 {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func ast_to_ir_type(a: &syntax.AstSlab, p: &mut ir.Program, ti: u32) -> u32 {
+    if ti == syntax.AST_NONE || (ti as usize) >= a.TypeCount {
+        return ir.AllocSimpleType(p, ir.TypeKind.String)
+    }
+    let t = a.Types[ti as usize]
+    let nm = syntax.AstGetStr(a, t.Name)
+    let k = ir.ParseTypeKind(nm)
+    var elem = ir.NONE_IDX
+    if t.ArgCount > 0u32 {
+        elem = ast_to_ir_type(a, p, a.TypeRefs[t.ArgStart as usize])
+    }
+    var name_ref = ir.EmptyStr()
+    if k == ir.TypeKind.Nominal {
+        name_ref = ir.PutBytes(p, syntax.AstGetBytes(a, t.Name))
+    }
+    return ir.AllocType(p, ir.TypeEntry.{
+        Kind: k,
+        Name: name_ref,
+        Elem: elem,
+        ErrType: ir.NONE_IDX,
+        FieldStart: 0,
+        FieldCount: 0,
+    })
+}
+
+func ast_to_ir_value(a: &syntax.AstSlab, p: &mut ir.Program, ei: u32) -> u32 {
+    if ei == syntax.AST_NONE || (ei as usize) >= a.ExprCount {
+        return ir.AllocStrValue(p, ir.ValueKind.Null, ir.EmptyStr())
+    }
+    let ex = a.Exprs[ei as usize]
+    if ex.Kind == syntax.ExprKind.Lit {
+        if ex.LitKind == syntax.LitKind.Null {
+            return ir.AllocStrValue(p, ir.ValueKind.Null, ir.EmptyStr())
+        }
+        if ex.LitKind == syntax.LitKind.Bool {
+            return ir.AllocValue(p, ir.ValueEntry.{
+                Kind: ir.ValueKind.Bool, BoolVal: ex.BoolVal, IntVal: 0, BytesVal: 0, DurationNs: 0,
+                MoneyMicros: 0, Currency: ir.EmptyStr(), Text: ir.EmptyStr(), ListStart: 0, ListCount: 0, MapStart: 0, MapCount: 0,
+            })
+        }
+        if ex.LitKind == syntax.LitKind.Int {
+            return ir.AllocValue(p, ir.ValueEntry.{
+                Kind: ir.ValueKind.Int, BoolVal: false, IntVal: ex.IntVal, BytesVal: 0, DurationNs: 0,
+                MoneyMicros: 0, Currency: ir.EmptyStr(), Text: ir.EmptyStr(), ListStart: 0, ListCount: 0, MapStart: 0, MapCount: 0,
+            })
+        }
+        if ex.LitKind == syntax.LitKind.Decimal {
+            return ir.AllocStrValue(p, ir.ValueKind.Decimal, ir.PutBytes(p, syntax.AstGetBytes(a, ex.Raw)))
+        }
+        if ex.LitKind == syntax.LitKind.Duration {
+            return ir.AllocValue(p, ir.ValueEntry.{
+                Kind: ir.ValueKind.Duration, BoolVal: false, IntVal: 0, BytesVal: 0, DurationNs: ex.IntVal,
+                MoneyMicros: 0, Currency: ir.EmptyStr(), Text: ir.EmptyStr(), ListStart: 0, ListCount: 0, MapStart: 0, MapCount: 0,
+            })
+        }
+        if ex.LitKind == syntax.LitKind.ByteSize {
+            return ir.AllocValue(p, ir.ValueEntry.{
+                Kind: ir.ValueKind.Bytes, BoolVal: false, IntVal: 0, BytesVal: ex.IntVal, DurationNs: 0,
+                MoneyMicros: 0, Currency: ir.EmptyStr(), Text: ir.EmptyStr(), ListStart: 0, ListCount: 0, MapStart: 0, MapCount: 0,
+            })
+        }
+        if ex.LitKind == syntax.LitKind.Money {
+            return ir.AllocValue(p, ir.ValueEntry.{
+                Kind: ir.ValueKind.Money, BoolVal: false, IntVal: 0, BytesVal: 0, DurationNs: 0,
+                MoneyMicros: ex.IntVal, Currency: ir.PutStr(p, "USD"), Text: ir.EmptyStr(), ListStart: 0, ListCount: 0, MapStart: 0, MapCount: 0,
+            })
+        }
+        if ex.LitKind == syntax.LitKind.RawCommand {
+            return ir.AllocStrValue(p, ir.ValueKind.Command, ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)))
+        }
+        return ir.AllocStrValue(p, ir.ValueKind.String, ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)))
+    }
+    if ex.Kind == syntax.ExprKind.List {
+        var ids: [64]u32
+        var cnt = 0usize
+        for i in 0u32..ex.ArgCount {
+            if cnt < 64 {
+                ids[cnt] = ast_to_ir_value(a, p, a.ExprRefs[(ex.ArgStart + i) as usize])
+                cnt = cnt + 1
+            }
+        }
+        let start = p.ListValCount as u32
+        for i in 0usize..cnt {
+            ir.PushListVal(p, ids[i])
+        }
+        return ir.AllocValue(p, ir.ValueEntry.{
+            Kind: ir.ValueKind.List, BoolVal: false, IntVal: 0, BytesVal: 0, DurationNs: 0,
+            MoneyMicros: 0, Currency: ir.EmptyStr(), Text: ir.EmptyStr(), ListStart: start, ListCount: cnt as u32, MapStart: 0, MapCount: 0,
+        })
+    }
+    return ir.AllocStrValue(p, ir.ValueKind.String, ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)))
+}
+
+func ast_to_ir_expr(a: &syntax.AstSlab, p: &mut ir.Program, ei: u32, depth: u32) -> u32 {
+    if ei == syntax.AST_NONE || (ei as usize) >= a.ExprCount || depth > 64 {
+        return ir.NONE_IDX
+    }
+    let ex = a.Exprs[ei as usize]
+    let orig = ir.Origin.{
+        File: ir.PutBytes(p, syntax.AstGetBytes(a, a.FilePath)),
+        StartLine: ex.Span.StartLine,
+        StartCol: ex.Span.StartCol,
+        EndLine: ex.Span.EndLine,
+        EndCol: ex.Span.EndCol,
+    }
+    if ex.Kind == syntax.ExprKind.Lit {
+        let vi = ast_to_ir_value(a, p, ei)
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Literal, LitIdx: vi, Ident: ir.EmptyStr(), Op: ir.EmptyStr(),
+            Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.Ident {
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Ident, LitIdx: ir.NONE_IDX, Ident: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)), Op: ir.EmptyStr(),
+            Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.Call {
+        var ids: [64]u32
+        var cnt = 0usize
+        for i in 0u32..ex.ArgCount {
+            if cnt < 64 {
+                let arg = a.Args[(ex.ArgStart + i) as usize]
+                let ae = ast_to_ir_expr(a, p, arg.ExprIdx, depth + 1)
+                if ae != ir.NONE_IDX {
+                    ids[cnt] = ae
+                    cnt = cnt + 1
+                }
+            }
+        }
+        let astart = p.ExprArgCount as u32
+        for i in 0usize..cnt {
+            ir.PushExprArg(p, ids[i])
+        }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Call, LitIdx: ir.NONE_IDX, Ident: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)), Op: ir.EmptyStr(),
+            Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: astart, ArgCount: cnt as u32, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.List {
+        var ids: [64]u32
+        var cnt = 0usize
+        for i in 0u32..ex.ArgCount {
+            if cnt < 64 {
+                let ae = ast_to_ir_expr(a, p, a.ExprRefs[(ex.ArgStart + i) as usize], depth + 1)
+                if ae != ir.NONE_IDX {
+                    ids[cnt] = ae
+                    cnt = cnt + 1
+                }
+            }
+        }
+        let astart = p.ExprArgCount as u32
+        for i in 0usize..cnt {
+            ir.PushExprArg(p, ids[i])
+        }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.List, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ir.EmptyStr(),
+            Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: astart, ArgCount: cnt as u32, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.Record {
+        var keys: [64]ir.StrId
+        var vals: [64]u32
+        var cnt = 0usize
+        for i in 0u32..ex.AuxCount {
+            if cnt < 64 {
+                let f = a.Fields[(ex.AuxStart + i) as usize]
+                let ve = ast_to_ir_expr(a, p, f.ExprIdx, depth + 1)
+                if ve != ir.NONE_IDX {
+                    keys[cnt] = ir.PutBytes(p, syntax.AstGetBytes(a, f.Key))
+                    vals[cnt] = ve
+                    cnt = cnt + 1
+                }
+            }
+        }
+        let rstart = p.MapExprCount as u32
+        for i in 0usize..cnt {
+            ir.PushMapExpr(p, keys[i], vals[i])
+        }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Record, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ir.EmptyStr(),
+            Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: 0, ArgCount: 0, RecStart: rstart, RecCount: cnt as u32, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.Unary {
+        let rhs = ast_to_ir_expr(a, p, ex.Left, depth + 1)
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Unary, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)),
+            Target: rhs, Right: ir.NONE_IDX, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.Binary {
+        let lhs = ast_to_ir_expr(a, p, ex.Left, depth + 1)
+        let rhs = ast_to_ir_expr(a, p, ex.Right, depth + 1)
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Binary, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)),
+            Target: lhs, Right: rhs, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    return ir.AllocExpr(p, ir.ExprEntry.{
+        Kind: ir.ExprKind.Ident, LitIdx: ir.NONE_IDX, Ident: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)), Op: ir.EmptyStr(),
+        Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: orig,
+    })
+}
+
+func resolve_dialect(c: &Compiler, p: &ir.Program, prefix: []u8) -> ir.StrId {
+    if prefix.len == 0 {
+        return ir.EmptyStr()
+    }
+    for i in 0usize..c.UsedAliasCount {
+        let ab = ir.GetBytes(p, c.UsedAliases[i])
+        if ab.len == prefix.len {
+            var eq = true
+            for j in 0usize..ab.len {
+                if ab[j] != prefix[j] { eq = false; break }
+            }
+            if eq {
+                return c.UsedDialects[i]
+            }
+        }
+    }
+    return ir.EmptyStr()
+}
+
+func record_sym(c: &mut Compiler, name: ir.StrId, node_id: ir.StrId, reg_idx: u32) {
+    if c.SymCount < 2048 {
+        c.Syms[c.SymCount] = SymEntry.{ Name: name, NodeID: node_id, RegionIdx: reg_idx }
+        c.SymCount = c.SymCount + 1
+    }
+}
+
+func record_after(c: &mut Compiler, to_id: ir.StrId, dep_name: ir.StrId, prefix: ir.StrId) {
+    if c.AfterCount < 2048 {
+        c.Afters[c.AfterCount] = PendingAfter.{ ToNodeID: to_id, DepName: dep_name, ScopePrefix: prefix }
+        c.AfterCount = c.AfterCount + 1
+    }
+}
+
+func add_edge_to_region(p: &mut ir.Program, reg_idx: u32, from_id: ir.StrId, to_id: ir.StrId, kind: ir.EdgeKind, mut edge_buf: []mut u32, ec: usize) -> usize {
+    if from_id.Len == 0 || to_id.Len == 0 || ir.StrEq(p, from_id, to_id) {
+        return ec
+    }
+    let _ = reg_idx
+    let ei = ir.AllocEdge(p, ir.Edge.{
+        From: ir.Endpoint.{ Node: from_id, Port: ir.EmptyStr() },
+        To: ir.Endpoint.{ Node: to_id, Port: ir.EmptyStr() },
+        Kind: kind,
+        HasGuard: false,
+        GuardIdx: ir.NONE_IDX,
+        Origin: ir.EmptyOrigin(),
+    })
+    if ei != ir.NONE_IDX && ec < edge_buf.len {
+        edge_buf[ec] = ei
+        return ec + 1
+    }
+    return ec
+}
+
+func apply_lifecycle_block(c: &Compiler, p: &mut ir.Program, start: u32, count: u32) {
+    p.Lifecycle.Present = true
+    if p.Lifecycle.Status == ir.LifecycleStatus.Unset {
+        p.Lifecycle.Status = ir.LifecycleStatus.Active
+    }
+    for i in 0u32..count {
+        let it = c.ast.Items[c.ast.ItemRefs[(start + i) as usize] as usize]
+        if it.Kind == syntax.ItemKind.Attr && it.ExprIdx != syntax.AST_NONE {
+            let k = syntax.AstGetStr(c.ast, it.Name)
+            let ex = c.ast.Exprs[it.ExprIdx as usize]
+            let v = syntax.AstGetStr(c.ast, ex.Name)
+            if k == "version" {
+                p.Lifecycle.Version = ir.PutStr(p, v)
+            } else if k == "status" {
+                if v == "active" { p.Lifecycle.Status = ir.LifecycleStatus.Active }
+                else if v == "deprecated" { p.Lifecycle.Status = ir.LifecycleStatus.Deprecated }
+                else if v == "sunset" { p.Lifecycle.Status = ir.LifecycleStatus.Sunset }
+                else { p.Lifecycle.Status = ir.LifecycleStatus.Unset }
+            } else if k == "sunset_after" && ex.LitKind == syntax.LitKind.Duration {
+                p.Lifecycle.HasSunsetAfter = true
+                p.Lifecycle.SunsetAfterNs = ex.IntVal
+            } else if k == "sunset_at" {
+                p.Lifecycle.SunsetAt = ir.PutStr(p, v)
+            } else if k == "replaced_by" {
+                p.Lifecycle.ReplacedBy = ir.PutStr(p, v)
+            } else if k == "reason" {
+                p.Lifecycle.Reason = ir.PutStr(p, v)
+            }
+        } else if it.Kind == syntax.ItemKind.ExprItem && it.ExprIdx != syntax.AST_NONE {
+            let ex = c.ast.Exprs[it.ExprIdx as usize]
+            if ex.Kind == syntax.ExprKind.Block && syntax.AstStrEqLit(c.ast, ex.Name, "retention") {
+                p.Lifecycle.HasRetention = true
+                for j in 0u32..ex.ArgCount {
+                    let rit = c.ast.Items[c.ast.ItemRefs[(ex.ArgStart + j) as usize] as usize]
+                    if rit.Kind == syntax.ItemKind.Attr && rit.ExprIdx != syntax.AST_NONE {
+                        let rk = syntax.AstGetStr(c.ast, rit.Name)
+                        let rex = c.ast.Exprs[rit.ExprIdx as usize]
+                        let rv = syntax.AstGetStr(c.ast, rex.Name)
+                        if rk == "keep_detailed_runs" {
+                            p.Lifecycle.Retention.KeepDetailedRuns = rex.IntVal as i32
+                        } else if rk == "keep_detailed_for" && rex.LitKind == syntax.LitKind.Duration {
+                            p.Lifecycle.Retention.KeepDetailedForNs = rex.IntVal
+                        } else if rk == "rollup_by" {
+                            p.Lifecycle.Retention.RollupBy = ir.PutStr(p, rv)
+                        } else if rk == "archive_source" {
+                            if rv == "hash" { p.Lifecycle.Retention.ArchiveSource = ir.ArchiveSourceMode.Hash }
+                            else if rv == "compressed" { p.Lifecycle.Retention.ArchiveSource = ir.ArchiveSourceMode.Compressed }
+                            else if rv == "full" { p.Lifecycle.Retention.ArchiveSource = ir.ArchiveSourceMode.Full }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+func apply_telemetry_block(c: &Compiler, p: &mut ir.Program, start: u32, count: u32) {
+    p.Telemetry.Present = true
+    for i in 0u32..count {
+        let it = c.ast.Items[c.ast.ItemRefs[(start + i) as usize] as usize]
+        if it.Kind == syntax.ItemKind.Attr && it.ExprIdx != syntax.AST_NONE {
+            let k = syntax.AstGetStr(c.ast, it.Name)
+            let ex = c.ast.Exprs[it.ExprIdx as usize]
+            if k == "capture_environment" {
+                p.Telemetry.CaptureEnvironment = ex.BoolVal
+            } else if k == "capture_step_timings" {
+                p.Telemetry.CaptureStepTimings = ex.BoolVal
+            } else if k == "capture_costs" {
+                p.Telemetry.CaptureCosts = ex.BoolVal
+            } else if k == "slow_step_warn" && ex.LitKind == syntax.LitKind.Duration {
+                p.Telemetry.HasSlowStepWarn = true
+                p.Telemetry.SlowStepWarnNs = ex.IntVal
+            }
+        }
+    }
+}
+
+func lower_block_items(
+    c: &mut Compiler,
+    p: &mut ir.Program,
+    ds: &mut diag.DiagSlab,
+    reg_idx: u32,
+    prefix: ir.StrId,
+    item_start: u32,
+    item_count: u32,
+    mut reg_controls: &mut ir.Controls,
+    depth: u32,
+) -> ir.StrId {
+    if depth > 64 {
+        diag.AddError(ds, "EUS1500", "maximum region nesting depth exceeded")
+        return ir.EmptyStr()
+    }
+    var nodes: [256]u32
+    var node_cnt = 0usize
+    var children: [128]u32
+    var child_cnt = 0usize
+    var edges: [256]u32
+    var edge_cnt = 0usize
+    var attrs: [128]u32
+    var attr_cnt = 0usize
+    var last_node_id = ir.EmptyStr()
+    var last_child_first = ir.EmptyStr()
+
+    let is_seq = p.Regions[reg_idx as usize].Kind == ir.RegionKind.Seq
+
+    for i in 0u32..item_count {
+        let it = c.ast.Items[c.ast.ItemRefs[(item_start + i) as usize] as usize]
+        if it.Kind == syntax.ItemKind.Use {
+            let prov_bytes = syntax.AstGetBytes(c.ast, it.Name)
+            if !dialect.HasDialect(c.reg, prov_bytes) {
+                diag.Add(ds, "EUS1101", diag.Severity.Error, "unknown dialect in use declaration", "", syntax.AstGetStr(c.ast, c.ast.FilePath), it.Span.StartByte, it.Span.EndByte, it.Span.StartLine, it.Span.StartCol, it.Span.EndLine, it.Span.EndCol)
+            }
+            let prov = ir.PutBytes(p, prov_bytes)
+            var alias = prov
+            if it.Alias.Len > 0 {
+                alias = ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Alias))
+            }
+            if c.UsedAliasCount < 64 {
+                c.UsedDialects[c.UsedDialectCount] = prov
+                c.UsedAliases[c.UsedAliasCount] = alias
+                c.UsedDialectCount = c.UsedDialectCount + 1
+                c.UsedAliasCount = c.UsedAliasCount + 1
+            }
+            let _ = ir.AllocDialect(p, prov, ir.PutStr(p, "1"))
+        } else if it.Kind == syntax.ItemKind.Param {
+            let ti = ast_to_ir_type(c.ast, p, it.TypeIdx)
+            let has_def = it.ExprIdx != syntax.AST_NONE
+            var def_idx = ir.NONE_IDX
+            if has_def {
+                def_idx = ast_to_ir_value(c.ast, p, it.ExprIdx)
+            }
+            let _ = ir.AllocParam(p, ir.Parameter.{
+                Name: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Name)),
+                TypeIdx: ti,
+                HasDefault: has_def,
+                DefaultIdx: def_idx,
+                Origin: ir.EmptyOrigin(),
+            })
+        } else if it.Kind == syntax.ItemKind.Let {
+            if c.LetCount < 512 {
+                c.Lets[c.LetCount] = LetEntry.{ Name: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Name)), ExprIdx: it.ExprIdx }
+                c.LetCount = c.LetCount + 1
+            }
+        } else if it.Kind == syntax.ItemKind.Attr {
+            let k = syntax.AstGetStr(c.ast, it.Name)
+            if k == "timeout" && it.ExprIdx != syntax.AST_NONE {
+                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                if ex.LitKind == syntax.LitKind.Duration {
+                    reg_controls.HasTimeout = true
+                    reg_controls.TimeoutNs = ex.IntVal
+                }
+            } else if k == "budget" && it.ExprIdx != syntax.AST_NONE {
+                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                if ex.LitKind == syntax.LitKind.Money {
+                    reg_controls.HasBudget = true
+                    reg_controls.BudgetMicros = ex.IntVal
+                    reg_controls.BudgetCurrency = ir.PutStr(p, "USD")
+                }
+            } else if k == "concurrency" && it.ExprIdx != syntax.AST_NONE {
+                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                if ex.LitKind == syntax.LitKind.Int {
+                    reg_controls.HasConcurrency = true
+                    reg_controls.Concurrency = ex.IntVal as i32
+                }
+            } else if (k == "when" || k == "condition") && it.ExprIdx != syntax.AST_NONE {
+                reg_controls.HasCondition = true
+                reg_controls.ConditionIdx = ast_to_ir_expr(c.ast, p, it.ExprIdx, 0)
+            } else if k == "max" && it.ExprIdx != syntax.AST_NONE {
+                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                if ex.LitKind == syntax.LitKind.Int {
+                    p.Regions[reg_idx as usize].MaxBound = ex.IntVal as i32
+                }
+            } else if it.ExprIdx != syntax.AST_NONE && attr_cnt < 128 {
+                let ae = ast_to_ir_expr(c.ast, p, it.ExprIdx, 0)
+                if ae != ir.NONE_IDX {
+                    let ai = ir.AllocAttr(p, ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Name)), ae)
+                    if ai != ir.NONE_IDX {
+                        attrs[attr_cnt] = ai
+                        attr_cnt = attr_cnt + 1
+                    }
+                }
+            }
+        } else if it.Kind == syntax.ItemKind.For {
+            c.RegionSeqCounter = c.RegionSeqCounter + 1u32
+            let seg = b"for_each"
+            let rid = join_id(p, prefix, seg)
+            let child_idx = ir.AllocRegion(p, ir.Region.{
+                ID: rid, Kind: ir.RegionKind.Matrix, Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Alias)),
+                BindVar: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Alias)),
+                NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0, ReadStart: 0, ReadCount: 0,
+                ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(), ConfigStart: 0, ConfigCount: 0,
+                ExportStart: 0, ExportCount: 0, HasCollection: it.ExprIdx != syntax.AST_NONE,
+                CollectionIdx: ast_to_ir_expr(c.ast, p, it.ExprIdx, 0), MaxBound: 0,
+                HasSeed: false, SeedIdx: ir.NONE_IDX, HasYield: false, YieldIdx: ir.NONE_IDX, HasExitCond: false, ExitCondIdx: ir.NONE_IDX,
+            })
+            if child_idx != ir.NONE_IDX {
+                var cctrl = ir.EmptyControls()
+                let _ = lower_block_items(c, p, ds, child_idx, rid, it.BodyStart, it.BodyCount, &mut cctrl, depth + 1)
+                p.Regions[child_idx as usize].Controls = cctrl
+                if child_cnt < 128 {
+                    children[child_cnt] = child_idx
+                    child_cnt = child_cnt + 1
+                }
+            }
+        } else if it.Kind == syntax.ItemKind.ExprItem && it.ExprIdx != syntax.AST_NONE {
+            let ex = c.ast.Exprs[it.ExprIdx as usize]
+            if ex.Kind == syntax.ExprKind.Pipe {
+                // Lower pipe chain head |> step |> step ...
+                var prev_id = ir.EmptyStr()
+                if ex.Left != syntax.AST_NONE {
+                    prev_id = lower_expr_node(c, p, ds, reg_idx, prefix, ex.Left, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
+                    if is_seq && last_node_id.Len > 0 && prev_id.Len > 0 {
+                        edge_cnt = add_edge_to_region(p, reg_idx, last_node_id, prev_id, ir.EdgeKind.RequiresSuccess, edges[0..256], edge_cnt)
+                    }
+                    last_node_id = prev_id
+                }
+                for si in 0u32..ex.ArgCount {
+                    let ps = c.ast.PipeSteps[(ex.ArgStart + si) as usize]
+                    var next_last = ir.EmptyStr()
+                    for ti in 0u32..ps.TargetCount {
+                        let te = c.ast.ExprRefs[(ps.TargetStart + ti) as usize]
+                        let tid = lower_expr_node(c, p, ds, reg_idx, prefix, te, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
+                        if prev_id.Len > 0 && tid.Len > 0 {
+                            edge_cnt = add_edge_to_region(p, reg_idx, prev_id, tid, ir.EdgeKind.Pipe, edges[0..256], edge_cnt)
+                        }
+                        next_last = tid
+                    }
+                    prev_id = next_last
+                    last_node_id = prev_id
+                }
+            } else {
+                let nid = lower_expr_node(c, p, ds, reg_idx, prefix, it.ExprIdx, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
+                if nid.Len > 0 {
+                    if is_seq && last_node_id.Len > 0 && !ir.StrEq(p, last_node_id, nid) {
+                        edge_cnt = add_edge_to_region(p, reg_idx, last_node_id, nid, ir.EdgeKind.RequiresSuccess, edges[0..256], edge_cnt)
+                    }
+                    if last_child_first.Len == 0 {
+                        last_child_first = nid
+                    }
+                    last_node_id = nid
+                }
+            }
+        }
+    }
+
+    // Flush indirection slices into Program.
+    let ns = p.NodeRefCount as u32
+    for i in 0usize..node_cnt { ir.PushNodeRef(p, nodes[i]) }
+    let cs = p.ChildRefCount as u32
+    for i in 0usize..child_cnt { ir.PushChildRef(p, children[i]) }
+    let es = p.EdgeRefCount as u32
+    for i in 0usize..edge_cnt { ir.PushEdgeRef(p, edges[i]) }
+    let as0 = p.AttrRefCount as u32
+    for i in 0usize..attr_cnt { ir.PushAttrRef(p, attrs[i]) }
+
+    p.Regions[reg_idx as usize].NodeStart = ns
+    p.Regions[reg_idx as usize].NodeCount = node_cnt as u32
+    p.Regions[reg_idx as usize].ChildStart = cs
+    p.Regions[reg_idx as usize].ChildCount = child_cnt as u32
+    p.Regions[reg_idx as usize].EdgeStart = es
+    p.Regions[reg_idx as usize].EdgeCount = edge_cnt as u32
+    p.Regions[reg_idx as usize].ConfigStart = as0
+    p.Regions[reg_idx as usize].ConfigCount = attr_cnt as u32
+
+    let _ = last_child_first
+    return last_node_id
+}
+
+func lower_expr_node(
+    c: &mut Compiler,
+    p: &mut ir.Program,
+    ds: &mut diag.DiagSlab,
+    reg_idx: u32,
+    prefix: ir.StrId,
+    ei: u32,
+    mut nodes: &mut [256]u32,
+    node_cnt: &mut usize,
+    mut children: &mut [128]u32,
+    child_cnt: &mut usize,
+    mut edges: &mut [256]u32,
+    edge_cnt: &mut usize,
+    depth: u32,
+) -> ir.StrId {
+    if ei == syntax.AST_NONE || (ei as usize) >= c.ast.ExprCount || depth > 64 {
+        return ir.EmptyStr()
+    }
+    let ex = c.ast.Exprs[ei as usize]
+    let kind_raw = syntax.AstGetBytes(c.ast, ex.Name)
+    let kind_str = str.from_bytes(kind_raw)
+
+    // Lifecycle / telemetry / cache control blocks.
+    if kind_str == "lifecycle" && ex.Kind == syntax.ExprKind.Block {
+        apply_lifecycle_block(c, p, ex.ArgStart, ex.ArgCount)
+        return ir.EmptyStr()
+    }
+    if kind_str == "telemetry" && ex.Kind == syntax.ExprKind.Block {
+        apply_telemetry_block(c, p, ex.ArgStart, ex.ArgCount)
+        return ir.EmptyStr()
+    }
+    if kind_str == "cache" && ex.Kind == syntax.ExprKind.Block {
+        return ir.EmptyStr()
+    }
+
+    // Region kinds.
+    if ex.Kind == syntax.ExprKind.Block && dialect.IsCoreRegionKind(kind_str) {
+        var seg_buf: [128]u8
+        var seg_len = 0usize
+        if ex.Label.Len > 0 {
+            seg_len = sanitize_segment(syntax.AstGetBytes(c.ast, ex.Label), seg_buf[0..128])
+        } else {
+            seg_len = sanitize_segment(kind_raw, seg_buf[0..128])
+        }
+        let rid = join_id(p, prefix, seg_buf[0..seg_len])
+        if p.Metadata.Name.Len == 0 && ex.Label.Len > 0 {
+            p.Metadata.Name = ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label))
+        }
+        let rkind = region_kind_for(kind_str)
+        let child_idx = ir.AllocRegion(p, ir.Region.{
+            ID: rid, Kind: rkind, Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)),
+            BindVar: ir.EmptyStr(), NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0,
+            ReadStart: 0, ReadCount: 0, ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(),
+            ConfigStart: 0, ConfigCount: 0, ExportStart: 0, ExportCount: 0,
+            HasCollection: false, CollectionIdx: ir.NONE_IDX, MaxBound: 0,
+            HasSeed: false, SeedIdx: ir.NONE_IDX, HasYield: false, YieldIdx: ir.NONE_IDX,
+            HasExitCond: false, ExitCondIdx: ir.NONE_IDX,
+        })
+        if child_idx != ir.NONE_IDX {
+            var rctrl = ir.EmptyControls()
+            // Apply block args (e.g. scatter(max = 8), loop(max = 5)).
+            for ai in 0u32..ex.AuxCount {
+                let arg = c.ast.Args[(ex.AuxStart + ai) as usize]
+                if arg.Name.Len > 0 && syntax.AstStrEqLit(c.ast, arg.Name, "max") && arg.ExprIdx != syntax.AST_NONE {
+                    p.Regions[child_idx as usize].MaxBound = c.ast.Exprs[arg.ExprIdx as usize].IntVal as i32
+                }
+            }
+            if ex.Kind == syntax.ExprKind.Loop && ex.Right != syntax.AST_NONE {
+                p.Regions[child_idx as usize].HasExitCond = true
+                p.Regions[child_idx as usize].ExitCondIdx = ast_to_ir_expr(c.ast, p, ex.Right, 0)
+            }
+            let _ = lower_block_items(c, p, ds, child_idx, rid, ex.ArgStart, ex.ArgCount, &mut rctrl, depth + 1)
+            p.Regions[child_idx as usize].Controls = rctrl
+            if *child_cnt < 128 {
+                children[*child_cnt] = child_idx
+                *child_cnt = *child_cnt + 1
+            }
+            if ex.Label.Len > 0 {
+                record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)), rid, child_idx)
+            }
+        }
+        return rid
+    }
+    if ex.Kind == syntax.ExprKind.Loop {
+        var seg_buf: [128]u8
+        var seg_len = 0usize
+        if ex.Label.Len > 0 {
+            seg_len = sanitize_segment(syntax.AstGetBytes(c.ast, ex.Label), seg_buf[0..128])
+        } else {
+            seg_len = sanitize_segment(b"loop", seg_buf[0..128])
+        }
+        let rid = join_id(p, prefix, seg_buf[0..seg_len])
+        let child_idx = ir.AllocRegion(p, ir.Region.{
+            ID: rid, Kind: ir.RegionKind.Loop, Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)),
+            BindVar: ir.EmptyStr(), NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0,
+            ReadStart: 0, ReadCount: 0, ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(),
+            ConfigStart: 0, ConfigCount: 0, ExportStart: 0, ExportCount: 0,
+            HasCollection: false, CollectionIdx: ir.NONE_IDX, MaxBound: 0,
+            HasSeed: false, SeedIdx: ir.NONE_IDX, HasYield: false, YieldIdx: ir.NONE_IDX,
+            HasExitCond: ex.Right != syntax.AST_NONE, ExitCondIdx: ast_to_ir_expr(c.ast, p, ex.Right, 0),
+        })
+        if child_idx != ir.NONE_IDX {
+            var rctrl = ir.EmptyControls()
+            for ai in 0u32..ex.AuxCount {
+                let arg = c.ast.Args[(ex.AuxStart + ai) as usize]
+                if arg.Name.Len > 0 && syntax.AstStrEqLit(c.ast, arg.Name, "max") && arg.ExprIdx != syntax.AST_NONE {
+                    let mex = c.ast.Exprs[arg.ExprIdx as usize]
+                    var mval = mex.IntVal as i32
+                    if mex.Kind == syntax.ExprKind.Ident {
+                        let mname = syntax.AstGetBytes(c.ast, mex.Name)
+                        for pi in 0usize..p.ParamCount {
+                            let pb = ir.GetBytes(p, p.Params[pi].Name)
+                            if pb.len == mname.len {
+                                var eq = true
+                                for k in 0usize..pb.len { if pb[k] != mname[k] { eq = false; break } }
+                                if eq && p.Params[pi].HasDefault && p.Params[pi].DefaultIdx != ir.NONE_IDX {
+                                    mval = p.Values[p.Params[pi].DefaultIdx as usize].IntVal as i32
+                                }
+                            }
+                        }
+                    }
+                    p.Regions[child_idx as usize].MaxBound = mval
+                }
+            }
+            let _ = lower_block_items(c, p, ds, child_idx, rid, ex.ArgStart, ex.ArgCount, &mut rctrl, depth + 1)
+            p.Regions[child_idx as usize].Controls = rctrl
+            if *child_cnt < 128 {
+                children[*child_cnt] = child_idx
+                *child_cnt = *child_cnt + 1
+            }
+            if ex.Label.Len > 0 {
+                record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)), rid, child_idx)
+            }
+        }
+        return rid
+    }
+
+    // Resolve dialect & kind name for a node.
+    var dial_ref = ir.PutStr(p, "core")
+    var name_ref = ir.PutBytes(p, kind_raw)
+    let dot = split_dot(kind_raw)
+    if dot > 0 {
+        let pfx = kind_raw[0..dot as usize]
+        let rest = kind_raw[(dot + 1) as usize..kind_raw.len]
+        let resolved = resolve_dialect(c, p, pfx)
+        if resolved.Len > 0 {
+            dial_ref = resolved
+        } else {
+            dial_ref = ir.PutBytes(p, pfx)
+        }
+        name_ref = ir.PutBytes(p, rest)
+    }
+
+    var seg_buf: [128]u8
+    var seg_len = 0usize
+    if ex.Label.Len > 0 {
+        seg_len = sanitize_segment(syntax.AstGetBytes(c.ast, ex.Label), seg_buf[0..128])
+    } else {
+        c.NodeSeqCounter = c.NodeSeqCounter + 1u32
+        seg_len = sanitize_segment(kind_raw, seg_buf[0..128])
+    }
+    let nid = join_id(p, prefix, seg_buf[0..seg_len])
+
+    var ctrl = ir.EmptyControls()
+    let cfg_start = p.AttrCount as u32
+    var cfg_count = 0u32
+    var after_deps: [32]ir.StrId
+    var after_cnt = 0usize
+
+    if ex.Kind == syntax.ExprKind.Block && ex.IntVal != 0 {
+        for bi in 0u32..ex.ArgCount {
+            let bit = c.ast.Items[c.ast.ItemRefs[(ex.ArgStart + bi) as usize] as usize]
+            if bit.Kind == syntax.ItemKind.After {
+                for di in 0u32..bit.BodyCount {
+                    if after_cnt < 32 {
+                        after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(c.ast, c.ast.StrRefs[(bit.BodyStart + di) as usize]))
+                        after_cnt = after_cnt + 1
+                    }
+                }
+            } else if bit.Kind == syntax.ItemKind.Retry {
+                ctrl.HasRetry = true
+                ctrl.RetryAdditional = bit.RetryCount
+                if bit.HasBackoff {
+                    ctrl.RetryBackoffNs = bit.BackoffNs
+                }
+                if bit.ExprIdx != syntax.AST_NONE {
+                    ctrl.HasFallback = true
+                    let fex = c.ast.Exprs[bit.ExprIdx as usize]
+                    ctrl.FallbackDialect = ir.PutStr(p, "core")
+                    ctrl.FallbackName = ir.PutBytes(p, syntax.AstGetBytes(c.ast, fex.Name))
+                }
+            } else if bit.Kind == syntax.ItemKind.Attr && bit.ExprIdx != syntax.AST_NONE {
+                let ak = syntax.AstGetStr(c.ast, bit.Name)
+                let aex = c.ast.Exprs[bit.ExprIdx as usize]
+                if ak == "timeout" && aex.LitKind == syntax.LitKind.Duration {
+                    ctrl.HasTimeout = true
+                    ctrl.TimeoutNs = aex.IntVal
+                } else if ak == "budget" && aex.LitKind == syntax.LitKind.Money {
+                    ctrl.HasBudget = true
+                    ctrl.BudgetMicros = aex.IntVal
+                    ctrl.BudgetCurrency = ir.PutStr(p, "USD")
+                } else if ak == "when" || ak == "condition" {
+                    ctrl.HasCondition = true
+                    ctrl.ConditionIdx = ast_to_ir_expr(c.ast, p, bit.ExprIdx, 0)
+                } else if ak == "after" {
+                    if aex.Kind == syntax.ExprKind.List {
+                        for li in 0u32..aex.ArgCount {
+                            let lex = c.ast.Exprs[c.ast.ExprRefs[(aex.ArgStart + li) as usize] as usize]
+                            if after_cnt < 32 {
+                                after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(c.ast, lex.Name))
+                                after_cnt = after_cnt + 1
+                            }
+                        }
+                    } else if after_cnt < 32 {
+                        after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(c.ast, aex.Name))
+                        after_cnt = after_cnt + 1
+                    }
+                }
+                let ie = ast_to_ir_expr(c.ast, p, bit.ExprIdx, 0)
+                if ie != ir.NONE_IDX {
+                    let _ = ir.AllocAttr(p, ir.PutBytes(p, syntax.AstGetBytes(c.ast, bit.Name)), ie)
+                    cfg_count = cfg_count + 1u32
+                }
+            }
+        }
+    }
+
+    let eff_start = p.EffectCount as u32
+    let eff_name = dialect.CoreDefaultEffect(ir.GetStr(p, name_ref))
+    let _ = ir.AllocEffect(p, ir.PutStr(p, eff_name))
+
+    let orig = ir.Origin.{
+        File: ir.PutBytes(p, syntax.AstGetBytes(c.ast, c.ast.FilePath)),
+        StartLine: ex.Span.StartLine,
+        StartCol: ex.Span.StartCol,
+        EndLine: ex.Span.EndLine,
+        EndCol: ex.Span.EndCol,
+    }
+    let ni = ir.AllocNode(p, ir.Node.{
+        ID: nid,
+        KindDialect: dial_ref,
+        KindName: name_ref,
+        KindVersion: ir.PutStr(p, "1"),
+        Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)),
+        RegionID: p.Regions[reg_idx as usize].ID,
+        InputStart: 0, InputCount: 0,
+        OutputStart: 0, OutputCount: 0,
+        ConfigStart: cfg_start, ConfigCount: cfg_count,
+        Controls: ctrl,
+        ClaimStart: 0, ClaimCount: 0,
+        EffectStart: eff_start, EffectCount: 1,
+        Origin: orig,
+        SchemaDigest: ir.EmptyStr(),
+    })
+    if ni != ir.NONE_IDX && *node_cnt < 256 {
+        nodes[*node_cnt] = ni
+        *node_cnt = *node_cnt + 1
+    }
+    if ex.Label.Len > 0 {
+        record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)), nid, reg_idx)
+    }
+    for di in 0usize..after_cnt {
+        record_after(c, nid, after_deps[di], prefix)
+    }
+    let _ = edges
+    let _ = edge_cnt
+    return nid
+}
+
+func resolve_afters(c: &Compiler, p: &mut ir.Program, ds: &mut diag.DiagSlab) {
+    let root = p.RootRegion
+    if root == ir.NONE_IDX { return }
+    var extra_edges: [512]u32
+    var extra_cnt = 0usize
+    for i in 0usize..c.AfterCount {
+        let pa = c.Afters[i]
+        var found = ir.EmptyStr()
+        // Prefer exact label match in scope, then any unique label match.
+        for si in 0usize..c.SymCount {
+            if ir.StrEq(p, c.Syms[si].Name, pa.DepName) {
+                found = c.Syms[si].NodeID
+                break
+            }
+        }
+        if found.Len == 0 {
+            let candidate = join_id(p, pa.ScopePrefix, ir.GetBytes(p, pa.DepName))
+            let idx = ir.FindNodeByID(p, ir.GetBytes(p, candidate))
+            if idx != ir.NONE_IDX {
+                found = p.Nodes[idx as usize].ID
+            }
+        }
+        if found.Len == 0 {
+            diag.AddError(ds, "EUS1201", "unresolved after dependency")
+            continue
+        }
+        if !ir.StrEq(p, found, pa.ToNodeID) && extra_cnt < 512 {
+            let ei = ir.AllocEdge(p, ir.Edge.{
+                From: ir.Endpoint.{ Node: found, Port: ir.EmptyStr() },
+                To: ir.Endpoint.{ Node: pa.ToNodeID, Port: ir.EmptyStr() },
+                Kind: ir.EdgeKind.RequiresSuccess,
+                HasGuard: false, GuardIdx: ir.NONE_IDX, Origin: ir.EmptyOrigin(),
+            })
+            if ei != ir.NONE_IDX {
+                extra_edges[extra_cnt] = ei
+                extra_cnt = extra_cnt + 1
+            }
+        }
+    }
+    if extra_cnt > 0 {
+        let old_start = p.Regions[root as usize].EdgeStart
+        let old_count = p.Regions[root as usize].EdgeCount
+        let new_start = p.EdgeRefCount as u32
+        for j in 0u32..old_count {
+            ir.PushEdgeRef(p, p.EdgeRefs[(old_start + j) as usize])
+        }
+        for j in 0usize..extra_cnt {
+            ir.PushEdgeRef(p, extra_edges[j])
+        }
+        p.Regions[root as usize].EdgeStart = new_start
+        p.Regions[root as usize].EdgeCount = old_count + (extra_cnt as u32)
+    }
+}
+
+func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, ds: &mut diag.DiagSlab) {
+    // Lifecycle checks (EUS1701/1702/1703).
+    if p.Lifecycle.Present {
+        if p.Lifecycle.Status == ir.LifecycleStatus.Unset {
+            diag.AddError(ds, "EUS1703", "invalid lifecycle status")
+        } else if p.Lifecycle.Status == ir.LifecycleStatus.Deprecated {
+            diag.AddWarn(ds, "EUS1701", "lifecycle is deprecated")
+        } else if p.Lifecycle.Status == ir.LifecycleStatus.Sunset && !opts.AllowSunset {
+            diag.Add(ds, "EUS1702", diag.Severity.Error, "lifecycle status is \"sunset\"", "Pass --allow-sunset to inspect or archive a sunset configuration", "", 0, 0, 0, 0, 0, 0)
+        }
+    }
+
+    // Check unknown dialects, unknown core attributes, and duplicate node IDs.
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        let rkn = ir.RegionKindName(r.Kind)
+        var core_rkn = rkn
+        if rkn == "seq" { core_rkn = "pipeline" }
+        if r.Kind != ir.RegionKind.Graph {
+            for ai in 0u32..r.ConfigCount {
+                let a = p.Attrs[p.AttrRefs[(r.ConfigStart + ai) as usize] as usize]
+                if !dialect.IsAllowedCoreAttr(core_rkn, ir.GetStr(p, a.Name)) {
+                    diag.AddError(ds, "EUS1103", "unknown attribute for core region")
+                }
+            }
+        } else if r.Label.Len > 0 {
+            for ai in 0u32..r.ConfigCount {
+                let a = p.Attrs[p.AttrRefs[(r.ConfigStart + ai) as usize] as usize]
+                if !dialect.IsAllowedCoreAttr("swarm", ir.GetStr(p, a.Name)) {
+                    diag.AddError(ds, "EUS1103", "unknown attribute for swarm")
+                }
+            }
+        }
+    }
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        let dial = ir.GetBytes(p, n.KindDialect)
+        if dial.len > 0 && !dialect.HasDialect(reg, dial) {
+            diag.AddError(ds, "EUS1101", "unknown dialect")
+        }
+        if ir.StrEqLit(p, n.KindDialect, "core") {
+            let kn = ir.GetStr(p, n.KindName)
+            if !dialect.IsCoreKind(kn) && kn != "run" && kn != "task" && kn != "step" && kn != "job" {
+                diag.AddError(ds, "EUS1102", "unknown kind in core dialect")
+            } else if dialect.IsCoreKind(kn) {
+                for ai in 0u32..n.ConfigCount {
+                    let a = p.Attrs[(n.ConfigStart + ai) as usize]
+                    if !dialect.IsAllowedCoreAttr(kn, ir.GetStr(p, a.Name)) {
+                        diag.AddError(ds, "EUS1103", "unknown attribute for core kind")
+                    }
+                }
+            }
+        }
+        for j in (i + 1)..p.NodeCount {
+            if ir.StrEq(p, n.ID, p.Nodes[j].ID) {
+                diag.AddError(ds, "EUS1202", "duplicate node ID")
+            }
+        }
+        if n.Controls.HasTimeout && n.Controls.TimeoutNs < 0 {
+            diag.AddError(ds, "EUS1302", "negative timeout")
+        }
+        if n.Controls.HasBudget && n.Controls.BudgetMicros < 0 {
+            diag.AddError(ds, "EUS1303", "negative budget")
+        }
+        // Target capability negotiation for control nodes (EUS4201).
+        if opts.HasTarget {
+            let kn = ir.GetStr(p, n.KindName)
+            if (kn == "approve" || kn == "pause") && !opts.Caps.Approval && opts.TargetName != "slurm" {
+                diag.AddError(ds, "EUS4201", "target does not support approve/pause node")
+            }
+            if kn == "subscribe" && opts.TargetName == "slurm" {
+                diag.AddError(ds, "EUS4201", "target slurm does not support subscribe node")
+            }
+            if kn == "subscribe" && opts.TargetName == "ax" {
+                diag.AddError(ds, "EUS4201", "target ax does not support subscribe node")
+            }
+            if n.Controls.HasRetry && n.Controls.RetryBackoffNs > 0 && !opts.Caps.Backoff && opts.TargetName != "slurm" {
+                diag.AddError(ds, "EUS4201", "target does not support retry backoff")
+            }
+        }
+    }
+
+    // Region checks (bounded scatter/loop + target capability negotiation).
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if (r.Kind == ir.RegionKind.Scatter || r.Kind == ir.RegionKind.Loop) && r.MaxBound <= 0 {
+            diag.AddError(ds, "EUS1401", "scatter and loop regions require positive max bound")
+        }
+        if opts.HasTarget {
+            if r.Kind == ir.RegionKind.Scatter && !opts.Caps.BoundedScatter {
+                diag.AddError(ds, "EUS4201", "target does not support scatter region")
+            }
+            if r.Kind == ir.RegionKind.Race && !opts.Caps.Race {
+                diag.AddError(ds, "EUS4201", "target does not support race region")
+            }
+            if r.Kind == ir.RegionKind.Loop && !opts.Caps.BoundedLoop {
+                diag.AddError(ds, "EUS4201", "target does not support loop region")
+            }
+        }
+    }
+
+    // Cycle check via Tarjan SCC (CycleWitnesses).
+    let n = p.NodeCount
+    if n > 0 && p.EdgeCount > 0 {
+        var ec = 0usize
+        var counts: [1024]u64
+        for i in 0usize..n { counts[i] = 0u64 }
+        for ei in 0usize..p.EdgeCount {
+            let e = p.Edges[ei]
+            if e.Kind == ir.EdgeKind.Mention { continue }
+            let fi = ir.FindNodeByID(p, ir.GetBytes(p, e.From.Node))
+            let ti = ir.FindNodeByID(p, ir.GetBytes(p, e.To.Node))
+            if fi != ir.NONE_IDX && ti != ir.NONE_IDX {
+                g_edge_u[ec] = fi
+                g_edge_v[ec] = ti
+                counts[fi as usize] = counts[fi as usize] + 1u64
+                ec = ec + 1
+            }
+        }
+        g_dag_offsets[0] = 0u64
+        for i in 0usize..n {
+            g_dag_offsets[i + 1] = g_dag_offsets[i] + counts[i]
+        }
+        var cursor: [1024]u64
+        for i in 0usize..n { cursor[i] = g_dag_offsets[i] }
+        for i in 0usize..ec {
+            let u = g_edge_u[i] as usize
+            let v = g_edge_v[i] as u64
+            g_dag_targets[cursor[u] as usize] = v
+            cursor[u] = cursor[u] + 1u64
+        }
+        // Sort targets within each row for CycleWitnesses precondition.
+        for i in 0usize..n {
+            let s = g_dag_offsets[i] as usize
+            let e = g_dag_offsets[i + 1] as usize
+            for a in s..e {
+                var b = a + 1
+                while b < e {
+                    if g_dag_targets[b] < g_dag_targets[a] {
+                        let tmp = g_dag_targets[a]
+                        g_dag_targets[a] = g_dag_targets[b]
+                        g_dag_targets[b] = tmp
+                    }
+                    b = b + 1
+                }
+            }
+        }
+        let used = CycleWitnesses(g_dag_offsets[0..n + 1], g_dag_targets[0..ec], g_dag_work[0..n], g_dag_paths[0..n * 2])
+        if used > 0 {
+            diag.AddError(ds, "EUS1203", "dependency cycle detected in workflow graph")
+        }
+    }
+}
+
+// CompileSource parses, decodes, lowers, and validates Eusocia source bytes into ir.Program.
+func CompileSource(file: str, src: []u8, a: &mut syntax.AstSlab, p: &mut ir.Program, reg: &dialect.Registry, opts: CompileOptions, ds: &mut diag.DiagSlab) -> bool {
+    ir.Reset(p)
+    diag.Reset(ds)
+    if !syntax.ParseAndDecode(file, src, a, ds) {
+        return false
+    }
+    var dig: [64]u8
+    let dn = ir.Sha256Hex(src, dig[0..64])
+    p.Metadata.SourceDigest = ir.PutBytes(p, dig[0..dn])
+
+    let root = ir.AllocRegion(p, ir.Region.{
+        ID: ir.PutStr(p, "root"), Kind: ir.RegionKind.Graph, Label: ir.EmptyStr(),
+        BindVar: ir.EmptyStr(), NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0,
+        ReadStart: 0, ReadCount: 0, ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(),
+        ConfigStart: 0, ConfigCount: 0, ExportStart: 0, ExportCount: 0,
+        HasCollection: false, CollectionIdx: ir.NONE_IDX, MaxBound: 0,
+        HasSeed: false, SeedIdx: ir.NONE_IDX, HasYield: false, YieldIdx: ir.NONE_IDX,
+        HasExitCond: false, ExitCondIdx: ir.NONE_IDX,
+    })
+    p.RootRegion = root
+
+    var comp = Compiler.{
+        ast: a,
+        reg: reg,
+        opts: opts,
+        SymCount: 0,
+        LetCount: 0,
+        AfterCount: 0,
+        UsedDialectCount: 0,
+        UsedAliasCount: 0,
+        RegionSeqCounter: 0,
+        NodeSeqCounter: 0,
+    }
+    var rctrl = ir.EmptyControls()
+    let _ = lower_block_items(&mut comp, p, ds, root, ir.PutStr(p, "root"), a.RootStart, a.RootCount, &mut rctrl, 0)
+    p.Regions[root as usize].Controls = rctrl
+    resolve_afters(&comp, p, ds)
+    if p.Metadata.Name.Len == 0 {
+        p.Metadata.Name = ir.PutStr(p, "workflow")
+    }
+    validate_ir(p, reg, opts, ds)
+    return !diag.HasErrors(ds)
+}

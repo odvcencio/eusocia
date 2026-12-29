@@ -1,0 +1,144 @@
+// CSV manifest loader, order-preserving group_by, and batches() for partitions.eus.
+pkg dataset
+
+const (
+    MAX_ROWS: usize = 1024
+    MAX_COLS: usize = 32
+    MAX_GROUPS: usize = 128
+    CSV_POOL: usize = 262144
+)
+
+struct SpanRef {
+    Off: u32,
+    Len: u32,
+}
+
+struct Table {
+    Pool: [262144]u8,
+    PoolUsed: usize,
+    Headers: [32]SpanRef,
+    ColCount: usize,
+    Cells: [4096]SpanRef, // flattened row * ColCount + col (up to 128 rows * 32 cols or dynamic stride)
+    RowCount: usize,
+}
+
+struct Group {
+    Key: SpanRef,
+    RowIndices: [256]usize,
+    Count: usize,
+}
+
+func put_bytes(t: &mut Table, data: []u8) -> SpanRef {
+    if data.len == 0 || t.PoolUsed + data.len > CSV_POOL {
+        return SpanRef.{ Off: 0, Len: 0 }
+    }
+    let off = t.PoolUsed
+    for i in 0usize..data.len {
+        t.Pool[off + i] = data[i]
+    }
+    t.PoolUsed = off + data.len
+    return SpanRef.{ Off: off as u32, Len: data.len as u32 }
+}
+
+func GetBytes(t: &Table, s: SpanRef) -> []u8 {
+    let off = s.Off as usize
+    let n = s.Len as usize
+    if n == 0 || off + n > t.PoolUsed { return b"" }
+    return t.Pool[off..off + n]
+}
+
+func bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func ParseCSV(data: []u8, t: &mut Table) -> bool {
+    t.PoolUsed = 0
+    t.ColCount = 0
+    t.RowCount = 0
+    var pos = 0usize
+    var is_header = true
+    while pos < data.len {
+        // Parse one line.
+        var col = 0usize
+        while pos <= data.len {
+            let start = pos
+            while pos < data.len && data[pos] != 44u8 && data[pos] != 10u8 && data[pos] != 13u8 {
+                pos = pos + 1
+            }
+            var end = pos
+            if end > start && data[start] == 34u8 && data[end - 1] == 34u8 && end - start >= 2 {
+                let _ = start
+            }
+            let sr = put_bytes(t, data[start..end])
+            if is_header {
+                if col < MAX_COLS {
+                    t.Headers[col] = sr
+                    col = col + 1
+                }
+            } else if col < t.ColCount && t.RowCount * t.ColCount + col < 4096 {
+                t.Cells[t.RowCount * t.ColCount + col] = sr
+                col = col + 1
+            }
+            if pos < data.len && data[pos] == 44u8 {
+                pos = pos + 1
+                continue
+            }
+            break
+        }
+        while pos < data.len && (data[pos] == 13u8 || data[pos] == 10u8) {
+            pos = pos + 1
+        }
+        if is_header {
+            if col == 0 { return false }
+            t.ColCount = col
+            is_header = false
+        } else if col > 0 {
+            t.RowCount = t.RowCount + 1
+        }
+    }
+    return !is_header
+}
+
+func FindColumn(t: &Table, name: []u8) -> i32 {
+    for c in 0usize..t.ColCount {
+        if bytes_eq(GetBytes(t, t.Headers[c]), name) {
+            return c as i32
+        }
+    }
+    return -1
+}
+
+// GroupBy preserves first-seen key order for column col_name.
+func GroupBy(t: &Table, col_name: []u8, mut groups: []mut Group) -> i32 {
+    let col = FindColumn(t, col_name)
+    if col < 0 { return -1 }
+    var gcount = 0usize
+    for r in 0usize..t.RowCount {
+        let cell = t.Cells[r * t.ColCount + (col as usize)]
+        let cbytes = GetBytes(t, cell)
+        var found: i32 = -1
+        for gi in 0usize..gcount {
+            if bytes_eq(GetBytes(t, groups[gi].Key), cbytes) {
+                found = gi as i32
+                break
+            }
+        }
+        if found < 0 {
+            if gcount >= groups.len { return -1 }
+            found = gcount as i32
+            groups[gcount].Key = cell
+            groups[gcount].Count = 0
+            gcount = gcount + 1
+        }
+        let f = found as usize
+        if groups[f].Count < 256 {
+            groups[f].RowIndices[groups[f].Count] = r
+            groups[f].Count = groups[f].Count + 1
+        }
+    }
+    return gcount as i32
+}

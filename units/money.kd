@@ -1,0 +1,273 @@
+// Decimal digits after the optional sign and currency marker. Source literals
+// require a whole part and at least one digit after a decimal point.
+pkg units
+
+enum Syntax : u8 {
+    Amount = 0,
+    Literal = 1,
+}
+
+enum Status : u8 {
+    OK = 0,
+    MissingDigits = 1,
+    MissingFraction = 2,
+    MultiplePoints = 3,
+    InvalidCharacter = 4,
+    ExcessPrecision = 5,
+    IntegerOverflow = 6,
+    OutOfRange = 7,
+}
+
+struct Parsed {
+    Micros: i64,
+    Status: Status,
+    Offset: usize,
+}
+
+func invalid(status: Status, offset: usize) -> Parsed {
+    return Parsed.{ Micros: 0, Status: status, Offset: offset }
+}
+
+// Offset locates the offending byte or the end of an oversized integer.
+// Both signs have the same magnitude limit. Reject excess precision even
+// when the extra digits are zero.
+@assert_fact(allocates == none)
+func ParseMicros(amount: str, negative: bool, syntax: Syntax) -> Parsed {
+    let literal = syntax == Syntax.Literal
+    let limit = 9223372036854775807u64
+    var whole = 0u64
+    var overflow = false
+    var i = 0usize
+    while i < amount.len {
+        let c = amount[i]
+        if c < 48 || c > 57 {
+            break
+        }
+        let digit = (c - 48) as u64
+        if whole > (limit - digit) / 10 {
+            if literal {
+                return invalid(Status.IntegerOverflow, i)
+            }
+            overflow = true
+        } else {
+            whole = whole * 10 + digit
+        }
+        i = i + 1
+    }
+    let digits = i
+    if literal && digits == 0 {
+        return invalid(Status.MissingDigits, 0)
+    }
+    var fraction = 0u64
+    var places = 0usize
+    let point = i < amount.len && amount[i] == 46
+    if point {
+        i = i + 1
+        while i < amount.len {
+            let c = amount[i]
+            if c < 48 || c > 57 {
+                break
+            }
+            if places < 6 {
+                fraction = fraction * 10 + ((c - 48) as u64)
+            }
+            places = places + 1
+            i = i + 1
+        }
+        if literal && places == 0 {
+            return invalid(Status.MissingFraction, i)
+        }
+    }
+    // A literal reports a precision error before trailing junk. The public
+    // parser gives repeated decimal points and illegal characters priority.
+    if i < amount.len {
+        if literal {
+            if places > 6 {
+                return invalid(Status.ExcessPrecision, digits + 7)
+            }
+        } else {
+            var seen = point
+            for j in i..amount.len {
+                if amount[j] == 46 {
+                    if seen {
+                        return invalid(Status.MultiplePoints, j)
+                    }
+                    seen = true
+                }
+            }
+        }
+        return invalid(Status.InvalidCharacter, i)
+    }
+    if digits == 0 && places == 0 {
+        return invalid(Status.MissingDigits, 0)
+    }
+    if places > 6 {
+        return invalid(Status.ExcessPrecision, digits + 7)
+    }
+    if overflow {
+        return invalid(Status.IntegerOverflow, digits)
+    }
+    while places < 6 {
+        fraction = fraction * 10
+        places = places + 1
+    }
+    if whole > (limit - fraction) / 1000000 {
+        return invalid(Status.OutOfRange, digits)
+    }
+    var micros = (whole * 1000000 + fraction) as i64
+    if negative {
+        micros = -micros
+    }
+    return Parsed.{ Micros: micros, Status: Status.OK, Offset: 0 }
+}
+
+func is_space(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+struct Bounds {
+    s: usize,
+    e: usize,
+}
+
+func trim_bounds(s: []u8, start_in: usize, end_in: usize) -> Bounds {
+    var s0 = start_in
+    var e0 = end_in
+    while s0 < e0 && is_space(s[s0]) {
+        s0 = s0 + 1
+    }
+    while e0 > s0 && is_space(s[e0 - 1]) {
+        e0 = e0 - 1
+    }
+    return Bounds.{ s: s0, e: e0 }
+}
+
+func eq_usd_ci(s: []u8, pos: usize) -> bool {
+    let a = s[pos]
+    let b = s[pos + 1]
+    let c = s[pos + 2]
+    let ua = a == 85u8 || a == 117u8
+    let ub = b == 83u8 || b == 115u8
+    let uc = c == 68u8 || c == 100u8
+    return ua && ub && uc
+}
+
+// ParseMoneyUSD matches Go types.go:ParseMoneyUSD sign, "$", and trailing "USD" handling.
+func ParseMoneyUSD(raw: str) -> Parsed {
+    let b = raw.as_bytes()
+    var p0 = trim_bounds(b, 0, b.len)
+    var s = p0.s
+    var e = p0.e
+    if s >= e {
+        return invalid(Status.MissingDigits, 0)
+    }
+    var negative = false
+    if b[s] == 45u8 {
+        negative = true
+        p0 = trim_bounds(b, s + 1, e)
+        s = p0.s
+        e = p0.e
+    }
+    if s < e && b[s] == 43u8 {
+        p0 = trim_bounds(b, s + 1, e)
+        s = p0.s
+        e = p0.e
+    }
+    if s < e && b[s] == 36u8 {
+        p0 = trim_bounds(b, s + 1, e)
+        s = p0.s
+        e = p0.e
+    }
+    if s < e && b[s] == 45u8 {
+        if negative {
+            return invalid(Status.InvalidCharacter, s)
+        }
+        negative = true
+        p0 = trim_bounds(b, s + 1, e)
+        s = p0.s
+        e = p0.e
+    }
+    if s < e && b[s] == 43u8 {
+        p0 = trim_bounds(b, s + 1, e)
+        s = p0.s
+        e = p0.e
+    }
+    if e - s > 3 && eq_usd_ci(b, e - 3) {
+        p0 = trim_bounds(b, s, e - 3)
+        s = p0.s
+        e = p0.e
+    }
+    if s >= e {
+        return invalid(Status.MissingDigits, 0)
+    }
+    return ParseMicros(str.from_bytes(b[s..e]), negative, Syntax.Amount)
+}
+
+// FormatMoneyUSD renders exact decimal USD like "$0.50" (min 2, max 6 frac digits).
+// Returns bytes written to dst, or 0 if dst is too small.
+func FormatMoneyUSD(micros: i64, mut dst: []mut u8) -> usize {
+    var neg = false
+    var abs = 0u64
+    if micros < 0 {
+        neg = true
+        abs = (-(micros + 1) as u64) + 1u64
+    } else {
+        abs = micros as u64
+    }
+    var dollars = abs / 1000000u64
+    let frac_val = abs % 1000000u64
+
+    var dbuf: [24]u8
+    var dlen = 0usize
+    if dollars == 0u64 {
+        dbuf[0] = 48u8
+        dlen = 1
+    } else {
+        while dollars > 0u64 {
+            dbuf[dlen] = 48u8 + ((dollars % 10u64) as u8)
+            dollars = dollars / 10u64
+            dlen = dlen + 1
+        }
+    }
+
+    var fbuf: [6]u8
+    var fv = frac_val
+    var fi = 6usize
+    while fi > 0 {
+        fi = fi - 1
+        fbuf[fi] = 48u8 + ((fv % 10u64) as u8)
+        fv = fv / 10u64
+    }
+    var flen = 6usize
+    while flen > 2 && fbuf[flen - 1] == 48u8 {
+        flen = flen - 1
+    }
+
+    var need = 1usize + dlen + 1usize + flen
+    if neg {
+        need = need + 1usize
+    }
+    if need > dst.len {
+        return 0
+    }
+    var p = 0usize
+    if neg {
+        dst[p] = 45u8
+        p = p + 1
+    }
+    dst[p] = 36u8
+    p = p + 1
+    var k = dlen
+    while k > 0 {
+        k = k - 1
+        dst[p] = dbuf[k]
+        p = p + 1
+    }
+    dst[p] = 46u8
+    p = p + 1
+    for j in 0usize..flen {
+        dst[p] = fbuf[j]
+        p = p + 1
+    }
+    return p
+}
