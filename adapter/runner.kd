@@ -72,8 +72,211 @@ func json_raw_unescape_append(mut dst: []mut u8, raw: []u8) -> usize {
 
 var g_adp_seq: u64 = 0u64
 
-// InvokeStdio verifies the pinned adapter binary SHA-256, sends prepare+invoke NDJSON
-// lines over stdin with a scrubbed environment, and parses streamed stdout/cost results.
+const MAX_WARM_SLOTS: usize = 8
+
+// WarmAdapterSlot tracks one persistent bidirectional streaming adapter process.
+struct WarmAdapterSlot {
+    Active: bool,
+    EntryIdx: usize,
+    WorkDir: [256]u8,
+    WorkDirLen: usize,
+    Pid: i64,
+    StdinW: i32,
+    StdoutR: i32,
+    Prepared: bool,
+}
+
+struct WarmAdapterPool {
+    Slots: [8]WarmAdapterSlot,
+    Count: usize,
+}
+
+var g_warm_pool: WarmAdapterPool
+
+func ResetWarmPool() {
+    for i in 0usize..MAX_WARM_SLOTS {
+        g_warm_pool.Slots[i].Active = false
+        g_warm_pool.Slots[i].EntryIdx = 0usize
+        g_warm_pool.Slots[i].WorkDirLen = 0usize
+        g_warm_pool.Slots[i].Pid = 0i64
+        g_warm_pool.Slots[i].StdinW = -1i32
+        g_warm_pool.Slots[i].StdoutR = -1i32
+        g_warm_pool.Slots[i].Prepared = false
+    }
+    g_warm_pool.Count = 0usize
+}
+
+func FindWarmSlot(idx: usize, work_dir: str) -> i32 {
+    let wb = work_dir.as_bytes()
+    for i in 0usize..MAX_WARM_SLOTS {
+        let s = g_warm_pool.Slots[i]
+        if !s.Active || s.EntryIdx != idx { continue }
+        if bytes_eq_exact(s.WorkDir[0..s.WorkDirLen], wb) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func ReserveWarmSlot(idx: usize, work_dir: str) -> i32 {
+    let existing = FindWarmSlot(idx, work_dir)
+    if existing >= 0 { return existing }
+    for i in 0usize..MAX_WARM_SLOTS {
+        if !g_warm_pool.Slots[i].Active {
+            g_warm_pool.Slots[i].Active = true
+            g_warm_pool.Slots[i].EntryIdx = idx
+            g_warm_pool.Slots[i].WorkDirLen = adp_copy(g_warm_pool.Slots[i].WorkDir[0..256], work_dir.as_bytes())
+            g_warm_pool.Slots[i].Pid = 0i64
+            g_warm_pool.Slots[i].StdinW = -1i32
+            g_warm_pool.Slots[i].StdoutR = -1i32
+            g_warm_pool.Slots[i].Prepared = false
+            g_warm_pool.Count = g_warm_pool.Count + 1usize
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func CloseWarmPool() uses /fs:ro, /proc:exec {
+    for i in 0usize..MAX_WARM_SLOTS {
+        if g_warm_pool.Slots[i].Active {
+            if g_warm_pool.Slots[i].StdinW >= 0 {
+                fs.close(g_warm_pool.Slots[i].StdinW)
+            }
+            if g_warm_pool.Slots[i].StdoutR >= 0 {
+                fs.close(g_warm_pool.Slots[i].StdoutR)
+            }
+            if g_warm_pool.Slots[i].Pid > 0 {
+                let _ = proc.kill(g_warm_pool.Slots[i].Pid as i32, 15i32)
+                var ec = 0i32
+                let _ = proc.wait_nb(g_warm_pool.Slots[i].Pid as i32, &mut ec)
+            }
+        }
+    }
+    ResetWarmPool()
+}
+
+func close_warm_slot(slot_i: usize) uses /fs:ro, /proc:exec {
+    if slot_i >= MAX_WARM_SLOTS { return }
+    if g_warm_pool.Slots[slot_i].StdinW >= 0 {
+        fs.close(g_warm_pool.Slots[slot_i].StdinW)
+    }
+    if g_warm_pool.Slots[slot_i].StdoutR >= 0 {
+        fs.close(g_warm_pool.Slots[slot_i].StdoutR)
+    }
+    if g_warm_pool.Slots[slot_i].Pid > 0 {
+        let _ = proc.kill(g_warm_pool.Slots[slot_i].Pid as i32, 9i32)
+        var ec = 0i32
+        let _ = proc.wait_nb(g_warm_pool.Slots[slot_i].Pid as i32, &mut ec)
+    }
+    g_warm_pool.Slots[slot_i].Active = false
+    g_warm_pool.Slots[slot_i].Pid = 0i64
+    g_warm_pool.Slots[slot_i].StdinW = -1i32
+    g_warm_pool.Slots[slot_i].StdoutR = -1i32
+    g_warm_pool.Slots[slot_i].Prepared = false
+    if g_warm_pool.Count > 0 { g_warm_pool.Count = g_warm_pool.Count - 1usize }
+}
+
+func read_ndjson_line(fd: i32, mut line_dst: []mut u8) -> i64 uses /fs:ro {
+    var n = 0usize
+    while n < line_dst.len {
+        var b: [1]u8
+        let r = fs.read_fd(fd, b[0..1])
+        if r.err != 0 { return -1 }
+        if r.val == 0 {
+            if n == 0 { return 0 }
+            return n as i64
+        }
+        if b[0] == 10u8 {
+            return n as i64
+        }
+        line_dst[n] = b[0]
+        n = n + 1
+    }
+    return n as i64
+}
+
+func parse_adp_line(line: []u8, mut stdout_dst: []mut u8, mut op: &mut usize, mut total_cost: &mut i64, mut failed: &mut bool) -> bool {
+    var is_result = false
+    if line.len > 0 && line[0] == 123u8 {
+        let tf = json.Field(line, b"type")
+        if tf.err == 0 && bytes_eq_exact(line[tf.val.start..tf.val.end], b"\"result\"") {
+            is_result = true
+        }
+        let opf = json.Field(line, b"op")
+        if opf.err == 0 && bytes_eq_exact(line[opf.val.start..opf.val.end], b"\"result\"") {
+            is_result = true
+        }
+        let cf = json.Field(line, b"cost_micros_usd")
+        if cf.err == 0 {
+            let cv = text.ParseInt(line[cf.val.start..cf.val.end]) ?? 0i64
+            if cv > 0 { *total_cost = *total_cost + cv }
+        }
+        let okf = json.Field(line, b"ok")
+        if okf.err == 0 && bytes_eq_exact(line[okf.val.start..okf.val.end], b"false") {
+            *failed = true
+        }
+        let stf = json.Field(line, b"result")
+        if stf.err == 0 {
+            let robj = line[stf.val.start..stf.val.end]
+            let srf = json.Field(robj, b"status")
+            if srf.err == 0 {
+                let sv = robj[srf.val.start..srf.val.end]
+                if bytes_eq_exact(sv, b"\"domain_failed\"") || bytes_eq_exact(sv, b"\"infra_error\"") {
+                    *failed = true
+                }
+            }
+            let erf = json.Field(robj, b"error")
+            if erf.err == 0 && *op < stdout_dst.len {
+                var raw = robj[erf.val.start..erf.val.end]
+                if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                    raw = raw[1..raw.len - 1]
+                }
+                *op = *op + json_raw_unescape_append(stdout_dst[*op..stdout_dst.len], raw)
+            }
+            let outsf = json.Field(robj, b"outputs")
+            if outsf.err == 0 {
+                let oobj = robj[outsf.val.start..outsf.val.end]
+                let rf = json.Field(oobj, b"result")
+                if rf.err == 0 {
+                    let rval = oobj[rf.val.start..rf.val.end]
+                    let strf = json.Field(rval, b"string")
+                    if strf.err == 0 && *op < stdout_dst.len {
+                        var raw = rval[strf.val.start..strf.val.end]
+                        if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                            raw = raw[1..raw.len - 1]
+                        }
+                        *op = *op + json_raw_unescape_append(stdout_dst[*op..stdout_dst.len], raw)
+                    }
+                }
+            }
+        }
+        let sf = json.Field(line, b"stdout")
+        if sf.err == 0 {
+            var raw = line[sf.val.start..sf.val.end]
+            if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                raw = raw[1..raw.len - 1]
+            }
+            *op = *op + json_raw_unescape_append(stdout_dst[*op..stdout_dst.len], raw)
+        } else if stf.err != 0 {
+            let mf = json.Field(line, b"message")
+            if mf.err == 0 {
+                var raw = line[mf.val.start..mf.val.end]
+                if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                    raw = raw[1..raw.len - 1]
+                }
+                *op = *op + json_raw_unescape_append(stdout_dst[*op..stdout_dst.len], raw)
+            }
+        }
+    } else if line.len > 0 {
+        *op = *op + adp_copy(stdout_dst[*op..stdout_dst.len], line)
+        if *op < stdout_dst.len { stdout_dst[*op] = 10u8; *op = *op + 1 }
+    }
+    return is_result
+}
+
+// InvokeStdio verifies the pinned adapter binary SHA-256 and streams NDJSON
+// prepare+invoke requests over native bidirectional pipes (zero /bin/sh, zero temp files).
 func InvokeStdio(
     l: &Lockfile,
     idx: usize,
@@ -99,94 +302,115 @@ func InvokeStdio(
         return 31
     }
 
-    var rpos = append_req_line(g_adp_req[0..g_adp_req.len], b"prepare", b"1", node_id, kind_name, idemp_key, cfg_json)
-    rpos = rpos + append_req_line(g_adp_req[rpos..g_adp_req.len], b"invoke", b"2", node_id, kind_name, idemp_key, cfg_json)
-
     let cmd = str.from_bytes(GetBytes(l, l.Entries[idx].Command))
     var wd = work_dir
     if wd.len == 0 { wd = "." }
 
-    // TODO(v0.4-phase2): revert to direct proc.run pipe once kuda 0.18+'s io.read_stdin([]mut u8)
-    // is fixed (currently expects &mut system.Region, causing seekable fd 0 to be needed for pure-Kuda adapters).
-    g_adp_seq = g_adp_seq + 1u64
-    var req_path_b: [128]u8
-    var pid_b: [32]u8
-    var seq_b: [32]u8
-    let pid_s = text.FormatU64(os.pid() as u64, pid_b[0..32]) ?? b"0"
-    let seq_s = text.FormatU64(g_adp_seq, seq_b[0..32]) ?? b"0"
-    var rp = adp_copy(req_path_b[0..128], b"/tmp/eusocia-adp-")
-    rp = rp + adp_copy(req_path_b[rp..128], pid_s)
-    req_path_b[rp] = 45u8; rp = rp + 1
-    rp = rp + adp_copy(req_path_b[rp..128], seq_s)
-    rp = rp + adp_copy(req_path_b[rp..128], b".ndjson")
-    let req_path = str.from_bytes(req_path_b[0..rp])
-    let _ = fs.write_file(req_path, g_adp_req[0..rpos])
+    var slot_i = FindWarmSlot(idx, wd)
+    if slot_i < 0 {
+        slot_i = ReserveWarmSlot(idx, wd)
+    }
+    var use_warm = slot_i >= 0
+    var in_w = -1i32
+    var out_r = -1i32
+    var pid = 0i32
+    var prepared = false
 
-    var wrap: [10]str
-    wrap[0] = "-i"
-    wrap[1] = "-C"
-    wrap[2] = wd
-    wrap[3] = "PATH=/usr/local/bin:/usr/bin:/bin"
-    wrap[4] = "/bin/sh"
-    wrap[5] = "-c"
-    wrap[6] = "exec \"$1\" < \"$2\""
-    wrap[7] = "_"
-    wrap[8] = cmd
-    wrap[9] = req_path
+    if use_warm {
+        let si = slot_i as usize
+        if g_warm_pool.Slots[si].Pid > 0 && g_warm_pool.Slots[si].StdinW >= 0 && g_warm_pool.Slots[si].StdoutR >= 0 {
+            var dead_ec = 0i32
+            let reaped = proc.wait_nb(g_warm_pool.Slots[si].Pid as i32, &mut dead_ec) ?? true
+            if reaped {
+                close_warm_slot(si)
+                slot_i = ReserveWarmSlot(idx, wd)
+            }
+        }
+        if slot_i >= 0 {
+            let si2 = slot_i as usize
+            if g_warm_pool.Slots[si2].Pid <= 0 {
+                var argv: [1]str
+                argv[0] = cmd
+                var envp: [1]str
+                envp[0] = "PATH=/usr/local/bin:/usr/bin:/bin"
+                var sw = -1i32
+                var sr = -1i32
+                let sp = proc.start_pipes(cmd, argv[0..1], envp[0..1], wd, &mut sw, &mut sr)
+                if sp.err == 0 && sp.val > 0 {
+                    g_warm_pool.Slots[si2].Pid = sp.val as i64
+                    g_warm_pool.Slots[si2].StdinW = sw
+                    g_warm_pool.Slots[si2].StdoutR = sr
+                    g_warm_pool.Slots[si2].Prepared = false
+                } else {
+                    use_warm = false
+                }
+            }
+            if use_warm {
+                in_w = g_warm_pool.Slots[si2].StdinW
+                out_r = g_warm_pool.Slots[si2].StdoutR
+                pid = g_warm_pool.Slots[si2].Pid as i32
+                prepared = g_warm_pool.Slots[si2].Prepared
+            }
+        }
+    }
 
-    var got_n = 0usize
-    let rc = proc.run("/usr/bin/env", wrap[0..10], b"", g_adp_out[0..g_adp_out.len], &mut got_n, 60000) ?? -1i32
-    fs.unlink(req_path)
+    if !use_warm || in_w < 0 || out_r < 0 {
+        let msg = b"EUS3103: failed to spawn adapter pipes"
+        *out_len = adp_copy(stdout_dst, msg)
+        return 33
+    }
+
+    if !prepared {
+        let p_n = append_req_line(g_adp_req[0..g_adp_req.len], b"prepare", b"1", node_id, kind_name, idemp_key, cfg_json)
+        let pw = fs.write_fd(in_w, g_adp_req[0..p_n])
+        if pw.err != 0 || pw.val != p_n {
+            close_warm_slot(slot_i as usize)
+            let msg = b"EUS3103: adapter prepare write failed"
+            *out_len = adp_copy(stdout_dst, msg)
+            return 33
+        }
+        let pl = read_ndjson_line(out_r, g_adp_out[0..g_adp_out.len])
+        if pl <= 0 {
+            close_warm_slot(slot_i as usize)
+            let msg = b"EUS3103: adapter prepare read failed"
+            *out_len = adp_copy(stdout_dst, msg)
+            return 33
+        }
+        g_warm_pool.Slots[slot_i as usize].Prepared = true
+    }
+
+    let i_n = append_req_line(g_adp_req[0..g_adp_req.len], b"invoke", b"2", node_id, kind_name, idemp_key, cfg_json)
+    let iw = fs.write_fd(in_w, g_adp_req[0..i_n])
+    if iw.err != 0 || iw.val != i_n {
+        close_warm_slot(slot_i as usize)
+        let msg = b"EUS3103: adapter invoke write failed"
+        *out_len = adp_copy(stdout_dst, msg)
+        return 33
+    }
 
     var op = 0usize
     var total_cost = 0i64
-    var failed = rc != 0
-    var pos = 0usize
-    while pos < got_n {
-        var end = pos
-        while end < got_n && g_adp_out[end] != 10u8 {
-            end = end + 1
+    var failed = false
+    var lines_seen = 0usize
+    while lines_seen < 64 {
+        let got_l = read_ndjson_line(out_r, g_adp_out[0..g_adp_out.len])
+        if got_l < 0 {
+            close_warm_slot(slot_i as usize)
+            failed = true
+            break
         }
-        let line = g_adp_out[pos..end]
-        if line.len > 0 && line[0] == 123u8 {
-            let cf = json.Field(line, b"cost_micros_usd")
-            if cf.err == 0 {
-                let cv = text.ParseInt(line[cf.val.start..cf.val.end]) ?? 0i64
-                if cv > 0 { total_cost = total_cost + cv }
-            }
-            let okf = json.Field(line, b"ok")
-            if okf.err == 0 && bytes_eq_exact(line[okf.val.start..okf.val.end], b"false") {
-                failed = true
-            }
-            let sf = json.Field(line, b"stdout")
-            if sf.err == 0 {
-                var raw = line[sf.val.start..sf.val.end]
-                if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
-                    raw = raw[1..raw.len - 1]
-                }
-                op = op + json_raw_unescape_append(stdout_dst[op..stdout_dst.len], raw)
-            } else {
-                let mf = json.Field(line, b"message")
-                if mf.err == 0 {
-                    var raw = line[mf.val.start..mf.val.end]
-                    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
-                        raw = raw[1..raw.len - 1]
-                    }
-                    op = op + json_raw_unescape_append(stdout_dst[op..stdout_dst.len], raw)
-                }
-            }
-        } else if line.len > 0 {
-            op = op + adp_copy(stdout_dst[op..stdout_dst.len], line)
-            if op < stdout_dst.len { stdout_dst[op] = 10u8; op = op + 1 }
+        if got_l == 0 {
+            close_warm_slot(slot_i as usize)
+            break
         }
-        pos = end + 1
+        lines_seen = lines_seen + 1
+        let is_res = parse_adp_line(g_adp_out[0..got_l as usize], stdout_dst, &mut op, &mut total_cost, &mut failed)
+        if is_res { break }
     }
+    let _ = pid
 
     *out_len = op
     *cost_micros = total_cost
-    if failed {
-        if rc != 0 { return rc }
-        return 1
-    }
+    if failed { return 1 }
     return 0
 }

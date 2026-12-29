@@ -1,0 +1,425 @@
+// Signed evidence provenance receipts (eusocia.provenance/v1) with pure-Kuda
+// RFC 2104 HMAC-SHA256 signing and constant-time verification.
+pkg history
+
+import (
+    eusocia.journal
+    std.crypto
+    std.json
+)
+
+const (
+    PROVENANCE_SCHEMA: str = "eusocia.provenance/v1"
+)
+
+var g_prov_steps: [32768]u8
+var g_prov_file: [65536]u8
+var g_prov_canon: [65536]u8
+var g_prov_path: [600]u8
+var g_prov_tmp: [620]u8
+
+func prov_bytes_to_hex(src: []u8, mut dst: []mut u8) -> usize {
+    if dst.len < src.len * 2 { return 0 }
+    let hex = b"0123456789abcdef"
+    for i in 0usize..src.len {
+        let b = src[i]
+        dst[i * 2] = hex[(b >> 4) as usize]
+        dst[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return src.len * 2
+}
+
+func prov_is_hex64(s: []u8) -> bool {
+    if s.len != 64 { return false }
+    for i in 0usize..64 {
+        let c = s[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    return true
+}
+
+func prov_unquote(raw: []u8) -> []u8 {
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+// ConstTimeHexEq compares two equal-length byte slices in constant time.
+func ConstTimeHexEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    var diff = 0u8
+    for i in 0usize..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    return diff == 0u8
+}
+
+// Sha256Hex computes lowercase hex SHA-256 digest of data into hex_out (64 bytes).
+func Sha256Hex(data: []u8, mut hex_out: []mut u8) -> usize {
+    if hex_out.len < 64 { return 0 }
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut dig)
+    return prov_bytes_to_hex(dig.bytes[0..32], hex_out)
+}
+
+// HmacSha256Hex implements RFC 2104 HMAC-SHA256 using std.crypto.Sha256
+// (64-byte ipad 0x36 / opad 0x5c) and writes 64 lowercase hex characters.
+func HmacSha256Hex(key: []u8, msg: []u8, mut hex_out: []mut u8) -> usize {
+    if hex_out.len < 64 { return 0 }
+    var kblock: [64]u8
+    for i in 0usize..64 { kblock[i] = 0u8 }
+    if key.len > 64 {
+        var kdig: crypto.Sha256Digest
+        crypto.Sha256Oneshot(key, &mut kdig)
+        for i in 0usize..32 { kblock[i] = kdig.bytes[i] }
+    } else {
+        for i in 0usize..key.len { kblock[i] = key[i] }
+    }
+    var ipad: [64]u8
+    var opad: [64]u8
+    for i in 0usize..64 {
+        ipad[i] = kblock[i] ^ 0x36u8
+        opad[i] = kblock[i] ^ 0x5cu8
+    }
+    var ist: crypto.Sha256State
+    crypto.Sha256Init(&mut ist)
+    crypto.Sha256Update(&mut ist, ipad[0..64])
+    crypto.Sha256Update(&mut ist, msg)
+    var idig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut ist, &mut idig)
+
+    var ost: crypto.Sha256State
+    crypto.Sha256Init(&mut ost)
+    crypto.Sha256Update(&mut ost, opad[0..64])
+    crypto.Sha256Update(&mut ost, idig.bytes[0..32])
+    var odig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut ost, &mut odig)
+    return prov_bytes_to_hex(odig.bytes[0..32], hex_out)
+}
+
+// FileSha256Hex stream-hashes path into hex_out (returns 0 if missing or unreadable).
+func FileSha256Hex(path: str, mut hex_out: []mut u8) -> usize uses /fs:ro {
+    if path.len == 0 || hex_out.len < 64 || !fs.exists(path) { return 0 }
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return 0 }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var chunk: [4096]u8
+    var off = 0u64
+    while true {
+        let got = fs.pread(fd, off, chunk[0..4096]) ?? 0usize
+        if got == 0 { break }
+        crypto.Sha256Update(&mut st, chunk[0..got])
+        off = off + (got as u64)
+    }
+    fs.close(fd)
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    return prov_bytes_to_hex(dig.bytes[0..32], hex_out)
+}
+
+func prov_copy_raw(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos + src.len > dst.len { return dst.len }
+    for i in 0usize..src.len { dst[pos + i] = src[i] }
+    return pos + src.len
+}
+
+// WriteProvenanceJSON emits a deterministic eusocia.provenance/v1 receipt JSON document.
+// steps_json must be a valid JSON array literal (e.g. "[]" or "[{...}]").
+// If hmac_key.len > 0, includes "hmac_sha256" computed over the canonical payload bytes.
+func WriteProvenanceJSON(
+    run_id: []u8,
+    workflow: []u8,
+    plan_hash: []u8,
+    status: []u8,
+    env_fingerprint: []u8,
+    adapter_lock_sha256: []u8,
+    total_cost_micros: i64,
+    steps_json: []u8,
+    hmac_key: []u8,
+    mut dst: []mut u8,
+) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"schema")
+    json.StrVal(&mut w, dst, PROVENANCE_SCHEMA.as_bytes())
+    json.Key(&mut w, dst, b"run_id")
+    json.StrVal(&mut w, dst, run_id)
+    json.Key(&mut w, dst, b"workflow")
+    json.StrVal(&mut w, dst, workflow)
+    json.Key(&mut w, dst, b"plan_hash")
+    json.StrVal(&mut w, dst, plan_hash)
+    json.Key(&mut w, dst, b"status")
+    json.StrVal(&mut w, dst, status)
+    json.Key(&mut w, dst, b"env_fingerprint")
+    json.StrVal(&mut w, dst, env_fingerprint)
+    json.Key(&mut w, dst, b"adapter_lock_sha256")
+    json.StrVal(&mut w, dst, adapter_lock_sha256)
+    json.Key(&mut w, dst, b"total_cost_micros")
+    json.I64Val(&mut w, dst, total_cost_micros)
+    json.Key(&mut w, dst, b"steps")
+    if steps_json.len >= 2 && steps_json[0] == 91u8 {
+        if w.pos + steps_json.len > dst.len { return 0 }
+        w.pos = prov_copy_raw(dst, w.pos, steps_json)
+    } else {
+        json.ArrBegin(&mut w, dst)
+        json.ArrEnd(&mut w, dst)
+    }
+    json.ObjEnd(&mut w, dst)
+    if w.overflow || w.pos < 2 { return 0 }
+
+    let canon_len = w.pos
+    var payload_hex: [64]u8
+    if Sha256Hex(dst[0..canon_len], payload_hex[0..64]) != 64 { return 0 }
+    var hmac_hex: [64]u8
+    var has_hmac = false
+    if hmac_key.len > 0 {
+        if HmacSha256Hex(hmac_key, dst[0..canon_len], hmac_hex[0..64]) != 64 { return 0 }
+        has_hmac = true
+    }
+
+    // Reopen object right before closing '}' to append integrity/signature fields.
+    var pos = canon_len - 1
+    let pfx1 = b",\"payload_sha256\":\""
+    if pos + pfx1.len + 66 > dst.len { return 0 }
+    pos = prov_copy_raw(dst, pos, pfx1)
+    pos = prov_copy_raw(dst, pos, payload_hex[0..64])
+    dst[pos] = 34u8
+    pos = pos + 1
+    if has_hmac {
+        let pfx2 = b",\"hmac_sha256\":\""
+        if pos + pfx2.len + 66 > dst.len { return 0 }
+        pos = prov_copy_raw(dst, pos, pfx2)
+        pos = prov_copy_raw(dst, pos, hmac_hex[0..64])
+        dst[pos] = 34u8
+        pos = pos + 1
+    }
+    if pos >= dst.len { return 0 }
+    dst[pos] = 125u8
+    pos = pos + 1
+    return pos
+}
+
+func build_steps_json(st: &journal.RunState, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..st.NodeCount {
+        let nd = st.Nodes[i]
+        if !nd.Done && !nd.Started { continue }
+        var out_hex: [64]u8
+        let _ = Sha256Hex(nd.Stdout[0..nd.StdoutLen], out_hex[0..64])
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"id")
+        json.StrVal(&mut w, dst, nd.ID[0..nd.IDLen])
+        json.Key(&mut w, dst, b"status")
+        json.StrVal(&mut w, dst, nd.Status[0..nd.StatusLen])
+        json.Key(&mut w, dst, b"exit_code")
+        json.I64Val(&mut w, dst, nd.ExitCode as i64)
+        json.Key(&mut w, dst, b"stdout_sha256")
+        json.StrVal(&mut w, dst, out_hex[0..64])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// WriteProvenanceForRun serializes and atomically writes <runs_dir>/<run_id>/provenance.json.
+func WriteProvenanceForRun(
+    runs_dir: str,
+    st: &journal.RunState,
+    env_target: str,
+    lockfile_path: str,
+    hmac_key: []u8,
+    mut out_buf: []mut u8,
+) -> usize uses /fs:rw {
+    var env: EnvSnapshot
+    CaptureEnv(env_target, &mut env)
+    var lock_hex: [64]u8
+    var lock_len = 0usize
+    if lockfile_path.len > 0 {
+        lock_len = FileSha256Hex(lockfile_path, lock_hex[0..64])
+    }
+    let steps_n = build_steps_json(st, g_prov_steps[0..g_prov_steps.len])
+    if steps_n == 0 { return 0 }
+    let n = WriteProvenanceJSON(
+        st.RunID[0..st.RunIDLen],
+        st.PipelineID[0..st.PipelineIDLen],
+        st.PlanHash[0..st.PlanHashLen],
+        st.Status[0..st.StatusLen],
+        env.Fingerprint[0..env.FingerprintLen],
+        lock_hex[0..lock_len],
+        st.TotalCostMicros,
+        g_prov_steps[0..steps_n],
+        hmac_key,
+        out_buf,
+    )
+    if n == 0 { return 0 }
+    var rdir_buf: [512]u8
+    let rdir = join_path(runs_dir, str.from_bytes(st.RunID[0..st.RunIDLen]), rdir_buf[0..512])
+    let _ = fs.mkdir_all(rdir)
+    let dst = join_path(rdir, "provenance.json", g_prov_path[0..600])
+    let tmp = join_path(rdir, "provenance.json.tmp", g_prov_tmp[0..620])
+    let wrote = fs.write_file(tmp, out_buf[0..n]) ?? 0usize
+    if wrote != n { return 0 }
+    let _ = fs.rename(tmp, dst)
+    return n
+}
+
+func find_payload_sha256_comma(data: []u8) -> i64 {
+    let needle = b",\"payload_sha256\":"
+    if data.len < needle.len + 2 { return -1 }
+    let lim = data.len - needle.len + 1
+    var found = -1i64
+    var i = 0usize
+    while i < lim {
+        var ok = true
+        for j in 0usize..needle.len {
+            if data[i + j] != needle[j] { ok = false; break }
+        }
+        if ok {
+            found = i as i64
+        }
+        i = i + 1
+    }
+    return found
+}
+
+// VerifyProvenanceBytes validates schema, canonical payload_sha256, and (when hmac_key.len > 0)
+// constant-time hmac_sha256. Rejects unsigned receipts when hmac_key.len > 0.
+func VerifyProvenanceBytes(data: []u8, hmac_key: []u8, mut msg_out: []mut u8) -> bool {
+    var trimmed = data
+    while trimmed.len > 0 && (trimmed[trimmed.len - 1] == 10u8 || trimmed[trimmed.len - 1] == 13u8 || trimmed[trimmed.len - 1] == 32u8 || trimmed[trimmed.len - 1] == 9u8) {
+        trimmed = trimmed[0..trimmed.len - 1]
+    }
+    if trimmed.len < 2 || trimmed[0] != 123u8 || trimmed[trimmed.len - 1] != 125u8 {
+        let _ = copy_b(msg_out, b"invalid JSON object")
+        return false
+    }
+    let sf = json.Field(trimmed, b"schema")
+    if sf.err != 0 || !h_eq(prov_unquote(trimmed[sf.val.start..sf.val.end]), PROVENANCE_SCHEMA.as_bytes()) {
+        let _ = copy_b(msg_out, b"invalid or missing schema (expected eusocia.provenance/v1)")
+        return false
+    }
+    let pf = json.Field(trimmed, b"payload_sha256")
+    if pf.err != 0 {
+        let _ = copy_b(msg_out, b"missing payload_sha256")
+        return false
+    }
+    let provided_payload = prov_unquote(trimmed[pf.val.start..pf.val.end])
+    if !prov_is_hex64(provided_payload) {
+        let _ = copy_b(msg_out, b"malformed payload_sha256")
+        return false
+    }
+    let comma_pos = find_payload_sha256_comma(trimmed)
+    if comma_pos <= 0 || (comma_pos as usize) + 1 >= g_prov_canon.len {
+        let _ = copy_b(msg_out, b"cannot locate canonical payload boundary")
+        return false
+    }
+    let clen = comma_pos as usize
+    for i in 0usize..clen { g_prov_canon[i] = trimmed[i] }
+    g_prov_canon[clen] = 125u8
+    let canon = g_prov_canon[0..clen + 1]
+
+    var expected_payload: [64]u8
+    if Sha256Hex(canon, expected_payload[0..64]) != 64 {
+        let _ = copy_b(msg_out, b"failed to hash canonical payload")
+        return false
+    }
+    if !ConstTimeHexEq(provided_payload, expected_payload[0..64]) {
+        let _ = copy_b(msg_out, b"payload_sha256 mismatch (receipt tampered)")
+        return false
+    }
+
+    // Reject unexpected trailing/injected fields after payload_sha256 (and optional hmac_sha256).
+    let tail_after_payload = trimmed[pf.val.end..trimmed.len]
+    let hf = json.Field(trimmed, b"hmac_sha256")
+    if hf.err == 0 {
+        let hpfx = b",\"hmac_sha256\":\""
+        if tail_after_payload.len != hpfx.len + 66 {
+            let _ = copy_b(msg_out, b"unexpected fields after payload_sha256")
+            return false
+        }
+        for i in 0usize..hpfx.len {
+            if tail_after_payload[i] != hpfx[i] {
+                let _ = copy_b(msg_out, b"unexpected fields after payload_sha256")
+                return false
+            }
+        }
+        if tail_after_payload[hpfx.len + 64] != 34u8 || tail_after_payload[hpfx.len + 65] != 125u8 {
+            let _ = copy_b(msg_out, b"unexpected trailing bytes after hmac_sha256")
+            return false
+        }
+    } else if tail_after_payload.len != 1 || tail_after_payload[0] != 125u8 {
+        let _ = copy_b(msg_out, b"unexpected trailing bytes after payload_sha256")
+        return false
+    }
+    if hmac_key.len > 0 {
+        if hf.err != 0 {
+            let _ = copy_b(msg_out, b"missing hmac_sha256 signature (key required)")
+            return false
+        }
+        let provided_hmac = prov_unquote(trimmed[hf.val.start..hf.val.end])
+        if !prov_is_hex64(provided_hmac) {
+            let _ = copy_b(msg_out, b"malformed hmac_sha256")
+            return false
+        }
+        var expected_hmac: [64]u8
+        if HmacSha256Hex(hmac_key, canon, expected_hmac[0..64]) != 64 {
+            let _ = copy_b(msg_out, b"failed to compute hmac_sha256")
+            return false
+        }
+        if !ConstTimeHexEq(provided_hmac, expected_hmac[0..64]) {
+            let _ = copy_b(msg_out, b"hmac_sha256 mismatch (invalid signature or key)")
+            return false
+        }
+        let _ = copy_b(msg_out, b"valid (payload_sha256 + hmac_sha256 verified)")
+        return true
+    }
+
+    if hf.err == 0 {
+        let provided_hmac = prov_unquote(trimmed[hf.val.start..hf.val.end])
+        if !prov_is_hex64(provided_hmac) {
+            let _ = copy_b(msg_out, b"malformed hmac_sha256")
+            return false
+        }
+        let _ = copy_b(msg_out, b"valid (payload_sha256 verified; hmac_sha256 present, no key supplied)")
+        return true
+    }
+    let _ = copy_b(msg_out, b"valid (payload_sha256 verified)")
+    return true
+}
+
+// VerifyProvenanceFile reads path and verifies its provenance receipt.
+func VerifyProvenanceFile(path: str, hmac_key: []u8, mut msg_out: []mut u8) -> bool uses /fs:ro {
+    if path.len == 0 || !fs.exists(path) {
+        let _ = copy_b(msg_out, b"provenance file not found")
+        return false
+    }
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 {
+        let _ = copy_b(msg_out, b"cannot open provenance file")
+        return false
+    }
+    let sz = fs.fsize(fd) ?? (g_prov_file.len as u64 + 1u64)
+    if sz == 0 || sz > (g_prov_file.len as u64) {
+        fs.close(fd)
+        let _ = copy_b(msg_out, b"provenance file empty or too large")
+        return false
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, g_prov_file[off..n]) ?? 0usize
+        if got == 0 {
+            fs.close(fd)
+            let _ = copy_b(msg_out, b"failed to read provenance file")
+            return false
+        }
+        off = off + got
+    }
+    fs.close(fd)
+    return VerifyProvenanceBytes(g_prov_file[0..n], hmac_key, msg_out)
+}

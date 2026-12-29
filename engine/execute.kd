@@ -8,6 +8,7 @@ pkg engine
 import (
     eusocia.adapter
     eusocia.dataset
+    eusocia.history
     eusocia.ir
     eusocia.journal
     std.crypto
@@ -42,6 +43,9 @@ var g_proc_dir_buf: [65536]u8
 var g_proc_env_buf: [65536]u8
 var g_eng_timer_fd: i32 = -1
 var g_race_out_buf: [16384]u8
+var g_active_lock_path: [512]u8
+var g_active_lock_path_len: usize = 0
+var g_prov_out: [65536]u8
 
 func eng_wait_ms(ms: u32) uses /net:rw {
     if g_eng_timer_fd < 0 {
@@ -72,6 +76,30 @@ func SetActiveLockfile(l: &adapter.Lockfile) {
 
 func ClearActiveLockfile() {
     g_has_lock = false
+    g_active_lock_path_len = 0
+}
+
+func SetActiveLockfilePath(path: str) {
+    g_active_lock_path_len = copy_b(g_active_lock_path[0..512], path.as_bytes())
+}
+
+func write_run_provenance(st: &journal.RunState, opts: &RunOptions) uses /fs:rw, /env:ro {
+    var lpath = ""
+    var lbuf: [512]u8
+    if g_active_lock_path_len > 0 {
+        lpath = str.from_bytes(g_active_lock_path[0..g_active_lock_path_len])
+    } else if opts.WorkDir.len > 0 && opts.WorkDir != "." {
+        var p = copy_b(lbuf[0..512], opts.WorkDir.as_bytes())
+        if p > 0 && lbuf[p - 1] != 47u8 && p < 512 { lbuf[p] = 47u8; p = p + 1 }
+        p = p + copy_b(lbuf[p..512], b"eusocia.adapters.lock")
+        let cand = str.from_bytes(lbuf[0..p])
+        if fs.exists(cand) { lpath = cand }
+        else if fs.exists("eusocia.adapters.lock") { lpath = "eusocia.adapters.lock" }
+    } else if fs.exists("eusocia.adapters.lock") {
+        lpath = "eusocia.adapters.lock"
+    }
+    let key = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+    let _ = history.WriteProvenanceForRun(opts.RunsDir, st, "local-shell", lpath, key.as_bytes(), g_prov_out[0..g_prov_out.len])
 }
 
 func copy_b(mut dst: []mut u8, src: []u8) -> usize {
@@ -1222,6 +1250,7 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
                                             if rc != 0 {
                                                 st.StatusLen = copy_b(st.Status[0..32], b"domain_failed")
                                                 let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"domain_failed", b"")
+                                                write_run_provenance(st, opts)
                                                 journal.ReleaseClaim(opts.RunsDir, run_id)
                                                 return rc
                                             }
@@ -1344,6 +1373,7 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
         st.StatusLen = copy_b(st.Status[0..32], b"domain_failed")
         let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"domain_failed", b"")
     }
+    write_run_provenance(st, opts)
     journal.ReleaseClaim(opts.RunsDir, run_id)
     return final_rc
 }

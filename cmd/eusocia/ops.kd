@@ -25,6 +25,7 @@ var g_run_state: journal.RunState
 var g_lockfile: adapter.Lockfile
 var g_run_out: [262144]u8
 var g_ops_tmp: [65536]u8
+var g_prov_buf: [65536]u8
 
 func join_sub(dir: str, suf: []u8, mut buf: []mut u8) -> str {
     var pos = 0usize
@@ -189,6 +190,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
     if lpath.len > 0 {
         load_adapter_schemas_from_lock(lpath)
         engine.SetActiveLockfile(&g_lockfile)
+        engine.SetActiveLockfilePath(lpath)
     }
     let crc = compile_file_with_target(path, target.TargetLocal, allow_sunset)
     if crc != 0 {
@@ -291,6 +293,32 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
             }
         }
         let _ = journal.RecordEvent(opts.RunsDir, &mut g_run_state, "run_completed", b"", st_b, b"kudanetes")
+        let prov_key = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+        let prov_n = history.WriteProvenanceForRun(opts.RunsDir, &g_run_state, "kudanetes", lpath, prov_key.as_bytes(), g_prov_buf[0..g_prov_buf.len])
+        if prov_n > 0 {
+            var apath_b: [320]u8
+            let rid_b = g_run_state.RunID[0..g_run_state.RunIDLen]
+            var ap = 0usize
+            let pfx = b"/api/v1/artifacts?key=provenance/"
+            for k in 0usize..pfx.len { if ap < 320 { apath_b[ap] = pfx[k]; ap = ap + 1 } }
+            for k in 0usize..rid_b.len { if ap < 320 { apath_b[ap] = rid_b[k]; ap = ap + 1 } }
+            let mid = b".json&run_id="
+            for k in 0usize..mid.len { if ap < 320 { apath_b[ap] = mid[k]; ap = ap + 1 } }
+            for k in 0usize..rid_b.len { if ap < 320 { apath_b[ap] = rid_b[k]; ap = ap + 1 } }
+            let suf = b"&content_type=application%2Fjson"
+            for k in 0usize..suf.len { if ap < 320 { apath_b[ap] = suf[k]; ap = ap + 1 } }
+            var art_st = 0i32
+            let _ = cluster.HttpCallFollowRedirect(
+                cluster_addr,
+                b"POST",
+                apath_b[0..ap],
+                cluster_token.as_bytes(),
+                b"application/json",
+                g_prov_buf[0..prov_n],
+                g_ops_tmp[0..g_ops_tmp.len],
+                &mut art_st,
+            )
+        }
         let _ = history.RecordRunJSON(
             hist_dir,
             str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]),
@@ -397,6 +425,7 @@ func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
     if lpath.len > 0 {
         load_adapter_schemas_from_lock(lpath)
         engine.SetActiveLockfile(&g_lockfile)
+        engine.SetActiveLockfilePath(lpath)
     }
     if compile_file_with_target(src_path, target.TargetLocal, true) != 0 {
         let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
@@ -1740,6 +1769,49 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
 
     eprintln("eusocia cluster: unknown subcommand {}", sub)
     return 2
+}
+
+func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var key_env = "EUSOCIA_PROVENANCE_KEY"
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--key-env" {
+            i = i + 1
+            if i >= argc {
+                eprintln("eusocia verify-provenance: flag --key-env requires a value")
+                return 2
+            }
+            key_env = os.argv(i)
+        } else if flags && str.starts_with(arg, "--key-env=") {
+            key_env = str.slice(arg, 10, arg.len)
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            eprintln("eusocia verify-provenance: unexpected argument {}", arg)
+            return 2
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 {
+        eprintln("usage: eusocia verify-provenance [--key-env EUSOCIA_PROVENANCE_KEY] <provenance.json>")
+        return 2
+    }
+    let key = os.env(key_env) ?? ""
+    var msg_buf: [512]u8
+    for k in 0usize..512 { msg_buf[k] = 0u8 }
+    let ok = history.VerifyProvenanceFile(path, key.as_bytes(), msg_buf[0..512])
+    var mlen = 0usize
+    while mlen < 512 && msg_buf[mlen] != 0u8 { mlen = mlen + 1 }
+    if ok {
+        println("ok: {} ({})", path, str.from_bytes(msg_buf[0..mlen]))
+        return 0
+    }
+    eprintln("FAIL: {} ({})", path, str.from_bytes(msg_buf[0..mlen]))
+    return 1
 }
 
 func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> usize {

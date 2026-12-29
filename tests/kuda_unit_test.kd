@@ -246,6 +246,112 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     let sslice = jbuf[0..sn_len as usize]
     if !cluster.BytesHasSub(sslice, b"work__0") || !cluster.BytesHasSub(sslice, b"work__1") { return 914 }
     if !cluster.BytesHasSub(sslice, b"\"echo a\"") || !cluster.BytesHasSub(sslice, b"\"echo b\"") { return 915 }
+
+    // 1. Deduped "after" edges on pipeline with explicit `after` (examples/release.eus style).
+    let dedup_src = b"use kuda\npipeline \"release\" {\n  kuda.check \"check_eusocia\" { package = \"./cmd/eusocia\" }\n  kuda.check \"check_prbot\" { package = \"./cmd/prbot\" }\n  kuda.test \"unit_tests\" { after check_eusocia, check_prbot\n package = \"tests/kuda_unit_test.kd\" }\n  kuda.build \"build_eusocia\" { after unit_tests\n package = \"./cmd/eusocia\"\n output = \"dist/eusocia\" }\n}\n"
+    if !compile.CompileSource("dedup.eus", dedup_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 920
+    }
+    let dn_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if dn_len <= 0 { return 921 }
+    let dslice = jbuf[0..dn_len as usize]
+    if cluster.BytesHasSub(dslice, b"\"after\":[\"root.release.unit_tests\",\"root.release.unit_tests\"]") { return 922 }
+    if cluster.BytesHasSub(dslice, b"\"root.release.check_prbot\",\"root.release.check_eusocia\",\"root.release.check_prbot\"") { return 923 }
+    if !cluster.BytesHasSub(dslice, b"\"after\":[\"root.release.unit_tests\"]") { return 924 }
+
+    // 2. Dynamic scatter_from + {{item}} substitution (from upstream step stdout).
+    let dyn_src = b"pipeline \"dyn\" {\n  exec \"plan\" { command = \"echo a b\" }\n  scatter(max = 3) {\n    from = plan.stdout\n    exec \"work\" { command = \"echo ${item}\" }\n  }\n}\n"
+    if !compile.CompileSource("dyn.eus", dyn_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 930
+    }
+    let dyn_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if dyn_len <= 0 { return 931 }
+    let dynslice = jbuf[0..dyn_len as usize]
+    if !cluster.BytesHasSub(dynslice, b"\"scatter_from\":\"root.dyn.plan\"") { return 932 }
+    if !cluster.BytesHasSub(dynslice, b"\"command\":\"echo {{item}}\"") { return 933 }
+
+    // Dynamic for_each over upstream step stdout with bare loop variable in argv.
+    let dyn_fe = b"pipeline \"dynfe\" {\n  exec \"list\" { argv = [\"echo\", \"x\"] }\n  for target in list.stdout {\n    exec \"build\" { argv = [\"echo\", target] }\n  }\n}\n"
+    if !compile.CompileSource("dynfe.eus", dyn_fe, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 934
+    }
+    let dfe_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if dfe_len <= 0 { return 935 }
+    let dfeslice = jbuf[0..dfe_len as usize]
+    if !cluster.BytesHasSub(dfeslice, b"\"scatter_from\":\"root.dynfe.list\"") { return 936 }
+    if !cluster.BytesHasSub(dfeslice, b"\"argv\":[\"echo\",\"{{item}}\"]") { return 937 }
+
+    // 3. Bounded loop..until enabled on target kudanetes with loop_max and until_contains.
+    let lp_src = b"pipeline \"lp\" {\n  loop \"l\"(max = 4) {\n    exec \"tick\" { argv = [\"printf\", \"done\"] }\n  } until tick.stdout == \"done\"\n}\n"
+    if !compile.CompileSource("lp.eus", lp_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 940
+    }
+    let lp_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if lp_len <= 0 { return 941 }
+    let lpslice = jbuf[0..lp_len as usize]
+    if !cluster.BytesHasSub(lpslice, b"\"loop_max\":4") { return 942 }
+    if !cluster.BytesHasSub(lpslice, b"\"until_contains\":\"done\"") { return 943 }
+    return 0
+}
+
+func test_provenance_and_warm_pool() -> i32 {
+    // 1. RFC 2104 HMAC-SHA256 known vector (RFC 4231 test case 2: key="Jefe", data="what do ya want for nothing?").
+    var hhex: [64]u8
+    let hn = history.HmacSha256Hex(b"Jefe", b"what do ya want for nothing?", hhex[0..64])
+    if hn != 64 { return 1001 }
+    if str.from_bytes(hhex[0..64]) != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" {
+        return 1002
+    }
+    // 2. Unsigned receipt roundtrip & verify.
+    var rbuf: [4096]u8
+    var msg: [256]u8
+    let ulen = history.WriteProvenanceJSON(
+        b"run-u1", b"pipe", b"abc123", b"ok", b"envfp", b"", 42i64,
+        b"[{\"id\":\"s1\",\"status\":\"ok\",\"exit_code\":0,\"stdout_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]",
+        b"",
+        rbuf[0..4096],
+    )
+    if ulen == 0 { return 1003 }
+    if cluster.BytesHasSub(rbuf[0..ulen], b"hmac_sha256") { return 1004 }
+    if !history.VerifyProvenanceBytes(rbuf[0..ulen], b"", msg[0..256]) { return 1005 }
+    // Missing signature rejected when key is required.
+    if history.VerifyProvenanceBytes(rbuf[0..ulen], b"secret-k", msg[0..256]) { return 1006 }
+
+    // 3. HMAC-signed receipt roundtrip, wrong key reject, tampered byte reject.
+    let slen = history.WriteProvenanceJSON(
+        b"run-s1", b"pipe", b"abc123", b"ok", b"envfp", b"lockhash", 100i64,
+        b"[{\"id\":\"s1\",\"status\":\"ok\",\"exit_code\":0,\"stdout_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]",
+        b"secret-k",
+        rbuf[0..4096],
+    )
+    if slen == 0 { return 1007 }
+    if !cluster.BytesHasSub(rbuf[0..slen], b"\"hmac_sha256\":\"") { return 1008 }
+    if !history.VerifyProvenanceBytes(rbuf[0..slen], b"secret-k", msg[0..256]) { return 1009 }
+    if history.VerifyProvenanceBytes(rbuf[0..slen], b"wrong-key", msg[0..256]) { return 1010 }
+
+    // Flip 1 byte in cost value ("100" -> "200") -> must fail verification.
+    var tampered: [4096]u8
+    for i in 0usize..slen { tampered[i] = rbuf[i] }
+    var flipped = false
+    for i in 0usize..slen - 3 {
+        if tampered[i] == 49u8 && tampered[i + 1] == 48u8 && tampered[i + 2] == 48u8 {
+            tampered[i] = 50u8
+            flipped = true
+            break
+        }
+    }
+    if !flipped { return 1011 }
+    if history.VerifyProvenanceBytes(tampered[0..slen], b"secret-k", msg[0..256]) { return 1012 }
+
+    // 4. Warm adapter pool slot reservation / lookup / close.
+    adapter.ResetWarmPool()
+    let s0 = adapter.ReserveWarmSlot(0usize, "/work/a")
+    if s0 < 0 || adapter.FindWarmSlot(0usize, "/work/a") != s0 { return 1013 }
+    if adapter.ReserveWarmSlot(0usize, "/work/a") != s0 { return 1014 }
+    let s1 = adapter.ReserveWarmSlot(1usize, "/work/b")
+    if s1 < 0 || s1 == s0 { return 1015 }
+    adapter.CloseWarmPool()
+    if adapter.FindWarmSlot(0usize, "/work/a") >= 0 { return 1016 }
     return 0
 }
 
@@ -266,6 +372,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     if rc != 0 { eprintln("FAIL test_egress_manifests_and_shimu_ui code={}", rc); return rc }
     rc = test_kuda_dialect_and_scatter_k8d()
     if rc != 0 { eprintln("FAIL test_kuda_dialect_and_scatter_k8d code={}", rc); return rc }
+    rc = test_provenance_and_warm_pool()
+    if rc != 0 { eprintln("FAIL test_provenance_and_warm_pool code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }
