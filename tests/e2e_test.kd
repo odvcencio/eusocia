@@ -857,9 +857,23 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             kill_bg(kpid)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") {
+        if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.10.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
+           !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected cluster_reachable:true", g_out[0..out_n])
+            return fail("doctor expected reachable v0.10.0 cluster with 1 repo", g_out[0..out_n])
+        }
+
+        var ctop_reg: [5]str
+        ctop_reg[0] = "cluster"; ctop_reg[1] = "top"; ctop_reg[2] = "--dir"; ctop_reg[3] = tmp; ctop_reg[4] = "--json"
+        if !must_ok("cluster top --json (registry)", b, ctop_reg[0..5], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"mode\":\"remote\"") || !b_has(g_out[0..out_n], b"\"demo\"") {
+            kill_bg(kpid)
+            return fail("cluster top json missing demo repo", g_out[0..out_n])
         }
 
         var cimgs: [8]str
@@ -1200,6 +1214,75 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if nz_rc != 7 {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
+        }
+
+        // 13l. v0.10.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        var lc_doc_j: [4]str
+        lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
+        if !must_ok("doctor v0.10.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.10.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
+           !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("doctor v0.10.0 json missing enriched fields", g_out[0..out_n])
+        }
+        var lc_doc_t: [3]str
+        lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
+        if !must_ok("doctor v0.10.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.10.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("doctor v0.10.0 text missing version/reachable", g_out[0..out_n])
+        }
+
+        var ctop_t: [4]str
+        ctop_t[0] = "cluster"; ctop_t[1] = "top"; ctop_t[2] = "--dir"; ctop_t[3] = lc_dir
+        if !must_ok("cluster top text", b, ctop_t[0..4], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"cluster top  mode=remote") ||
+           !b_has(g_out[0..out_n], b"nodes:") ||
+           !b_has(g_out[0..out_n], b"actors:") ||
+           !b_has(g_out[0..out_n], b"jobs/runs:") ||
+           !b_has(g_out[0..out_n], b"registry_images:") ||
+           !b_has(g_out[0..out_n], b"recent_events:") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster top text mismatch", g_out[0..out_n])
+        }
+
+        var ctop_j: [5]str
+        ctop_j[0] = "cluster"; ctop_j[1] = "top"; ctop_j[2] = "--dir"; ctop_j[3] = lc_dir; ctop_j[4] = "--json"
+        if !must_ok("cluster top --json", b, ctop_j[0..5], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"mode\":\"remote\"") ||
+           !b_has(g_out[0..out_n], b"\"nodes\":") ||
+           !b_has(g_out[0..out_n], b"\"actors\":") ||
+           !b_has(g_out[0..out_n], b"\"jobs\":") ||
+           !b_has(g_out[0..out_n], b"\"registry_images\":") ||
+           !b_has(g_out[0..out_n], b"\"repositories\":") ||
+           !b_has(g_out[0..out_n], b"\"recent_events\":") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster top json mismatch", g_out[0..out_n])
+        }
+
+        var ctop_loc: [6]str
+        ctop_loc[0] = "cluster"; ctop_loc[1] = "top"; ctop_loc[2] = "--dir"; ctop_loc[3] = lc_dir
+        ctop_loc[4] = "--local"; ctop_loc[5] = "--json"
+        if !must_ok("cluster top --local --json", b, ctop_loc[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"mode\":\"local\"") || !b_has(g_out[0..out_n], b"\"repositories\":") || !b_has(g_out[0..out_n], b"\"recent_events\":") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster top --local json mismatch", g_out[0..out_n])
         }
 
         var cbak: [5]str

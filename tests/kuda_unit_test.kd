@@ -18,6 +18,8 @@ import (
     eusocia.target
     eusocia.ui
     eusocia.units
+    std.fs as stdfs
+    std.uuid
 )
 
 var g_ast: syntax.AstSlab
@@ -446,6 +448,41 @@ func test_provenance_and_warm_pool() -> i32 {
     return 0
 }
 
+func test_uuid_and_stdfs() -> i32 uses /fs:rw, /clock:ro, /rand:ro {
+    var id1: [64]u8
+    var id2: [64]u8
+    let n1 = journal.NewRunID(id1[0..64])
+    let n2 = journal.NewRunID(id2[0..64])
+    if n1 != 40 || n2 != 40 { return 1101 }
+    if str.from_bytes(id1[0..4]) != "run-" || str.from_bytes(id2[0..4]) != "run-" { return 1102 }
+    if id1[12] != 45u8 || id1[17] != 45u8 || id1[22] != 45u8 || id1[27] != 45u8 { return 1103 }
+    if id1[18] != 52u8 { return 1104 }
+    var same = true
+    for i in 0usize..n1 { if id1[i] != id2[i] { same = false; break } }
+    if same { return 1105 }
+
+    var ubuf: [36]u8
+    let ur = uuid.V4()
+    if ur.err != 0 { return 1106 }
+    let fr = uuid.Format(ur.val, ubuf[0..36])
+    if fr.err != 0 || fr.val != 36 { return 1107 }
+
+    let tdir = "/tmp/eusocia-unit-stdfs-test"
+    let tfile = "/tmp/eusocia-unit-stdfs-test/sample.txt"
+    let er = stdfs.EnsureDir(tdir)
+    if er.err != 0 { return 1108 }
+    let _ = fs.write_file(tfile, b"hello-stdfs") ?? 0usize
+    let sz = stdfs.FileSize(tfile)
+    if sz.err != 0 || sz.val != 11u64 { return 1109 }
+    let rm1 = stdfs.RemoveIfExists(tfile)
+    if rm1.err != 0 { return 1110 }
+    let rm2 = stdfs.RemoveIfExists(tfile)
+    if rm2.err != 0 { return 1111 }
+    let sz2 = stdfs.FileSize(tfile)
+    if sz2.err == 0 { return 1112 }
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
@@ -465,6 +502,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if rc != 0 { eprintln("FAIL test_kuda_dialect_and_scatter_k8d code={}", rc); return rc }
     rc = test_provenance_and_warm_pool()
     if rc != 0 { eprintln("FAIL test_provenance_and_warm_pool code={}", rc); return rc }
+    rc = test_uuid_and_stdfs()
+    if rc != 0 { eprintln("FAIL test_uuid_and_stdfs code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

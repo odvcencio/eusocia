@@ -132,7 +132,7 @@ func send_rpc_err(conn: i32, code: i64, msg: []u8) uses /net:rw {
     let _ = http.WriteJSON(conn, 200, resp_buf[0..w.pos])
 }
 
-func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_dir: str, plan_hash: []u8, redact_labels: bool) uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro {
+func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_dir: str, plan_hash: []u8, redact_labels: bool) uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro {
     let method = j_str(body, b"method")
     var params_slice = b"{}"
     let pf = json.Field(body, b"params")
