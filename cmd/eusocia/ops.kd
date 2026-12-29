@@ -23,6 +23,7 @@ import (
     std.fs as stdfs
     std.json
     std.text
+    std.url
 )
 
 var g_run_state: journal.RunState
@@ -1771,6 +1772,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "exec" { return cmd_cluster_exec(i, argc) }
     if sub == "cron" { return cmd_cluster_cron(i, argc) }
     if sub == "artifacts" { return cmd_cluster_artifacts(i, argc) }
+    if sub == "secret" { return cmd_cluster_secret(i, argc) }
 
     var dir = "."
     var format = "text"
@@ -3758,6 +3760,260 @@ func cmd_cluster_cron(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     }
 
     eprintln("eusocia cluster cron: unknown action {} (want list, add, or delete)", action)
+    return 2
+}
+
+func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster secret <set|list|delete> ...")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var from_env_arg = ""
+    var ns_arg = ""
+    var local_only = false
+    var json_mode = false
+    var pos_args: [8]str
+    var pos_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--local" {
+            local_only = true
+        } else if flags && arg == "--json" {
+            json_mode = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster secret: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster secret: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster secret: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster secret: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--from-env" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster secret: missing --from-env value"); return 2 }
+            from_env_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--from-env=") {
+            from_env_arg = str.slice(arg, 11, arg.len)
+        } else if flags && (arg == "--ns" || arg == "--namespace") {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster secret: missing --ns value"); return 2 }
+            ns_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--ns=") {
+            ns_arg = str.slice(arg, 5, arg.len)
+        } else if flags && str.starts_with(arg, "--namespace=") {
+            ns_arg = str.slice(arg, 12, arg.len)
+        } else if !(flags && str.starts_with(arg, "-")) {
+            if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster secret: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster secret: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    if action == "list" || action == "ls" {
+        var ln = 0usize
+        if use_remote {
+            var http_st = 0i32
+            ln = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/secrets", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster secret list: remote request failed (http {})", http_st)
+                return 1
+            }
+        } else {
+            var t: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t) {
+                eprintln("eusocia cluster secret list: failed to open state in {}", cdir)
+                return 1
+            }
+            ln = cluster.WriteSecretsMetadataJSON(&t, g_out[0..g_out.len])
+        }
+        let arr = g_out[0..ln]
+        if json_mode {
+            if ln == 0 { println("[]") } else { println("{}", str.from_bytes(arr)) }
+            return 0
+        }
+        println("name\tnamespace\tvalue_sha256\tupdated_ms")
+        if arr.len >= 2 && arr[0] == 91u8 {
+            var pos = json.SkipWs(arr, 1)
+            while pos < arr.len && arr[pos] != 93u8 {
+                if arr[pos] == 44u8 { pos = json.SkipWs(arr, pos + 1); continue }
+                let rv = json.ReadValue(arr, pos)
+                if rv.err != 0 { break }
+                let obj = arr[rv.val.start..rv.val.end]
+                println("{}\t{}\t{}\t{}",
+                    str.from_bytes(json_str_or_raw(obj, b"name")),
+                    str.from_bytes(json_str_or_raw(obj, b"namespace")),
+                    str.from_bytes(json_str_or_raw(obj, b"value_sha256")),
+                    str.from_bytes(json_str_or_raw(obj, b"updated_ms")),
+                )
+                pos = json.SkipWs(arr, rv.val.end)
+            }
+        }
+        return 0
+    }
+
+    if action == "set" {
+        if pos_cnt < 1 {
+            eprintln("usage: eusocia cluster secret set <name> [<value>] [--from-env <VAR>] [--ns <ns>] [--dir] [--server] [--token] [--local]")
+            return 2
+        }
+        let sname = pos_args[0]
+        var sval = ""
+        if from_env_arg.len > 0 {
+            sval = env.GetOr(from_env_arg, "")
+            if sval.len == 0 {
+                eprintln("eusocia cluster secret set: env var {} is empty or unset", from_env_arg)
+                return 1
+            }
+        } else if pos_cnt >= 2 {
+            sval = pos_args[1]
+        } else {
+            eprintln("eusocia cluster secret set: value or --from-env <VAR> is required")
+            return 2
+        }
+        var eff_ns = ns_arg
+        if eff_ns.len == 0 { eff_ns = "default" }
+        var w = json.JsonInit(g_ops_tmp.len)
+        json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"name")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"value")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sval.as_bytes())
+        json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        if w.overflow {
+            eprintln("eusocia cluster secret set: payload too large")
+            return 1
+        }
+        if use_remote {
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/secrets", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster secret set: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if json_mode && rn > 0 {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                println("set secret {} (namespace={})", sname, eff_ns)
+            }
+            return 0
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster secret set: failed to open state in {}", cdir)
+            return 1
+        }
+        if cluster.UpsertSecret(&mut t, sname.as_bytes(), eff_ns.as_bytes(), sval.as_bytes(), now_ms) < 0 {
+            eprintln("eusocia cluster secret set: invalid secret name or value")
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        let _ = cluster.EmitClusterEvent(now_ms, b"secret.set", sname.as_bytes(), eff_ns.as_bytes())
+        if json_mode {
+            println("{\"ok\":true,\"name\":\"{}\",\"namespace\":\"{}\"}", sname, eff_ns)
+        } else {
+            println("set secret {} (namespace={})", sname, eff_ns)
+        }
+        return 0
+    }
+
+    if action == "delete" || action == "rm" {
+        if pos_cnt < 1 {
+            eprintln("usage: eusocia cluster secret delete <name> [--dir] [--server] [--token] [--local]")
+            return 2
+        }
+        let sname = pos_args[0]
+        if use_remote {
+            var enc_b: [256]u8
+            let er = url.PercentEncode(sname.as_bytes(), enc_b[0..256])
+            if er.err != 0 {
+                eprintln("eusocia cluster secret delete: invalid secret name")
+                return 1
+            }
+            var pbuf: [320]u8
+            var pp = copy_bytes_into(pbuf[0..320], b"/api/v1/secrets/")
+            pp = pp + copy_bytes_into(pbuf[pp..320], enc_b[0..er.val])
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"DELETE", pbuf[0..pp], r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st != 204 && (http_st < 200 || http_st >= 300) {
+                eprintln("eusocia cluster secret delete: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if json_mode {
+                println("{\"deleted\":true,\"name\":\"{}\"}", sname)
+            } else {
+                println("deleted secret {}", sname)
+            }
+            return 0
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster secret delete: failed to open state in {}", cdir)
+            return 1
+        }
+        if !cluster.DeleteSecret(&mut t, sname.as_bytes()) {
+            eprintln("eusocia cluster secret delete: secret {} not found", sname)
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        let _ = cluster.EmitClusterEvent(now_ms, b"secret.deleted", sname.as_bytes(), b"")
+        if json_mode {
+            println("{\"deleted\":true,\"name\":\"{}\"}", sname)
+        } else {
+            println("deleted secret {}", sname)
+        }
+        return 0
+    }
+
+    eprintln("eusocia cluster secret: unknown action {} (want set, list, or delete)", action)
     return 2
 }
 

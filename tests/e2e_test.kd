@@ -549,12 +549,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         }
     }
 
-    // 9. DeltaDB cluster self-check, status (14 tables), egress EUS5102 & budget EUS5101
+    // 9. DeltaDB cluster self-check, status (15 tables), egress EUS5102 & budget EUS5101
     var csc: [2]str; csc[0] = "cluster"; csc[1] = "self-check"
     if !must_ok("cluster self-check", b, csc[0..2], &mut out_n) { return 1 }
     var csc_st: [3]str; csc_st[0] = "cluster"; csc_st[1] = "status"; csc_st[2] = "--json"
     if !must_ok("cluster status --json", b, csc_st[0..3], &mut out_n) { return 1 }
-    if !b_has(g_out[0..out_n], b"\"tables\":14") { return fail("expected 14 cluster tables", g_out[0..out_n]) }
+    if !b_has(g_out[0..out_n], b"\"tables\":15") || !b_has(g_out[0..out_n], b"\"secrets\":0") { return fail("expected 15 cluster tables including secrets", g_out[0..out_n]) }
 
     var cdir_b: [512]u8
     let cdir = join_p(tmp, b"clust", cdir_b[0..512])
@@ -654,7 +654,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     }
     // WebMCP JSON-RPC: inspect_cluster, get_cluster_events & -32009 revision conflict
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_cluster\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
-    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":14") {
+    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":15") || !b_has(g_http[0..hn], b"\"secrets\":0") {
         kill_bg(ui_pid)
         return fail("MCP inspect_cluster", g_http[0..hn])
     }
@@ -871,11 +871,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.11.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.12.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.11.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable v0.12.0 cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1229,28 +1229,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
-        // 13l. v0.11.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        // 13l. v0.12.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
         var lc_doc_j: [4]str
         lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
-        if !must_ok("doctor v0.11.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+        if !must_ok("doctor v0.12.0 live json", b, lc_doc_j[0..4], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.11.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.12.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.11.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor v0.12.0 json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.11.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor v0.12.0 live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.11.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.12.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.11.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor v0.12.0 text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -1373,6 +1373,65 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if art_got_n != (art_payload.len as i64) || str.from_bytes(art_got_buf[0..art_got_n as usize]) != str.from_bytes(art_payload) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("cluster artifacts get content mismatch", art_got_buf[0..art_got_n as usize])
+        }
+
+        // 13o. v0.12.0 `eusocia cluster secret` (set -> list --json metadata-only -> run --cluster auto with injection & [REDACTED] -> delete -> verify deleted)
+        var sec_set: [7]str
+        sec_set[0] = "cluster"; sec_set[1] = "secret"; sec_set[2] = "set"
+        sec_set[3] = "DEMO_EUS_KEY"; sec_set[4] = "eus-top-secret-88"
+        sec_set[5] = "--dir"; sec_set[6] = lc_dir
+        if !must_ok("cluster secret set", b, sec_set[0..7], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        var sec_list: [6]str
+        sec_list[0] = "cluster"; sec_list[1] = "secret"; sec_list[2] = "list"
+        sec_list[3] = "--dir"; sec_list[4] = lc_dir; sec_list[5] = "--json"
+        if !must_ok("cluster secret list --json", b, sec_list[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"name\":\"DEMO_EUS_KEY\"") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster secret list missing DEMO_EUS_KEY", g_out[0..out_n])
+        }
+        if b_has(g_out[0..out_n], b"eus-top-secret-88") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster secret list leaked raw secret value", g_out[0..out_n])
+        }
+        var sec_wf_b: [512]u8
+        let sec_wf = join_p(tmp, b"secret_probe.eus", sec_wf_b[0..512])
+        let sec_src = b"pipeline \"sec_probe\" {\n  exec \"probe\" {\n    env = { DEMO_EUS_KEY = secret(\"DEMO_EUS_KEY\") }\n    argv = [\"/bin/sh\", \"-c\", \"echo len=${#DEMO_EUS_KEY} val=$DEMO_EUS_KEY\"]\n  }\n}\n"
+        let _ = fs.write_file(sec_wf, sec_src)
+        var sec_run: [6]str
+        sec_run[0] = "run"; sec_run[1] = "--dir"; sec_run[2] = lc_dir
+        sec_run[3] = "--cluster"; sec_run[4] = "auto"; sec_run[5] = sec_wf
+        if !must_ok("run --cluster auto with secret", b, sec_run[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"len=17") || !b_has(g_out[0..out_n], b"[REDACTED]") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("run --cluster auto secret output missing len=17 or [REDACTED]", g_out[0..out_n])
+        }
+        if b_has(g_out[0..out_n], b"eus-top-secret-88") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("run --cluster auto leaked raw secret value", g_out[0..out_n])
+        }
+        var sec_del: [6]str
+        sec_del[0] = "cluster"; sec_del[1] = "secret"; sec_del[2] = "delete"
+        sec_del[3] = "DEMO_EUS_KEY"; sec_del[4] = "--dir"; sec_del[5] = lc_dir
+        if !must_ok("cluster secret delete", b, sec_del[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !must_ok("cluster secret list after delete", b, sec_list[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if b_has(g_out[0..out_n], b"DEMO_EUS_KEY") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster secret DEMO_EUS_KEY should be deleted", g_out[0..out_n])
         }
 
         var cbak: [5]str
