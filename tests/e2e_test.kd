@@ -617,9 +617,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         return fail("webmcp.json", g_http[0..hn])
     }
     let tools_f = json.Field(g_http[0..hn], b"tools")
-    if tools_f.err != 0 || count_json_array_objects(g_http[tools_f.val.start..tools_f.val.end]) != 16 || !b_has(g_http[0..hn], b"\"get_cluster_events\"") {
+    if tools_f.err != 0 || count_json_array_objects(g_http[tools_f.val.start..tools_f.val.end]) != 18 ||
+       !b_has(g_http[0..hn], b"\"get_cluster_events\"") ||
+       !b_has(g_http[0..hn], b"\"list_cluster_cron\"") ||
+       !b_has(g_http[0..hn], b"\"list_cluster_artifacts\"") {
         kill_bg(ui_pid)
-        return fail("expected 16 webmcp tools including get_cluster_events", g_http[0..hn])
+        return fail("expected 18 webmcp tools including list_cluster_cron and list_cluster_artifacts", g_http[0..hn])
     }
     hn = cluster.HttpCall(ui_addr, b"GET", b"/", b"", b"", b"", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"<!doctype html>") || !b_has(g_http[0..hn], b"Shimu") {
@@ -659,6 +662,16 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if hst != 200 || !b_has(g_http[0..hn], b"\"events\":[") || !b_has(g_http[0..hn], b"\"last_id\":") {
         kill_bg(ui_pid)
         return fail("MCP get_cluster_events", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_cluster_cron\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"\"crons\":[") {
+        kill_bg(ui_pid)
+        return fail("MCP list_cluster_cron", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_cluster_artifacts\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"\"artifacts\":[") {
+        kill_bg(ui_pid)
+        return fail("MCP list_cluster_artifacts", g_http[0..hn])
     }
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"start\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"\"status\":\"waiting\"") {
@@ -858,11 +871,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.10.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.11.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.10.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable v0.11.0 cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1216,28 +1229,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
-        // 13l. v0.10.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        // 13l. v0.11.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
         var lc_doc_j: [4]str
         lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
-        if !must_ok("doctor v0.10.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+        if !must_ok("doctor v0.11.0 live json", b, lc_doc_j[0..4], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.10.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.11.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.10.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor v0.11.0 json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.10.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor v0.11.0 live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.10.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.11.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.10.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor v0.11.0 text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -1283,6 +1296,83 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if !b_has(g_out[0..out_n], b"\"mode\":\"local\"") || !b_has(g_out[0..out_n], b"\"repositories\":") || !b_has(g_out[0..out_n], b"\"recent_events\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("cluster top --local json mismatch", g_out[0..out_n])
+        }
+
+        // 13m. v0.11.0 `eusocia cluster cron` (add -> list --json -> delete -> verify deleted)
+        var cr_add: [11]str
+        cr_add[0] = "cluster"; cr_add[1] = "cron"; cr_add[2] = "add"; cr_add[3] = "eus-cron"
+        cr_add[4] = "--every"; cr_add[5] = "60"; cr_add[6] = "--dir"; cr_add[7] = lc_dir
+        cr_add[8] = "--"; cr_add[9] = "/bin/echo"; cr_add[10] = "eus-tick"
+        if !must_ok("cluster cron add", b, cr_add[0..11], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        var cr_list: [6]str
+        cr_list[0] = "cluster"; cr_list[1] = "cron"; cr_list[2] = "list"
+        cr_list[3] = "--dir"; cr_list[4] = lc_dir; cr_list[5] = "--json"
+        if !must_ok("cluster cron list --json", b, cr_list[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"name\":\"eus-cron\"") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster cron list missing eus-cron", g_out[0..out_n])
+        }
+        var cr_del: [6]str
+        cr_del[0] = "cluster"; cr_del[1] = "cron"; cr_del[2] = "delete"; cr_del[3] = "eus-cron"
+        cr_del[4] = "--dir"; cr_del[5] = lc_dir
+        if !must_ok("cluster cron delete", b, cr_del[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !must_ok("cluster cron list after delete", b, cr_list[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if b_has(g_out[0..out_n], b"eus-cron") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster cron eus-cron should be deleted", g_out[0..out_n])
+        }
+
+        // 13n. v0.11.0 `eusocia cluster artifacts` (put -> list --json -> get -o -> exact match)
+        var art_in_b: [512]u8
+        let art_in = join_p(tmp, b"art_notes.txt", art_in_b[0..512])
+        var art_out_b: [512]u8
+        let art_out = join_p(tmp, b"art_notes_got.txt", art_out_b[0..512])
+        let art_payload = b"eusocia-v0110-artifact-roundtrip\nline-2\n"
+        let _ = fs.write_file(art_in, art_payload)
+        var ar_put: [8]str
+        ar_put[0] = "cluster"; ar_put[1] = "artifacts"; ar_put[2] = "put"
+        ar_put[3] = "r-eus-11"; ar_put[4] = "notes.txt"; ar_put[5] = art_in
+        ar_put[6] = "--dir"; ar_put[7] = lc_dir
+        if !must_ok("cluster artifacts put", b, ar_put[0..8], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        var ar_list: [7]str
+        ar_list[0] = "cluster"; ar_list[1] = "artifacts"; ar_list[2] = "list"; ar_list[3] = "r-eus-11"
+        ar_list[4] = "--dir"; ar_list[5] = lc_dir; ar_list[6] = "--json"
+        if !must_ok("cluster artifacts list --json", b, ar_list[0..7], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"r-eus-11/notes.txt") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster artifacts list missing r-eus-11/notes.txt", g_out[0..out_n])
+        }
+        var ar_get: [9]str
+        ar_get[0] = "cluster"; ar_get[1] = "artifacts"; ar_get[2] = "get"
+        ar_get[3] = "r-eus-11"; ar_get[4] = "notes.txt"; ar_get[5] = "-o"; ar_get[6] = art_out
+        ar_get[7] = "--dir"; ar_get[8] = lc_dir
+        if !must_ok("cluster artifacts get -o", b, ar_get[0..9], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        var art_got_buf: [256]u8
+        let art_got_n = read_file_all(art_out, art_got_buf[0..256])
+        if art_got_n != (art_payload.len as i64) || str.from_bytes(art_got_buf[0..art_got_n as usize]) != str.from_bytes(art_payload) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster artifacts get content mismatch", art_got_buf[0..art_got_n as usize])
         }
 
         var cbak: [5]str

@@ -27,7 +27,7 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.10.0
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.11.0
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
 dist/eusocia inspect .eusocia/runs/<run-id>/provenance.json
@@ -49,6 +49,12 @@ dist/eusocia cluster submit pipeline.eus
 dist/eusocia cluster logs <job-id> --follow
 dist/eusocia cluster events --follow
 dist/eusocia cluster exec <actor-id> -- /bin/echo hello
+dist/eusocia cluster cron list --json
+dist/eusocia cluster cron add tick --every 60 -- /bin/echo ok
+dist/eusocia cluster cron delete tick
+dist/eusocia cluster artifacts put <run-id> notes.txt ./notes.txt
+dist/eusocia cluster artifacts list <run-id> --json
+dist/eusocia cluster artifacts get <run-id> notes.txt -o ./out.txt
 dist/eusocia cluster gc --dry-run
 ```
 

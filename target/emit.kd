@@ -736,6 +736,147 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
     json.ObjEnd(w, dst)
 }
 
+func collect_secret_name(
+    name: []u8,
+    mut buf: []mut u8,
+    mut offs: []mut u32,
+    mut lens: []mut u32,
+    mut used: &mut usize,
+    mut cnt: &mut usize,
+) {
+    if name.len == 0 { return }
+    for i in 0usize..*cnt {
+        let off = offs[i] as usize
+        let slen = lens[i] as usize
+        if emit_bytes_eq(buf[off..off + slen], name) {
+            return
+        }
+    }
+    if *cnt < offs.len && *used + name.len <= buf.len {
+        let off = *used
+        for k in 0usize..name.len { buf[off + k] = name[k] }
+        offs[*cnt] = off as u32
+        lens[*cnt] = name.len as u32
+        *used = off + name.len
+        *cnt = *cnt + 1
+    }
+}
+
+func collect_secret_value(
+    p: &ir.Program,
+    vi: u32,
+    mut buf: []mut u8,
+    mut offs: []mut u32,
+    mut lens: []mut u32,
+    mut used: &mut usize,
+    mut cnt: &mut usize,
+) {
+    if vi == ir.NONE_IDX || (vi as usize) >= p.ValueCount { return }
+    let v = p.Values[vi as usize]
+    if v.Kind == ir.ValueKind.SecretRef {
+        collect_secret_name(ir.GetBytes(p, v.Text), buf, offs, lens, used, cnt)
+        return
+    }
+    if v.Kind == ir.ValueKind.List {
+        for i in 0u32..v.ListCount {
+            collect_secret_value(p, p.ListVals[(v.ListStart + i) as usize], buf, offs, lens, used, cnt)
+        }
+        return
+    }
+    if v.Kind == ir.ValueKind.Map {
+        for i in 0u32..v.MapCount {
+            collect_secret_value(p, p.MapVals[(v.MapStart + i) as usize].ValIdx, buf, offs, lens, used, cnt)
+        }
+    }
+}
+
+func collect_secret_expr(
+    p: &ir.Program,
+    ei: u32,
+    depth: u32,
+    mut buf: []mut u8,
+    mut offs: []mut u32,
+    mut lens: []mut u32,
+    mut used: &mut usize,
+    mut cnt: &mut usize,
+) {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount || depth > 64u32 { return }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal {
+        collect_secret_value(p, ex.LitIdx, buf, offs, lens, used, cnt)
+        return
+    }
+    if ex.Kind == ir.ExprKind.Call {
+        let callee = ir.GetStr(p, ex.Ident)
+        if (callee == "secret" || callee == "SECRET") && ex.ArgCount > 0u32 {
+            let a0 = p.ExprArgs[ex.ArgStart as usize]
+            let sname = expr_lit_str_bytes(p, a0)
+            if sname.len > 0 {
+                collect_secret_name(sname, buf, offs, lens, used, cnt)
+            } else if (a0 as usize) < p.ExprCount {
+                collect_secret_name(ir.GetBytes(p, p.Exprs[a0 as usize].Ident), buf, offs, lens, used, cnt)
+            }
+            return
+        }
+        for i in 0u32..ex.ArgCount {
+            collect_secret_expr(p, p.ExprArgs[(ex.ArgStart + i) as usize], depth + 1u32, buf, offs, lens, used, cnt)
+        }
+        return
+    }
+    if ex.Kind == ir.ExprKind.Binary || ex.Kind == ir.ExprKind.Pipe {
+        collect_secret_expr(p, ex.Target, depth + 1u32, buf, offs, lens, used, cnt)
+        collect_secret_expr(p, ex.Right, depth + 1u32, buf, offs, lens, used, cnt)
+        for i in 0u32..ex.ArgCount {
+            collect_secret_expr(p, p.ExprArgs[(ex.ArgStart + i) as usize], depth + 1u32, buf, offs, lens, used, cnt)
+        }
+        return
+    }
+    if ex.Kind == ir.ExprKind.Unary || ex.Kind == ir.ExprKind.Select {
+        collect_secret_expr(p, ex.Target, depth + 1u32, buf, offs, lens, used, cnt)
+        return
+    }
+    if ex.Kind == ir.ExprKind.List || ex.Kind == ir.ExprKind.Interp {
+        for i in 0u32..ex.ArgCount {
+            collect_secret_expr(p, p.ExprArgs[(ex.ArgStart + i) as usize], depth + 1u32, buf, offs, lens, used, cnt)
+        }
+        return
+    }
+    if ex.Kind == ir.ExprKind.Record {
+        for i in 0u32..ex.RecCount {
+            collect_secret_expr(p, p.MapExprs[(ex.RecStart + i) as usize].ExprIdx, depth + 1u32, buf, offs, lens, used, cnt)
+        }
+    }
+}
+
+func emit_k8d_secrets(p: &ir.Program, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    var sec_buf: [4096]u8
+    var sec_offs: [64]u32
+    var sec_lens: [64]u32
+    var sec_used = 0usize
+    var sec_cnt = 0usize
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        for ci in 0u32..n.ConfigCount {
+            collect_secret_expr(p, p.Attrs[(n.ConfigStart + ci) as usize].ExprIdx, 0u32, sec_buf[0..4096], sec_offs[0..64], sec_lens[0..64], &mut sec_used, &mut sec_cnt)
+        }
+        for ii in 0u32..n.InputCount {
+            collect_secret_expr(p, p.Bindings[(n.InputStart + ii) as usize].ExprIdx, 0u32, sec_buf[0..4096], sec_offs[0..64], sec_lens[0..64], &mut sec_used, &mut sec_cnt)
+        }
+        if n.Controls.HasCondition {
+            collect_secret_expr(p, n.Controls.ConditionIdx, 0u32, sec_buf[0..4096], sec_offs[0..64], sec_lens[0..64], &mut sec_used, &mut sec_cnt)
+        }
+    }
+    if sec_cnt == 0 { return }
+    json.Key(w, dst, b"secrets")
+    json.ArrBegin(w, dst)
+    for i in 0usize..sec_cnt {
+        let off = sec_offs[i] as usize
+        let slen = sec_lens[i] as usize
+        json.StrVal(w, dst, sec_buf[off..off + slen])
+    }
+    json.ArrEnd(w, dst)
+}
+
 func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
     var hbuf: [64]u8
     let hlen = ir.SemanticHash(p, hbuf[0..64])
@@ -775,6 +916,9 @@ func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
             break
         }
     }
+
+    // Emit deduplicated top-level secret names (never values).
+    emit_k8d_secrets(p, &mut w, dst)
 
     json.Key(&mut w, dst, b"steps")
     json.ArrBegin(&mut w, dst)

@@ -19,6 +19,7 @@ import (
     eusocia.ui
     eusocia.units
     std.base64
+    std.env
     std.fs as stdfs
     std.json
     std.text
@@ -71,9 +72,9 @@ func copy_bytes_into(mut dst: []mut u8, src: []u8) -> usize {
 func read_trimmed_file(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
     if !fs.exists(path) { return 0 }
     var raw: [512]u8
-    let rr = stdfs.ReadFileAll(path, raw[0..512])
-    if rr.err != 0 || rr.val == 0 { return 0 }
-    return copy_bytes_into(dst, trim_ascii_ws(raw[0..rr.val]))
+    let rr = stdfs.ReadTrimmed(path, raw[0..512])
+    if rr.err != 0 || rr.val.len == 0 { return 0 }
+    return copy_bytes_into(dst, rr.val)
 }
 
 func resolve_cluster_conn(
@@ -91,7 +92,7 @@ func resolve_cluster_conn(
         let ep_path = join_sub(dir, b".k8d/endpoint", ep_buf[0..600])
         a_len = read_trimmed_file(ep_path, addr_buf)
         if a_len == 0 {
-            let env_ep = os.env("KUDANETES_CLUSTER") ?? ""
+            let env_ep = env.GetOr("KUDANETES_CLUSTER", "")
             a_len = copy_bytes_into(addr_buf, trim_ascii_ws(env_ep.as_bytes()))
         }
         if a_len == 0 {
@@ -109,8 +110,8 @@ func resolve_cluster_conn(
         *tok_out = str.from_bytes(tok_buf[0..t_len])
         return true
     }
-    let env_tok = os.env("KUDANETES_TOKEN") ?? ""
-    if env_tok.len > 0 {
+    if env.Has("KUDANETES_TOKEN") {
+        let env_tok = env.GetOr("KUDANETES_TOKEN", "")
         let t_len = copy_bytes_into(tok_buf, trim_ascii_ws(env_tok.as_bytes()))
         *tok_out = str.from_bytes(tok_buf[0..t_len])
         return true
@@ -123,17 +124,17 @@ func resolve_cluster_conn(
 }
 
 func find_kuda_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
-    let env_kb = os.env("KUDA_BIN") ?? ""
+    let env_kb = env.GetOr("KUDA_BIN", "")
     if env_kb.len > 0 && fs.exists(env_kb) {
         let n = copy_bytes_into(dst, env_kb.as_bytes())
         return str.from_bytes(dst[0..n])
     }
-    let env_k = os.env("KUDA") ?? ""
+    let env_k = env.GetOr("KUDA", "")
     if env_k.len > 0 && fs.exists(env_k) {
         let n = copy_bytes_into(dst, env_k.as_bytes())
         return str.from_bytes(dst[0..n])
     }
-    let path_env = os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let path_env = env.GetOr("PATH", "/usr/local/bin:/usr/bin:/bin")
     let pb = path_env.as_bytes()
     var s = 0usize
     while s <= pb.len {
@@ -149,7 +150,7 @@ func find_kuda_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
         if e >= pb.len { break }
         s = e + 1
     }
-    let home = os.env("HOME") ?? ""
+    let home = env.GetOr("HOME", "")
     if home.len > 0 {
         let cand = join_sub(home, b".local/bin/kuda", dst)
         if fs.exists(cand) { return cand }
@@ -658,7 +659,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
             }
         }
         let _ = journal.RecordEvent(opts.RunsDir, &mut g_run_state, "run_completed", b"", st_b, b"kudanetes")
-        let prov_key = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+        let prov_key = env.GetOr("EUSOCIA_PROVENANCE_KEY", "")
         let prov_n = history.WriteProvenanceForRun(opts.RunsDir, &g_run_state, "kudanetes", lpath, prov_key.as_bytes(), g_prov_buf[0..g_prov_buf.len])
         if prov_n > 0 {
             var apath_b: [320]u8
@@ -1220,7 +1221,7 @@ func cmd_cron(start_i: usize, argc: usize) -> i32 uses /fs:rw, /env:ro, /io/stdo
     }
     var home_buf: [512]u8
     if unit_dir.len == 0 {
-        let home = os.env("HOME") ?? "."
+        let home = env.GetOr("HOME", ".")
         unit_dir = join_sub(home, b".config/systemd/user", home_buf[0..512])
     }
     var svc_name: [160]u8
@@ -1768,6 +1769,8 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "logs" { return cmd_cluster_logs(i, argc) }
     if sub == "events" { return cmd_cluster_events(i, argc) }
     if sub == "exec" { return cmd_cluster_exec(i, argc) }
+    if sub == "cron" { return cmd_cluster_cron(i, argc) }
+    if sub == "artifacts" { return cmd_cluster_artifacts(i, argc) }
 
     var dir = "."
     var format = "text"
@@ -2145,17 +2148,17 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, backup, restore, gc, logs, events, exec, images, apply, get, submit, self-check, doctor)", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, images, apply, get, submit, self-check, doctor)", sub)
     return 2
 }
 
 func find_k8d_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
-    let env_kb = os.env("KUDANETES_BIN") ?? ""
+    let env_kb = env.GetOr("KUDANETES_BIN", "")
     if env_kb.len > 0 && fs.exists(env_kb) {
         let n = copy_bytes_into(dst, env_kb.as_bytes())
         return str.from_bytes(dst[0..n])
     }
-    let path_env = os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let path_env = env.GetOr("PATH", "/usr/local/bin:/usr/bin:/bin")
     let pb = path_env.as_bytes()
     var s = 0usize
     while s <= pb.len {
@@ -2174,7 +2177,7 @@ func find_k8d_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
         if e >= pb.len { break }
         s = e + 1
     }
-    let home = os.env("HOME") ?? ""
+    let home = env.GetOr("HOME", "")
     if home.len > 0 {
         let c1 = join_sub(home, b".local/bin/k8d", dst)
         if fs.exists(c1) { return c1 }
@@ -3525,6 +3528,493 @@ func cmd_cluster_exec(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     return exit_code
 }
 
+func cmd_cluster_cron(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster cron <list|add|delete> ...")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_only = false
+    var json_mode = false
+    var name = ""
+    var every_secs = 0i64
+    var image = ""
+    var cmd_args: [32]str
+    var cmd_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if !flags {
+            if cmd_cnt < 32 { cmd_args[cmd_cnt] = arg; cmd_cnt = cmd_cnt + 1 }
+        } else if arg == "--" {
+            flags = false
+        } else if arg == "--local" {
+            local_only = true
+        } else if arg == "--json" {
+            json_mode = true
+        } else if arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cron: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cron: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cron: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cron: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if arg == "--every" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cron: missing --every value"); return 2 }
+            every_secs = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        } else if str.starts_with(arg, "--every=") {
+            every_secs = text.ParseInt(str.slice(arg, 8, arg.len).as_bytes()) ?? 0i64
+        } else if arg == "--image" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cron: missing --image value"); return 2 }
+            image = os.argv(i)
+        } else if str.starts_with(arg, "--image=") {
+            image = str.slice(arg, 8, arg.len)
+        } else if name.len == 0 && !str.starts_with(arg, "-") {
+            name = arg
+        } else {
+            eprintln("eusocia cluster cron: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster cron: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+
+    if action == "list" {
+        var ln = 0usize
+        if use_remote {
+            var http_st = 0i32
+            ln = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/cron", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster cron list: remote request failed (http {})", http_st)
+                return 1
+            }
+        } else {
+            var t: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t) {
+                eprintln("eusocia cluster cron list: failed to open state in {}", cdir)
+                return 1
+            }
+            ln = cluster.WriteResourceJSON(&t, "crons", g_out[0..g_out.len])
+        }
+        let arr = g_out[0..ln]
+        if json_mode {
+            if ln == 0 { println("[]") } else { println("{}", str.from_bytes(arr)) }
+            return 0
+        }
+        println("name\tinterval_ms\tenabled\trun_count\tlast_run_id")
+        if arr.len >= 2 && arr[0] == 91u8 {
+            var pos = json.SkipWs(arr, 1)
+            while pos < arr.len && arr[pos] != 93u8 {
+                if arr[pos] == 44u8 { pos = json.SkipWs(arr, pos + 1); continue }
+                let rv = json.ReadValue(arr, pos)
+                if rv.err != 0 { break }
+                let obj = arr[rv.val.start..rv.val.end]
+                println("{}\t{}\t{}\t{}\t{}",
+                    str.from_bytes(json_str_or_raw(obj, b"name")),
+                    str.from_bytes(json_str_or_raw(obj, b"interval_ms")),
+                    str.from_bytes(json_str_or_raw(obj, b"enabled")),
+                    str.from_bytes(json_str_or_raw(obj, b"run_count")),
+                    str.from_bytes(json_str_or_raw(obj, b"last_run_id")),
+                )
+                pos = json.SkipWs(arr, rv.val.end)
+            }
+        }
+        return 0
+    }
+
+    if action == "add" {
+        if name.len == 0 || every_secs <= 0i64 || cmd_cnt == 0 {
+            eprintln("usage: eusocia cluster cron add <name> --every <seconds> [--image <img_ref>] [--dir] [--server] [--token] [--local] -- <cmd...>")
+            return 2
+        }
+        var w = json.JsonInit(g_ops_tmp.len)
+        json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"name")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], name.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"every_seconds")
+        json.I64Val(&mut w, g_ops_tmp[0..g_ops_tmp.len], every_secs)
+        if image.len > 0 {
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"image")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], image.as_bytes())
+        }
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"argv")
+        json.ArrBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        for k in 0usize..cmd_cnt {
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], cmd_args[k].as_bytes())
+        }
+        json.ArrEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        if w.overflow {
+            eprintln("eusocia cluster cron add: payload too large")
+            return 1
+        }
+        if use_remote {
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/cron", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster cron add: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if json_mode && rn > 0 {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                println("added cron job {} (every {}s)", name, every_secs)
+            }
+            return 0
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster cron add: failed to open state in {}", cdir)
+            return 1
+        }
+        var cname_b: [128]u8
+        var cname_n = 0usize
+        var civ_ms = 0i64
+        if !cluster.CreateCronJobFromJSON(&mut t, g_ops_tmp[0..w.pos], cname_b[0..128], &mut cname_n, &mut civ_ms) {
+            eprintln("eusocia cluster cron add: invalid cron job {}", name)
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        if json_mode {
+            println("{\"ok\":true,\"name\":\"{}\",\"interval_ms\":{},\"every_seconds\":{}}", str.from_bytes(cname_b[0..cname_n]), civ_ms, civ_ms / 1000i64)
+        } else {
+            println("added cron job {} (every {}s)", str.from_bytes(cname_b[0..cname_n]), civ_ms / 1000i64)
+        }
+        return 0
+    }
+
+    if action == "delete" {
+        if name.len == 0 {
+            eprintln("usage: eusocia cluster cron delete <name> [--dir] [--server] [--token] [--local]")
+            return 2
+        }
+        if use_remote {
+            var pbuf: [256]u8
+            var pp = copy_bytes_into(pbuf[0..256], b"/api/v1/cron/")
+            pp = pp + copy_bytes_into(pbuf[pp..256], name.as_bytes())
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"DELETE", pbuf[0..pp], r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster cron delete: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            println("deleted cron job {}", name)
+            return 0
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster cron delete: failed to open state in {}", cdir)
+            return 1
+        }
+        if !cluster.DeleteCronJob(&mut t, name.as_bytes()) {
+            eprintln("eusocia cluster cron delete: cron job {} not found", name)
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        println("deleted cron job {}", name)
+        return 0
+    }
+
+    eprintln("eusocia cluster cron: unknown action {} (want list, add, or delete)", action)
+    return 2
+}
+
+func cmd_cluster_artifacts(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster artifacts <list|put|get> ...")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_only = false
+    var json_mode = false
+    var out_path = ""
+    var pos_args: [8]str
+    var pos_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--local" {
+            local_only = true
+        } else if flags && arg == "--json" {
+            json_mode = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster artifacts: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster artifacts: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster artifacts: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster artifacts: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && (arg == "-o" || arg == "--output") {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster artifacts: missing -o value"); return 2 }
+            out_path = os.argv(i)
+        } else if flags && str.starts_with(arg, "--output=") {
+            out_path = str.slice(arg, 9, arg.len)
+        } else if !(flags && str.starts_with(arg, "-")) {
+            if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster artifacts: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster artifacts: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    if action == "list" {
+        var run_id = ""
+        if pos_cnt > 0 { run_id = pos_args[0] }
+        var ln = 0usize
+        if use_remote {
+            var qbuf: [256]u8
+            var qp = copy_bytes_into(qbuf[0..256], b"/api/v1/artifacts")
+            if run_id.len > 0 {
+                qp = qp + copy_bytes_into(qbuf[qp..256], b"?run_id=")
+                qp = qp + copy_bytes_into(qbuf[qp..256], run_id.as_bytes())
+            }
+            var http_st = 0i32
+            ln = cluster.HttpCallFollowRedirect(r_addr, b"GET", qbuf[0..qp], r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster artifacts list: remote request failed (http {})", http_st)
+                return 1
+            }
+        } else {
+            var t: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t) {
+                eprintln("eusocia cluster artifacts list: failed to open state in {}", cdir)
+                return 1
+            }
+            ln = cluster.WriteArtifactsJSON(&t, run_id.as_bytes(), g_out[0..g_out.len])
+        }
+        let arr = g_out[0..ln]
+        if json_mode {
+            if ln == 0 { println("[]") } else { println("{}", str.from_bytes(arr)) }
+            return 0
+        }
+        println("key\trun_id\tdigest\tsize_bytes")
+        if arr.len >= 2 && arr[0] == 91u8 {
+            var pos = json.SkipWs(arr, 1)
+            while pos < arr.len && arr[pos] != 93u8 {
+                if arr[pos] == 44u8 { pos = json.SkipWs(arr, pos + 1); continue }
+                let rv = json.ReadValue(arr, pos)
+                if rv.err != 0 { break }
+                let obj = arr[rv.val.start..rv.val.end]
+                println("{}\t{}\t{}\t{}",
+                    str.from_bytes(json_str_or_raw(obj, b"key")),
+                    str.from_bytes(json_str_or_raw(obj, b"run_id")),
+                    str.from_bytes(json_str_or_raw(obj, b"digest")),
+                    str.from_bytes(json_str_or_raw(obj, b"size_bytes")),
+                )
+                pos = json.SkipWs(arr, rv.val.end)
+            }
+        }
+        return 0
+    }
+
+    if action == "put" {
+        if pos_cnt < 3 {
+            eprintln("usage: eusocia cluster artifacts put <run_id> <name> <file_path> [--dir] [--server] [--token] [--local]")
+            return 2
+        }
+        let run_id = pos_args[0]
+        let name = pos_args[1]
+        let file_path = pos_args[2]
+        let rn = read_file_into(file_path, g_src[0..MAX_SOURCE])
+        if rn < 0 {
+            eprintln("eusocia cluster artifacts put: cannot read {}", file_path)
+            return 1
+        }
+        let data = g_src[0..rn as usize]
+        var key_b: [256]u8
+        var kp = copy_bytes_into(key_b[0..256], run_id.as_bytes())
+        if kp < 256 { key_b[kp] = 47u8; kp = kp + 1 }
+        kp = kp + copy_bytes_into(key_b[kp..256], name.as_bytes())
+        let key = key_b[0..kp]
+
+        if use_remote {
+            var qbuf: [512]u8
+            var qp = copy_bytes_into(qbuf[0..512], b"/api/v1/artifacts?key=")
+            qp = qp + copy_bytes_into(qbuf[qp..512], key)
+            qp = qp + copy_bytes_into(qbuf[qp..512], b"&run_id=")
+            qp = qp + copy_bytes_into(qbuf[qp..512], run_id.as_bytes())
+            qp = qp + copy_bytes_into(qbuf[qp..512], b"&content_type=application%2Foctet-stream")
+            var http_st = 0i32
+            let resp_n = cluster.HttpCallFollowRedirect(r_addr, b"POST", qbuf[0..qp], r_tok.as_bytes(), b"application/octet-stream", data, g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster artifacts put: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..resp_n]))
+                return 1
+            }
+            if json_mode && resp_n > 0 {
+                println("{}", str.from_bytes(g_out[0..resp_n]))
+            } else {
+                println("uploaded artifact {} ({} bytes)", str.from_bytes(key), data.len)
+            }
+            return 0
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster artifacts put: failed to open state in {}", cdir)
+            return 1
+        }
+        var dig: [64]u8
+        if !cluster.PutArtifact(cdir, &mut t, key, run_id.as_bytes(), b"application/octet-stream", data, now_ms, dig[0..64]) {
+            eprintln("eusocia cluster artifacts put: failed to store artifact {}", str.from_bytes(key))
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        if json_mode {
+            println("{\"ok\":true,\"key\":\"{}\",\"digest\":\"{}\"}", str.from_bytes(key), str.from_bytes(dig[0..64]))
+        } else {
+            println("uploaded artifact {} ({} bytes, sha256:{})", str.from_bytes(key), data.len, str.from_bytes(dig[0..64]))
+        }
+        return 0
+    }
+
+    if action == "get" {
+        if pos_cnt < 2 {
+            eprintln("usage: eusocia cluster artifacts get <run_id> <name> [-o <out_path>] [--dir] [--server] [--token] [--local]")
+            return 2
+        }
+        let run_id = pos_args[0]
+        let name = pos_args[1]
+        var bn = -1i64
+        if use_remote {
+            var qbuf: [512]u8
+            var qp = copy_bytes_into(qbuf[0..512], b"/api/v1/artifacts/blob?key=")
+            qp = qp + copy_bytes_into(qbuf[qp..512], run_id.as_bytes())
+            if qp < 512 { qbuf[qp] = 47u8; qp = qp + 1 }
+            qp = qp + copy_bytes_into(qbuf[qp..512], name.as_bytes())
+            var http_st = 0i32
+            let resp_n = cluster.HttpCallFollowRedirect(r_addr, b"GET", qbuf[0..qp], r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster artifacts get: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..resp_n]))
+                return 1
+            }
+            bn = resp_n as i64
+        } else {
+            var t: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t) {
+                eprintln("eusocia cluster artifacts get: failed to open state in {}", cdir)
+                return 1
+            }
+            var key_b: [256]u8
+            let kn = cluster.FindArtifactKeyByRunAndName(&t, run_id.as_bytes(), name.as_bytes(), key_b[0..256])
+            if kn == 0 {
+                eprintln("eusocia cluster artifacts get: artifact {}/{} not found", run_id, name)
+                return 1
+            }
+            var ct_b: [128]u8
+            var ct_n = 0usize
+            var dig_b: [64]u8
+            var dig_n = 0usize
+            bn = cluster.GetArtifactBlob(cdir, &t, key_b[0..kn], ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_out[0..g_out.len])
+            if bn < 0 {
+                eprintln("eusocia cluster artifacts get: failed to read blob for {}/{}", run_id, name)
+                return 1
+            }
+        }
+        let data = g_out[0..bn as usize]
+        if out_path.len > 0 {
+            let wr = stdfs.WriteFileAtomic(out_path, data)
+            if wr.err != 0 || wr.val != data.len {
+                eprintln("eusocia cluster artifacts get: failed to write {}", out_path)
+                return 1
+            }
+            println("downloaded {} bytes -> {}", data.len, out_path)
+            return 0
+        }
+        print("{}", str.from_bytes(data))
+        return 0
+    }
+
+    eprintln("eusocia cluster artifacts: unknown action {} (want list, put, or get)", action)
+    return 2
+}
+
 func cmd_inspect(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var path = ""
@@ -3574,7 +4064,7 @@ func cmd_inspect(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env:ro, /io/s
     let doc = g_prov_buf[0..rr.val]
     var key = key_override
     if !has_key_flag {
-        key = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+        key = env.GetOr("EUSOCIA_PROVENANCE_KEY", "")
     }
 
     var msg_buf: [512]u8
@@ -3741,7 +4231,7 @@ func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env
         eprintln("usage: eusocia verify-provenance [--key-env EUSOCIA_PROVENANCE_KEY] <provenance.json>")
         return 2
     }
-    let key = os.env(key_env) ?? ""
+    let key = env.GetOr(key_env, "")
     var msg_buf: [512]u8
     for k in 0usize..512 { msg_buf[k] = 0u8 }
     let ok = history.VerifyProvenanceFile(path, key.as_bytes(), msg_buf[0..512])
