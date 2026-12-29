@@ -2,6 +2,7 @@
 const errorBox = document.querySelector('#error');
 let serial = 0;
 let refreshing = false;
+let refreshPending = false;
 let previous = '';
 let submitting = false;
 let selectedNode = '';
@@ -438,7 +439,12 @@ function syncAll() {
 
 async function refresh(force = false) {
   const currentTab = document.querySelector('main')?.dataset?.tab;
-  if (refreshing || submitting || (!force && (document.hidden || syncPaused || currentTab === 'dispatch'))) return;
+  if (!force && (document.hidden || syncPaused || currentTab === 'dispatch')) return;
+  if (refreshing || submitting) {
+    refreshPending = true;
+    return;
+  }
+  refreshPending = false;
   refreshing = true;
   try {
     const result = await fetch('view' + location.search);
@@ -478,7 +484,11 @@ async function refresh(force = false) {
     if (!syncPaused && syncButton) syncButton.dataset.state = 'offline';
     updateSyncState();
     showError('Connection lost. Retrying…');
-  } finally { refreshing = false; }
+  } finally {
+    refreshing = false;
+    // A change may have landed after the server took this snapshot.
+    if (refreshPending && !submitting) refresh();
+  }
 }
 
 async function confirmAction(button, args) {
@@ -793,11 +803,13 @@ function startStream() {
   es.addEventListener('ready', () => {
     sseConnected = true;
     updateSyncState();
+    // Subscribe before fetching. Every reconnect starts from a fresh view.
+    refresh();
   });
   es.addEventListener('update', () => {
     sseConnected = true;
     updateSyncState();
-    refresh(true);
+    refresh();
   });
   es.addEventListener('error', () => {
     sseConnected = false;

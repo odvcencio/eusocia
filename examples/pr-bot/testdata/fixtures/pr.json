@@ -1,0 +1,9 @@
+{
+  "number": 57,
+  "title": "Add a refund endpoint",
+  "body": "Adds POST /refunds, so the owner of a payment can refund part or all of it. Each payer gets back a share in proportion to what they paid.",
+  "author": "sam",
+  "base": "main",
+  "head": "refund",
+  "threads": []
+}

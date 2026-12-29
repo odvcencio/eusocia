@@ -1,0 +1,155 @@
+pkg kudadag
+
+// One slot per node. Stack is indexed by stack depth. The other fields
+// are indexed by node ID. Node IDs are dense and ordered by name.
+@repr(c)
+struct Visit {
+    Index: u64,
+    Low: u64,
+    Parent: u64,
+    Next: u64,
+    Component: u64,
+    Stack: u64,
+}
+
+// Iterative Tarjan search. A discovered node with Component == n is
+// on the stack. A finished component is named by its smallest node.
+func components(offsets: []u64, targets: []u64, work: []mut Visit) -> u64 {
+    let n = (offsets.len as u64) - 1u64
+    for i in 0..n {
+        work[i].Index = 0
+    }
+    var top = 0u64
+    var serial = 0u64
+    var finished = 0u64
+    for root in 0..n {
+        if work[root].Index != 0 {
+            continue
+        }
+        var v = root
+        work[v].Parent = n
+        while v != n {
+            if work[v].Index == 0 {
+                serial += 1
+                work[v].Index = serial
+                work[v].Low = serial
+                work[v].Next = offsets[v]
+                work[v].Component = n
+                work[top].Stack = v
+                top += 1
+            }
+            let edge = work[v].Next
+            if edge < offsets[v + 1] {
+                work[v].Next += 1
+                let to = targets[edge]
+                if work[to].Index == 0 {
+                    work[to].Parent = v
+                    v = to
+                } else if work[to].Component == n && work[to].Index < work[v].Low {
+                    work[v].Low = work[to].Index
+                }
+                continue
+            }
+            if work[v].Low == work[v].Index {
+                let end = top
+                var first = v
+                while top > 0 {
+                    top -= 1
+                    let member = work[top].Stack
+                    if member < first {
+                        first = member
+                    }
+                    if member == v {
+                        break
+                    }
+                }
+                for i in top..end {
+                    let member = work[i].Stack
+                    work[member].Component = first
+                }
+                // Each component frees at least one stack slot. Use the
+                // far end to retain the original component completion order.
+                finished += 1
+                work[n - finished].Stack = first
+            }
+            let parent = work[v].Parent
+            if parent != n && work[v].Low < work[parent].Low {
+                work[parent].Low = work[v].Low
+            }
+            v = parent
+        }
+    }
+    return finished
+}
+
+// Find the first depth-first path back to start. Reuse Index as a
+// visited mark and the uncommitted suffix of paths as the DFS stack.
+// A singleton without a self-edge leaves the output length unchanged.
+func witness(
+    start: u64,
+    offsets: []u64,
+    targets: []u64,
+    work: []mut Visit,
+    paths: []mut u64,
+    base: u64,
+) -> u64 {
+    var used = base + 1
+    paths[base] = start
+    work[start].Index = 0
+    work[start].Next = offsets[start]
+    while used > base {
+        let v = paths[used - 1]
+        let edge = work[v].Next
+        if edge == offsets[v + 1] {
+            used -= 1
+            continue
+        }
+        work[v].Next += 1
+        let to = targets[edge]
+        if to == start {
+            paths[used] = start
+            return used + 1
+        }
+        if work[to].Component == start && work[to].Index != 0 {
+            work[to].Index = 0
+            work[to].Next = offsets[to]
+            paths[used] = to
+            used += 1
+        }
+    }
+    return base
+}
+
+// Rows in the compressed adjacency list follow node order. Supply
+// sorted targets within each row, n workspace slots and 2*n path slots.
+// Return the number of IDs used by closed paths, one per cyclic component.
+// A path ends when its initial ID repeats. Invalid input returns -1
+// before either output buffer is touched. All four slices must be disjoint.
+@assert_fact(allocates == none)
+@export("cycle_witnesses")
+func CycleWitnesses(offsets: []u64, targets: []u64, work: []mut Visit, paths: []mut u64) -> i64 {
+    if offsets.len == 0 || offsets[0] != 0 {
+        return -1
+    }
+    let n = (offsets.len as u64) - 1u64
+    if (work.len as u64) < n || (paths.len as u64) / 2 < n || offsets[n] != (targets.len as u64) {
+        return -1
+    }
+    for i in 0..n {
+        if offsets[i] > offsets[i + 1] || offsets[i + 1] > (targets.len as u64) {
+            return -1
+        }
+        for j in offsets[i]..offsets[i + 1] {
+            if targets[j] >= n || (j > offsets[i] && targets[j - 1] > targets[j]) {
+                return -1
+            }
+        }
+    }
+    let finished = components(offsets, targets, work)
+    var used = 0u64
+    for i in 0..finished {
+        let start = work[n - 1 - i].Stack
+        used = witness(start, offsets, targets, work, paths, used)
+    }
+    return used as i64
+}

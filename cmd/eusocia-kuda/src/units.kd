@@ -1,0 +1,74 @@
+// Report exact, dimensioned literals in source order. Only named CST leaves
+// are considered. Strings, heredocs and comments may contain lookalikes.
+pkg kudac
+
+import (
+    kudamoney
+    kudaunits
+    std.json
+)
+
+struct Quantity {
+    unit: str,
+    value: i64,
+    valid: bool,
+}
+
+func decode_quantity(name: str, raw: str) -> Quantity {
+    if name == "money" {
+        let amount = kudamoney.ParseMicros(str.slice(raw, 1, raw.len), false, kudamoney.Syntax.Literal)
+        return Quantity.{ unit: "micro_usd", value: amount.Micros, valid: amount.Status == kudamoney.Status.OK }
+    }
+    if name == "duration" {
+        let duration = kudaunits.ParseDuration(raw)
+        return Quantity.{ unit: "ns", value: duration.Value, valid: duration.Status == kudaunits.UnitStatus.OK }
+    }
+    let size = kudaunits.ParseByteSize(raw)
+    return Quantity.{ unit: "bytes", value: size.Value, valid: size.Status == kudaunits.UnitStatus.OK }
+}
+
+// Buffer the array until every value and span is known to be valid.
+func write_units(blob: []u8, root: u32, src: []u8, dst: []mut u8, path: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var walk = GtsBegin(root)
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    while GtsNext(blob, &mut walk) {
+        if walk.Closing {
+            continue
+        }
+        let name = walk.Name
+        if name != "money" && name != "duration" && name != "byte_size" {
+            continue
+        }
+        let start = walk.Start
+        let end = walk.End
+        if start >= end || end > src.len {
+            eprintln("eusocia: invalid literal span")
+            return 1
+        }
+        let value = decode_quantity(name, str.from_bytes(src[start..end]))
+        // The grammar can split an invalid suffix (5mx) into 5m and x.
+        // The compiler treats the adjacent identifier as part of the token.
+        if !value.valid || (end < src.len && (tag_start(src[end]) || (src[end] >= 48 && src[end] <= 57))) {
+            eprintln("EUS1003 invalid {} at byte {} in {}", name, start, path)
+            return 1
+        }
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"start")
+        json.U64Val(&mut w, dst, start as u64)
+        json.Key(&mut w, dst, b"end")
+        json.U64Val(&mut w, dst, end as u64)
+        json.Key(&mut w, dst, b"unit")
+        json.StrVal(&mut w, dst, value.unit.bytes())
+        json.Key(&mut w, dst, b"value")
+        json.I64Val(&mut w, dst, value.value)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    if walk.Failed || w.overflow {
+        eprintln("eusocia: literal report exceeds capacity")
+        return 1
+    }
+    println("{}", str.from_bytes(dst[0..w.pos]))
+    return 0
+}

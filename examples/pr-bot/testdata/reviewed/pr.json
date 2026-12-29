@@ -1,0 +1,13 @@
+{
+  "number": 57,
+  "title": "Add a refund endpoint",
+  "body": "Adds POST /refunds, so the owner of a payment can refund part or all of it. Each payer gets back a share in proportion to what they paid.",
+  "author": "sam",
+  "base": "main",
+  "head": "refund",
+  "threads": [
+    {"id": 9001, "path": "refund.go", "line": 12, "comments": ["lee: This loses cents. Refund(100, {1,1,1}) gives 99. Can we follow the same leftover rule as Split?"]},
+    {"id": 9003, "path": "refund.go", "line": 5, "comments": ["dana: Why ints and not a Money type?"]},
+    {"id": 9004, "path": "refund.go", "line": 10, "comments": ["lee: Could we round each part to the nearest cent instead? Simpler than handing out leftovers."]}
+  ]
+}

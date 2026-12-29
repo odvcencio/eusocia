@@ -10,6 +10,8 @@ import (
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/internal/ast"
 	"github.com/odvcencio/eusocia/internal/barrier"
+	"github.com/odvcencio/eusocia/internal/effects"
+	"github.com/odvcencio/eusocia/internal/kudadag"
 )
 
 // Compile statically compiles a parsed AST file to IR: it binds
@@ -96,7 +98,7 @@ func Validate(ir *eusocia.IR, opts Options) []eusocia.Diagnostic {
 	}
 	v.checkLifecycle(ir.Lifecycle)
 	v.checkTelemetry(ir.Telemetry)
-	v.checkRegion(&ir.Root, nil)
+	v.checkRegion(&ir.Root, nil, false)
 	// Graph-wide checks over every edge in every region.
 	v.checkCyclesAndOrdering(&ir.Root)
 	v.diags = append(v.diags, checkOutputPorts(ir, opts)...)
@@ -221,7 +223,7 @@ func sortedKeys(m map[string]string) []string {
 
 // --- region / node walking -------------------------------------------------
 
-func (v *validator) checkRegion(r *eusocia.Region, ancestorTimeout *time.Duration) {
+func (v *validator) checkRegion(r *eusocia.Region, ancestorTimeout *time.Duration, retrying bool) {
 	if v.ids == nil {
 		v.ids = make(map[string]bool)
 	}
@@ -276,15 +278,24 @@ func (v *validator) checkRegion(r *eusocia.Region, ancestorTimeout *time.Duratio
 
 	// Region exports must not carry secrets unless secret-typed.
 	for _, out := range r.Exports {
-		if out.Value != nil && out.Type.Kind != eusocia.TypeSecret && containsSecret(*out.Value) {
+		if out.Value != nil && out.Type.Kind != eusocia.TypeSecret && effects.ContainsSecret(*out.Value) {
 			v.add("EUS1204", eusocia.SeverityError,
 				fmt.Sprintf("secret value flows into non-secret export %q of region %q", out.Name, r.ID),
 				eusocia.Span{})
 		}
 	}
 
+	retrying = retrying || effects.Retries(r.Controls)
 	for i := range r.Nodes {
-		v.checkNode(&r.Nodes[i], effectiveTimeout)
+		n := &r.Nodes[i]
+		v.checkNode(n, effectiveTimeout)
+		policy := effects.For(n)
+		if n.Controls.Cache != nil && !policy.Cache {
+			v.add("EUS1505", eusocia.SeverityWarning, fmt.Sprintf("step %q bypasses the local cache because it declares effects %q", n.ID, n.Effects), spanFromOrigin(n.Origin))
+		}
+		if why := policy.RetryConflict(n, retrying); why != "" {
+			v.add("EUS1506", eusocia.SeverityError, why, spanFromOrigin(n.Origin))
+		}
 	}
 
 	// Unreachable leaf nodes: in a region with edges, a node incident
@@ -305,7 +316,7 @@ func (v *validator) checkRegion(r *eusocia.Region, ancestorTimeout *time.Duratio
 	}
 
 	for i := range r.Children {
-		v.checkRegion(&r.Children[i], effectiveTimeout)
+		v.checkRegion(&r.Children[i], effectiveTimeout, retrying)
 	}
 }
 
@@ -365,27 +376,7 @@ func (v *validator) checkNode(n *eusocia.Node, ancestorTimeout *time.Duration) {
 
 // NodeContainsSecret inspects expressions without resolving any secret.
 func NodeContainsSecret(n *eusocia.Node) bool {
-	for _, a := range n.Config {
-		if containsSecret(a.Value) {
-			return true
-		}
-	}
-	for _, in := range n.Inputs {
-		if containsSecret(in.Value) {
-			return true
-		}
-	}
-	if n.Controls.Cache != nil {
-		for _, k := range n.Controls.Cache.Key {
-			if containsSecret(k) {
-				return true
-			}
-		}
-	}
-	if n.Controls.Condition != nil && containsSecret(*n.Controls.Condition) {
-		return true
-	}
-	return false
+	return effects.NodeContainsSecret(n)
 }
 
 func (v *validator) checkControlCaps(c eusocia.Controls, span eusocia.Span, owner string) {
@@ -448,7 +439,7 @@ func (v *validator) checkControls(c eusocia.Controls, span eusocia.Span, owner s
 	}
 	if c.Cache != nil {
 		for _, key := range c.Cache.Key {
-			if containsSecret(key) {
+			if effects.ContainsSecret(key) {
 				v.add("EUS1504", eusocia.SeverityError,
 					fmt.Sprintf("secret value must not be used in a cache key on %q", ownerLabel), span)
 				break
@@ -461,7 +452,7 @@ func (v *validator) checkNodeConfig(n *eusocia.Node, span eusocia.Span) {
 	for _, a := range n.Config {
 		switch a.Name {
 		case "message", "diagnostic", "diagnostics":
-			if containsSecret(a.Value) {
+			if effects.ContainsSecret(a.Value) {
 				v.add("EUS1204", eusocia.SeverityError,
 					fmt.Sprintf("secret value flows into plain %s attribute %q of node %q", a.Name, a.Name, n.ID), span)
 			}
@@ -490,44 +481,6 @@ func (v *validator) checkNodeConfig(n *eusocia.Node, span eusocia.Span) {
 			}
 		}
 	}
-}
-
-// containsSecret reports whether an IR expression contains a secret
-// reference or a secret(...) call anywhere inside it.
-func containsSecret(e eusocia.Expr) bool {
-	if e.Kind == eusocia.ExprLiteral && e.Literal != nil && e.Literal.Kind == eusocia.ValueSecretRef {
-		return true
-	}
-	if e.Kind == eusocia.ExprCall && e.Callee == "secret" {
-		return true
-	}
-	if e.Left != nil && containsSecret(*e.Left) {
-		return true
-	}
-	if e.Right != nil && containsSecret(*e.Right) {
-		return true
-	}
-	for _, a := range e.Args {
-		if containsSecret(a) {
-			return true
-		}
-	}
-	for _, a := range e.NamedArgs {
-		if containsSecret(a) {
-			return true
-		}
-	}
-	for _, el := range e.List {
-		if containsSecret(el) {
-			return true
-		}
-	}
-	for _, val := range e.Record {
-		if containsSecret(val) {
-			return true
-		}
-	}
-	return false
 }
 
 // --- cycles & contradictory ordering ---------------------------------------
@@ -565,7 +518,11 @@ func (v *validator) checkCyclesAndOrdering(root *eusocia.Region) {
 	}
 
 	// Dependency cycles via Tarjan SCC.
-	cycles := findCycles(v.edges)
+	cycles, valid := findCycles(v.edges)
+	if !valid {
+		v.add("EUS1500", eusocia.SeverityError, "cannot validate dependency graph", eusocia.Span{})
+		return
+	}
 	for _, cycle := range cycles {
 		v.add("EUS1302", eusocia.SeverityError,
 			fmt.Sprintf("dependency cycle: %s", strings.Join(cycle.path, " -> ")), cycle.span)
@@ -593,142 +550,91 @@ type foundCycle struct {
 	span eusocia.Span
 }
 
-// findCycles returns one short witness cycle per cyclic strongly
-// connected component of the edge graph.
-func findCycles(edges []eusocia.Edge) []foundCycle {
-	adjacency := make(map[string][]string)
-	seenEdge := make(map[[2]string]bool)
-	selfLoop := make(map[string]bool)
-	nodeSet := make(map[string]bool)
-	edgeSpan := make(map[[2]string]eusocia.Span)
-	for _, e := range edges {
-		from, to := e.From.Node, e.To.Node
-		if from == "" || to == "" {
-			continue
-		}
-		nodeSet[from] = true
-		nodeSet[to] = true
-		if from == to {
-			selfLoop[from] = true
-		}
-		key := [2]string{from, to}
-		if _, ok := edgeSpan[key]; !ok {
-			edgeSpan[key] = spanFromOrigin(e.Origin)
-		}
-		if !seenEdge[key] {
-			seenEdge[key] = true
-			adjacency[from] = append(adjacency[from], to)
+// findCycles assigns dense IDs in name order. Repeated edges can stay in
+// their row because visiting a neighbor twice never changes the witness.
+func findCycles(edges []eusocia.Edge) ([]foundCycle, bool) {
+	ids := make(map[string]uint64)
+	for i := range edges {
+		e := &edges[i]
+		if e.From.Node != "" && e.To.Node != "" {
+			ids[e.From.Node] = 0
+			ids[e.To.Node] = 0
 		}
 	}
-	nodes := make([]string, 0, len(nodeSet))
-	for n := range nodeSet {
-		nodes = append(nodes, n)
+	if len(ids) == 0 {
+		return nil, true
 	}
-	sort.Strings(nodes)
-	for from := range adjacency {
-		sort.Strings(adjacency[from])
+	names := make([]string, 0, len(ids))
+	for name := range ids {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for i, name := range names {
+		ids[name] = uint64(i)
 	}
 
-	// Tarjan's algorithm (recursive; graph sizes here are modest).
-	index := make(map[string]int)
-	lowlink := make(map[string]int)
-	onStack := make(map[string]bool)
-	var stack []string
-	var sccs [][]string
-	counter := 0
-	var strongConnect func(string)
-	strongConnect = func(n string) {
-		index[n] = counter
-		lowlink[n] = counter
-		counter++
-		stack = append(stack, n)
-		onStack[n] = true
-		for _, m := range adjacency[n] {
-			if _, visited := index[m]; !visited {
-				strongConnect(m)
-				if lowlink[m] < lowlink[n] {
-					lowlink[n] = lowlink[m]
-				}
-			} else if onStack[m] {
-				if index[m] < lowlink[n] {
-					lowlink[n] = index[m]
-				}
-			}
-		}
-		if lowlink[n] == index[n] {
-			var scc []string
-			for {
-				w := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				onStack[w] = false
-				scc = append(scc, w)
-				if w == n {
-					break
-				}
-			}
-			sccs = append(sccs, scc)
+	offsets := make([]uint64, len(names)+1)
+	for i := range edges {
+		e := &edges[i]
+		if e.From.Node != "" && e.To.Node != "" {
+			offsets[ids[e.From.Node]+1]++
 		}
 	}
-	for _, n := range nodes {
-		if _, visited := index[n]; !visited {
-			strongConnect(n)
+	for i := range names {
+		offsets[i+1] += offsets[i]
+	}
+	targets := make([]uint64, offsets[len(names)])
+	paths := make([]uint64, 2*len(names))
+	// Reuse the result buffer for row insertion positions.
+	next := paths[:len(names)]
+	copy(next, offsets)
+	for i := range edges {
+		e := &edges[i]
+		if e.From.Node != "" && e.To.Node != "" {
+			from := ids[e.From.Node]
+			targets[next[from]] = ids[e.To.Node]
+			next[from]++
 		}
+	}
+	for i := range names {
+		slices.Sort(targets[offsets[i]:offsets[i+1]])
 	}
 
+	used := kudadag.PureGoCycleWitnesses(offsets, targets, make([]kudadag.Visit, len(names)), paths)
+	if used <= 0 {
+		return nil, used == 0
+	}
+	paths = paths[:used]
 	var cycles []foundCycle
-	for _, scc := range sccs {
-		cyclic := len(scc) > 1
-		if len(scc) == 1 && selfLoop[scc[0]] {
-			cyclic = true
+	pending := make(map[[2]string]int)
+	for len(paths) > 0 {
+		end := 1
+		for paths[end] != paths[0] {
+			end++
 		}
-		if !cyclic {
-			continue
+		path := make([]string, end+1)
+		for i, id := range paths[:end+1] {
+			path[i] = names[id]
 		}
-		inSCC := make(map[string]bool, len(scc))
-		for _, n := range scc {
-			inSCC[n] = true
+		pending[[2]string{path[0], path[1]}] = len(cycles)
+		cycles = append(cycles, foundCycle{path: path})
+		paths = paths[end+1:]
+	}
+
+	// Diagnostics use the first source occurrence of each witness edge.
+	for i := range edges {
+		e := &edges[i]
+		pair := [2]string{e.From.Node, e.To.Node}
+		if j, ok := pending[pair]; ok {
+			cycles[j].span = spanFromOrigin(e.Origin)
+			delete(pending, pair)
+			if len(pending) == 0 {
+				break
+			}
 		}
-		sorted := append([]string(nil), scc...)
-		sort.Strings(sorted)
-		path := witnessCycle(sorted[0], inSCC, adjacency)
-		if path == nil {
-			path = append(sorted, sorted[0])
-		}
-		span := eusocia.Span{}
-		if len(path) >= 2 {
-			span = edgeSpan[[2]string{path[0], path[1]}]
-		}
-		cycles = append(cycles, foundCycle{path: path, span: span})
 	}
 	sort.Slice(cycles, func(i, j int) bool {
 		return strings.Join(cycles[i].path, "->") < strings.Join(cycles[j].path, "->")
 	})
-	return cycles
-}
-
-func witnessCycle(start string, inSCC map[string]bool, adjacency map[string][]string) []string {
-	var path []string
-	visited := make(map[string]bool)
-	var dfs func(string) bool
-	dfs = func(cur string) bool {
-		path = append(path, cur)
-		visited[cur] = true
-		for _, next := range adjacency[cur] {
-			if next == start {
-				path = append(path, start)
-				return true
-			}
-			if inSCC[next] && !visited[next] {
-				if dfs(next) {
-					return true
-				}
-			}
-		}
-		path = path[:len(path)-1]
-		return false
-	}
-	if dfs(start) {
-		return append([]string(nil), path...)
-	}
-	return nil
+	return cycles, true
 }

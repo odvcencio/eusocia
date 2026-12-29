@@ -185,7 +185,7 @@ func (c *ControlCenter) RecordSignal(runID, signalName, payload string) error {
 		return err
 	}
 	c.invalidateHistoryCache()
-	c.hub.Publish("run.signal", "", runID, signalName)
+	c.hub.Publish("run.signal", "", runID, "signaled")
 	return nil
 }
 

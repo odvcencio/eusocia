@@ -17,6 +17,7 @@ import (
 
 	"github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/internal/compiler"
+	"github.com/odvcencio/eusocia/internal/effects"
 	"github.com/odvcencio/eusocia/internal/explain"
 	"github.com/odvcencio/eusocia/journal"
 	"github.com/odvcencio/eusocia/target/local"
@@ -135,12 +136,13 @@ func projectIR(name string, ir *eusocia.IR, report explain.Report, opts local.Lo
 			if n.Kind.Dialect != "" && n.Kind.Dialect != "core" {
 				k = n.Kind.Dialect + "." + k
 			}
-			s := Step{ID: n.ID, Kind: k, Line: n.Origin.StartLine, Cacheable: n.Controls.Cache != nil}
+			s := Step{ID: n.ID, Kind: k, Line: n.Origin.StartLine, Cacheable: n.Controls.Cache != nil && effects.For(&n).Cache}
 			if n.Controls.Timeout != nil && *n.Controls.Timeout > 0 {
 				s.TimeoutMS = n.Controls.Timeout.Milliseconds()
 			}
 			if compiler.NodeContainsSecret(&n) {
 				s.Secret = "reference"
+				s.Cacheable = false
 			}
 			if k == visibility.SealedKind && opts.KindHandlers[k] != nil {
 				s.Secret = "sealed"
@@ -278,13 +280,18 @@ func (w *Runner) snapshot() (Environment, error) {
 
 func runFromState(st journal.RunState, isActive bool, latest eusocia.Receipt, aliases map[string]string, now time.Time) Run {
 	r := Run{ID: st.RunID, Status: st.Status, Started: st.StartedAt, Finished: st.FinishedAt, Revision: st.UpdatedAt, Resumes: st.ResumeCount, Wait: st.WaitKind, WaitUntil: st.WaitUntil, Node: waitName(st, aliases), Live: isActive, Cost: st.TotalCostMicros, Steps: map[string]Result{}}
+	// The latest decision for a name may belong to another interruption or
+	// loop item. Use the same instance and sequence checks as the executor.
+	ref := journal.NodeRef{NodeID: st.WaitingNodeID}
+	if w, ok := st.Waits[st.WaitingNodeID]; ok {
+		ref = w.Ref()
+	}
 	if st.WaitSignal != "" {
 		r.Wait = "signal"
-		if _, ok := st.Signals[st.WaitSignal]; ok {
+		if _, ok := st.NextSignal(ref, st.WaitSignal); ok {
 			r.Decision = "signaled"
 		}
-	}
-	if d, ok := st.Approvals[st.WaitingNodeID]; ok {
+	} else if d, ok := st.Decision(ref); ok && st.WaitKind == "approve" {
 		r.Decision = "rejected"
 		if d.Approved {
 			r.Decision = "approved"

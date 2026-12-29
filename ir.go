@@ -126,6 +126,9 @@ type Node struct {
 	Claims   []Claim     `json:"claims,omitempty"`
 	Effects  []Effect    `json:"effects,omitempty"`
 	Origin   Origin      `json:"origin"`
+	// SchemaDigest binds action cache entries to a non-core kind's static
+	// schema. Like source location, this does not change the plan hash.
+	SchemaDigest string `json:"schema_digest,omitempty"`
 }
 
 // KindRef identifies a node kind within a dialect.
@@ -386,7 +389,7 @@ func cloneSemanticNode(n Node) Node {
 		Label:    n.Label,
 		RegionID: n.RegionID,
 		Controls: cloneSemanticControls(n.Controls),
-		// Origin intentionally dropped.
+		// Origin and SchemaDigest intentionally dropped.
 	}
 	if len(n.Inputs) > 0 {
 		inputs := make([]Binding, 0, len(n.Inputs))

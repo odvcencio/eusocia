@@ -690,6 +690,19 @@ func (l *RunLog) Inspect(f func(*RunState)) {
 	f(&l.state)
 }
 
+// Observe applies new journal entries and reads the current state under the
+// log lock. Unlike Inspect it reports read failures instead of serving stale
+// data. The callback must not mutate or retain state or call methods on l.
+func (l *RunLog) Observe(f func(*RunState)) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.syncExternalLocked(); err != nil {
+		return err
+	}
+	f(&l.state)
+	return nil
+}
+
 // RecordNodeCompleted appends a completed node outcome to the WAL.
 func (l *RunLog) RecordNodeCompleted(nodeID, status string, outputs map[string]eusocia.Value, step eusocia.StepDiagnostic, costMicros int64) error {
 	return l.RecordCompletion(NodeRef{NodeID: nodeID}, Completion{Status: status, Outputs: outputs, Step: step, CostMicros: costMicros})

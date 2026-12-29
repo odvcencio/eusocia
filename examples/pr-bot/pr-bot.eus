@@ -1,0 +1,103 @@
+# One bot that gets a change clean before a person reviews it.
+#
+#   review   look for everything at once, then offer it as a menu
+#   fix      fix what a person accepted, review the fix, push once it is clean
+#   build    take a ticket: plan, implement, the same clean-up loop, open a PR
+#
+# Work arrives from a Jira ticket, a GitHub comment or review, a Slack mention,
+# or the local menu, which answers with a GitHub comment.
+#
+# Every step prints one word, and the words are the routing. What each step
+# does (models, budgets, rubric, permissions) comes from the team directory.
+param team: string = "teams/base"
+param source: string = "auto"
+param event: string
+param work: string = ".prbot/run"
+param repo: string = ""
+param fixtures: string = ""
+param live: string = "false"
+param bin: string = "prbot"
+
+# The hard ceiling on rounds inside one run. A team's converge.max_rounds stops
+# sooner.
+param ceiling: int = 6
+
+defaults exec {
+  timeout = 5m
+  cache = false
+}
+
+pipeline "pr_bot" {
+  exec "intake" {
+    argv = [bin, "intake", "--team", team, "--source", source, "--event", event, "--work", work, "--repo", repo, "--fixtures", fixtures, "--live", live]
+  }
+
+  exec "prepare" {
+    after intake
+    when = intake.stdout != "ignore"
+    argv = [bin, "prepare", "--work", work]
+  }
+
+  exec "plan" {
+    after prepare
+    when = intake.stdout == "build" && prepare.stdout == "ready"
+    argv = [bin, "plan", "--work", work]
+    timeout = 30m
+  }
+
+  exec "triage" {
+    after prepare
+    when = intake.stdout == "fix" && prepare.stdout == "ready"
+    argv = [bin, "triage", "--work", work]
+    timeout = 30m
+  }
+
+  exec "implement" {
+    after plan, triage
+    when = plan.stdout == "ready" || triage.stdout == "ready"
+    argv = [bin, "implement", "--work", work]
+    timeout = 1h
+  }
+
+  loop "converge"(max = ceiling) {
+    exec "verify" {
+      after implement, prepare
+      when = implement.stdout == "changed" || intake.stdout == "review" && prepare.stdout == "ready"
+      argv = [bin, "verify", "--work", work]
+      timeout = 30m
+    }
+
+    exec "review" {
+      after verify
+      when = std.has_output(verify.stdout)
+      argv = [bin, "review", "--work", work]
+      timeout = 1h
+    }
+
+    exec "confirm" {
+      after review
+      when = std.has_output(review.stdout)
+      argv = [bin, "confirm", "--work", work]
+      timeout = 30m
+    }
+
+    exec "judge" {
+      after confirm
+      when = std.has_output(confirm.stdout)
+      argv = [bin, "judge", "--work", work]
+    }
+
+    exec "revise" {
+      after judge
+      when = judge.stdout == "continue"
+      argv = [bin, "revise", "--work", work]
+      timeout = 1h
+    }
+  } until judge.stdout != "continue"
+
+  exec "publish" {
+    after converge, prepare
+    when = intake.stdout != "ignore"
+    argv = [bin, "publish", "--work", work]
+  }
+}

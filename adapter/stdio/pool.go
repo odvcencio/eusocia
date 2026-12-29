@@ -37,9 +37,10 @@ type sessionFileInfo struct {
 }
 
 type preparedSession struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
+	release func()
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  *bufio.Reader
 }
 
 type SessionPool struct {
@@ -54,6 +55,19 @@ func NewSessionPool() *SessionPool {
 		idle:     make(map[sessionPoolKey][]*preparedSession),
 		verified: make(map[string]sessionFileInfo),
 	}
+}
+
+// VerifiedCommand resolves the executable and checks its pin without starting
+// the adapter. Cache lookup and invocation must use the same executable.
+func (p *SessionPool) VerifiedCommand(entry eusocia.AdapterLockEntry) (string, error) {
+	resolved, err := resolveSessionCommand(entry.Command)
+	if err != nil {
+		return "", fmt.Errorf("eusocia stdio: resolve adapter %q: %w", adapterDisplayName(entry), err)
+	}
+	if err := p.verifyEntry(entry, resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 func (p *SessionPool) Run(
@@ -81,11 +95,7 @@ func (p *SessionPool) Run(
 		return eusocia.AdapterResult{}, diagnostic, fmt.Errorf("eusocia stdio: adapter %q: %w", adapterDisplayName(entry), err)
 	}
 
-	resolved, err := resolveSessionCommand(entry.Command)
-	if err != nil {
-		return eusocia.AdapterResult{}, diagnostic, fmt.Errorf("eusocia stdio: resolve adapter %q: %w", adapterDisplayName(entry), err)
-	}
-	digest, err := p.verifyEntry(entry, resolved)
+	resolved, err := p.VerifiedCommand(entry)
 	if err != nil {
 		return eusocia.AdapterResult{}, diagnostic, err
 	}
@@ -93,7 +103,7 @@ func (p *SessionPool) Run(
 	key := sessionPoolKey{
 		command: resolved,
 		args:    strings.Join(entry.Args, "\x00"),
-		sha256:  digest,
+		sha256:  normalizeSHA256(entry.SHA256),
 		dir:     dir,
 		envHash: hashEnvironment(env),
 	}
@@ -153,10 +163,10 @@ func (p *SessionPool) Close() {
 	}
 }
 
-func (p *SessionPool) verifyEntry(entry eusocia.AdapterLockEntry, resolved string) (string, error) {
+func (p *SessionPool) verifyEntry(entry eusocia.AdapterLockEntry, resolved string) error {
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("eusocia stdio: verify adapter %q (%s): %w", adapterDisplayName(entry), resolved, err)
+		return fmt.Errorf("eusocia stdio: verify adapter %q (%s): %w", adapterDisplayName(entry), resolved, err)
 	}
 	expected := normalizeSHA256(entry.SHA256)
 
@@ -169,17 +179,17 @@ func (p *SessionPool) verifyEntry(entry eusocia.AdapterLockEntry, resolved strin
 		cached.modTime == info.ModTime().UnixNano() &&
 		os.SameFile(cached.info, info) &&
 		cached.digest == expected {
-		return expected, nil
+		return nil
 	}
 
 	pinned := entry
 	pinned.Command = resolved
 	if err := VerifyEntrySHA256(pinned); err != nil {
-		return "", err
+		return err
 	}
 	info, err = os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("eusocia stdio: stat verified adapter %q: %w", adapterDisplayName(entry), err)
+		return fmt.Errorf("eusocia stdio: stat verified adapter %q: %w", adapterDisplayName(entry), err)
 	}
 	p.verified[resolved] = sessionFileInfo{
 		info:    info,
@@ -187,7 +197,7 @@ func (p *SessionPool) verifyEntry(entry eusocia.AdapterLockEntry, resolved strin
 		modTime: info.ModTime().UnixNano(),
 		digest:  expected,
 	}
-	return expected, nil
+	return nil
 }
 
 func (p *SessionPool) takeIdle(key sessionPoolKey) *preparedSession {
@@ -266,6 +276,16 @@ func startPreparedSession(
 	cmd.Dir = dir
 	cmd.Env = append(stepenv.Inherited(), env...)
 	cmd.Stderr = stderr
+	release, err := stepenv.TrackWorker(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("track adapter: %w", err)
+	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -281,10 +301,12 @@ func startPreparedSession(
 		return nil, err
 	}
 
+	started = true
 	session := &preparedSession{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewReader(stdout),
+		release: release,
+		cmd:     cmd,
+		stdin:   stdin,
+		stdout:  bufio.NewReader(stdout),
 	}
 	stopWatch := watchSession(ctx, session)
 	err = writeEnvelope(session, eusocia.MessageEnvelope{
@@ -416,6 +438,7 @@ func discardSession(session *preparedSession) {
 	if session == nil {
 		return
 	}
+	defer session.release()
 	_ = session.stdin.Close()
 	if session.cmd != nil && session.cmd.Process != nil {
 		_ = session.cmd.Process.Kill()
@@ -427,6 +450,7 @@ func closeIdleSession(session *preparedSession) {
 	if session == nil {
 		return
 	}
+	defer session.release()
 	_ = session.stdin.Close()
 	if session.cmd == nil || session.cmd.Process == nil {
 		return

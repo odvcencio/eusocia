@@ -1,0 +1,39 @@
+# A product team that moves money: Jira-driven, strict on arithmetic, chatty
+# in Slack. The demo runs as this team.
+
+name = "payments"
+extends = "../base"
+
+[bot]
+handle = "@paybot"
+login = "paybot[bot]"
+
+[repo]
+default = "acme/ledger"
+
+[intake.jira]
+url = "https://acme.atlassian.net"
+projects = ["PAY"]
+
+[intake.jira.components]
+"Checkout" = "acme/checkout"
+
+[intake.slack]
+channels = ["C0PAYMENTS"]
+
+[agents.implement]
+bash = ["go test *", "go vet *", "gofmt *"]
+
+[verify]
+commands = [["go", "vet", "./..."], ["go", "test", "./..."]]
+
+[converge]
+max_nits = 3
+
+[review.lenses]
+money = "Follow the cents. For every path, including the ones that fail halfway or run twice, add up what was paid in, paid out and recorded. Report any path where the three do not agree."
+
+[publish]
+labels = ["bot"]
+reviewers = ["dana"]
+slack_channel = "C0PAYMENTS"

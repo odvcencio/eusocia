@@ -395,6 +395,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		{name: "dir", hasValue: true},
 		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
 		{name: "events"},
+		{name: "follow"},
 		{name: "format", hasValue: true},
 	})
 	if err != nil {
@@ -407,7 +408,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if len(pf.positionals) != 1 {
 		return usageError(stderr, "status", fmt.Errorf("expected <run-id>"))
 	}
-	format, err := validateFormat("status", pf.get("format"), "text", "text", "json")
+	format, err := validateFormat("status", pf.get("format"), "text", "text", "json", "osc")
 	if err != nil {
 		return usageError(stderr, "status", err)
 	}
@@ -416,6 +417,17 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return failError(stderr, "status", err)
 	}
 	runID := pf.positionals[0]
+	if pf.boolean("follow") || format == "osc" {
+		if pf.boolean("events") {
+			return usageError(stderr, "status", fmt.Errorf("--events requires a single text or JSON snapshot"))
+		}
+		ctx, stop := engineContext()
+		defer stop()
+		if err := watchStatus(ctx, store, runID, format, pf.boolean("follow"), stdout, stderr); err != nil {
+			return failError(stderr, "status", err)
+		}
+		return exitOK
+	}
 	st, err := store.LoadState(runID)
 	if err != nil {
 		return failError(stderr, "status", err)
@@ -507,6 +519,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	remoteURL, remoteToken, remoteRO := remoteCacheFromFlags(pf)
 	ctx, stop := engineContext()
 	defer stop()
+	finish := startTerminalStatus(stderr)
 	receipt, diags, exitCode, execErr := resumeStoredRun(ctx, resumeRunRequest{
 		RunID:               runID,
 		FileOverride:        fileOverride,
@@ -525,6 +538,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		MaxParallel:         maxParallel,
 		CompileOpts:         copts,
 	})
+	finish(receipt, execErr)
 	if len(diags) > 0 && exitCode == exitError {
 		printDiagnostics(stderr, diags)
 		return exitError

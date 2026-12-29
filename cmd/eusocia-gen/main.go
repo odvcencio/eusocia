@@ -16,6 +16,7 @@ func main() {
 	defaultEBNF := filepath.Join("grammar", "eusocia.ebnf")
 	out := flag.String("out", defaultOut, "destination for the generated parser")
 	ebnf := flag.String("ebnf", "", "destination for the generated EBNF (defaults to grammar/eusocia.ebnf with the default -out)")
+	kudaOut := flag.String("kuda-out", "", "optional .kd source embedding GTSV3RAW tables for the Kuda frontend")
 	flag.Parse()
 
 	outPath := *out
@@ -24,12 +25,30 @@ func main() {
 		ebnfPath = defaultEBNF
 	}
 
-	_, blob, err := grammar.Compile()
+	lang, blob, err := grammar.Compile()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "eusocia-gen: compile: %v\n", err)
 		os.Exit(1)
 	}
 
+	if *kudaOut != "" {
+		if *kudaOut == outPath || *kudaOut == ebnfPath {
+			fmt.Fprintln(os.Stderr, "eusocia-gen: separate destinations required for Kuda and Go tables and EBNF")
+			os.Exit(1)
+		}
+		tables, err := encodeGTSV3Raw(lang)
+		if err == nil {
+			err = os.MkdirAll(filepath.Dir(*kudaOut), 0755)
+		}
+		if err == nil {
+			err = os.WriteFile(*kudaOut, grammarSource(tables), 0644)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "eusocia-gen: Kuda tables: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("wrote %s (%d bytes of GTSV3RAW tables)\n", *kudaOut, len(tables))
+	}
 	var ebnfData []byte
 	if ebnfPath != "" {
 		ebnfData, err = grammar.EBNF()

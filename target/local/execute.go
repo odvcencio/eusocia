@@ -26,6 +26,7 @@ import (
 	"github.com/odvcencio/eusocia/execution"
 	"github.com/odvcencio/eusocia/history"
 	"github.com/odvcencio/eusocia/internal/barrier"
+	"github.com/odvcencio/eusocia/internal/effects"
 	"github.com/odvcencio/eusocia/internal/stepenv"
 	"github.com/odvcencio/eusocia/journal"
 )
@@ -2076,7 +2077,12 @@ func runProcess(parentCtx, attemptCtx context.Context, shellCmd string, argv []s
 	errBuf := newBoundedBuffer(defaultMaxProcessOutputBytes)
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
-	err := cmd.Run()
+	release, err := stepenv.TrackWorker(cmd)
+	if err != nil {
+		return procResult{status: statusInfra, exitCode: -1, err: fmt.Errorf("local-shell: track worker: %w", err)}
+	}
+	defer release()
+	err = cmd.Run()
 	pr := procResult{
 		stdout:   strings.TrimSpace(outBuf.String()),
 		stderr:   strings.TrimSpace(errBuf.String()),
@@ -2409,14 +2415,10 @@ var genericConfigAttrs = map[string]bool{
 	"on_interrupt": true,
 }
 
-func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, entry eusocia.AdapterLockEntry, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
-	st := ec.st
-	envPairs = append(slices.Clip(envPairs), st.originVar(adapterOrigin))
-	dir := workingDir(ec, node)
-	kind := node.Kind.Name
-	if kind == "" {
-		kind = node.Kind.Dialect
-	}
+// adapterConfig reports incomplete evaluation so cache lookup cannot turn a
+// failed expression into the same key as an absent attribute.
+func adapterConfig(ec evalCtx, node *eusocia.Node) (map[string]eusocia.Value, bool) {
+	complete := true
 	config := make(map[string]eusocia.Value)
 	names := make([]string, 0, len(node.Config))
 	seen := make(map[string]bool)
@@ -2435,8 +2437,22 @@ func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec e
 		v, err := ec.eval(expr)
 		if err == nil {
 			config[name] = v
+		} else {
+			complete = false
 		}
 	}
+	return config, complete
+}
+
+func execAdapter(attemptCtx, parentCtx context.Context, node *eusocia.Node, ec evalCtx, entry eusocia.AdapterLockEntry, envPairs []string, secretsMap map[string]string, preds []predSnapshot) nodeResult {
+	st := ec.st
+	envPairs = append(slices.Clip(envPairs), st.originVar(adapterOrigin))
+	dir := workingDir(ec, node)
+	kind := node.Kind.Name
+	if kind == "" {
+		kind = node.Kind.Dialect
+	}
+	config, _ := adapterConfig(ec, node)
 	artifacts := make(map[string]string)
 	for _, b := range node.Inputs {
 		if b.Port == "env" || b.Port == "stdin" {
@@ -2587,7 +2603,7 @@ func retryPolicy(ec evalCtx, node *eusocia.Node) (int, time.Duration) {
 			}
 		}
 	}
-	if additional < 0 {
+	if additional < 0 || !effects.For(node).Retry {
 		additional = 0
 	}
 	if backoff < 0 {

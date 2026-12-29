@@ -1,0 +1,163 @@
+// Eusocia's native syntax frontend. It reads source and emits a tree.
+// Parsing never opens an adapter, resolves credentials or executes a recipe.
+pkg kudac
+
+const MAX_SOURCE: usize = 8388608
+
+var recipe: [8388608]u8
+
+var output: [4194304]u8
+
+func usage() -> i32 uses /io/stderr:wo {
+    eprintln("usage: eusocia-kuda parse [--format sexpr|json|units] <file.eus>")
+    return 2
+}
+
+func read_source(fd: i32) -> !usize uses /fs:ro {
+    let size = fs.fsize(fd)?
+    if size > MAX_SOURCE as u64 {
+        return MAX_SOURCE + 1
+    }
+    let n = size as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, recipe[off..n])?
+        if got == 0 {
+            fail 5
+        }
+        off = off + got
+    }
+    return n
+}
+
+func write_path(path: str) uses /io/stdout:wo {
+    let hex = "0123456789abcdef"
+    var head = 0usize
+    var i = 0usize
+    while i < path.len {
+        let b = path[i]
+        if b < 32u8 || b == 34u8 || b == 92u8 || b == 38u8 || b == 60u8 || b == 62u8 {
+            print(str.slice(path, head, i))
+            if b == 34u8 {
+                print("\\\"")
+            } else if b == 92u8 {
+                print("\\\\")
+            } else if b == 10u8 {
+                print("\\n")
+            } else if b == 13u8 {
+                print("\\r")
+            } else if b == 9u8 {
+                print("\\t")
+            } else {
+                let hi = (b / 16u8) as usize
+                let lo = (b % 16u8) as usize
+                print("\\u00{}{}", str.slice(hex, hi, hi + 1), str.slice(hex, lo, lo + 1))
+            }
+            head = i + 1
+        }
+        i = i + 1
+    }
+    print(str.slice(path, head, path.len))
+}
+
+// This batch parser stops at the first failure. An empty tree distinguishes
+// rejection from a recovered tree that a client could mistake for a plan.
+func syntax_error(path: str, json: bool, code: str, message: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if json {
+        print("{\n  \"file\": \"")
+        write_path(path)
+        print(
+            "\",\n  \"format\": \"sexpr\",\n  \"sexpr\": \"\",\n  \"source\": \"\",\n  \"diagnostics\": [",
+        )
+        print("{\"code\":\"")
+        print(code)
+        print("\",\"severity\":\"error\",\"message\":\"")
+        print(message)
+        println("\"}]\n}")
+    } else {
+        eprintln("{} {} in {}", code, message, path)
+    }
+    return 1
+}
+
+func parse_file(path: str, format: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let json = format == "json"
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 {
+        eprintln("eusocia: cannot open {}", path)
+        return 1
+    }
+    let n = read_source(fd) ?? (MAX_SOURCE + 2)
+    fs.close(fd)
+    if n > MAX_SOURCE {
+        eprintln("eusocia: cannot read {} or source exceeds 8 MiB", path)
+        return 1
+    }
+    if !mask_heredocs(recipe[0..n]) {
+        return syntax_error(path, json, "EUS1004", "unterminated heredoc")
+    }
+    let blob = GrammarTables()
+    if gtsv3_load(blob) != 0 {
+        eprintln("eusocia: invalid grammar")
+        return 1
+    }
+    let tree = gtsv3_parse(blob, recipe[0..n])
+    if !tree.ok || tree.error_count != 0 {
+        return syntax_error(path, json, "EUS1001", "invalid syntax or parser capacity exceeded")
+    }
+    if format == "units" {
+        return write_units(blob, tree.root, recipe[0..n], output[0..output.len], path)
+    }
+    let used = GtsSExpr(blob, tree.root, output[0..output.len])
+    if used == 0 {
+        eprintln("eusocia: tree exceeds capacity in {}", path)
+        return 1
+    }
+    let text = str.from_bytes(output[0..used])
+    if json {
+        print("{\n  \"file\": \"")
+        write_path(path)
+        print("\",\n  \"format\": \"sexpr\",\n  \"sexpr\": \"")
+        print(text)
+        print("\",\n  \"source\": \"")
+        print(text)
+        println("\",\n  \"diagnostics\": []\n}")
+    } else {
+        println("{}", text)
+    }
+    return 0
+}
+
+func main() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    if argc < 3 || os.argv(1) != "parse" {
+        return usage()
+    }
+    var i = 2usize
+    var path = ""
+    var format = "sexpr"
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc {
+                return usage()
+            }
+            format = os.argv(i)
+        } else if flags && str.starts_with(arg, "--format=") {
+            format = str.slice(arg, 9, arg.len)
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            return usage()
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 || (format != "sexpr" && format != "json" && format != "units") {
+        return usage()
+    }
+    return parse_file(path, format)
+}
