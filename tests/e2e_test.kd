@@ -122,33 +122,33 @@ func next_addr(mut dst: []mut u8) -> str {
     return str.from_bytes(dst[0..p])
 }
 
-// TODO(v0.4-phase2): replace daemon spawn/kill helpers with native proc.spawn/proc.kill once available.
-func spawn_bg(pid_file: str, bin: str, args: []str) -> bool uses /proc:exec {
-    var full: [24]str
-    var fc = 0usize
-    full[fc] = "-c"; fc = fc + 1
-    full[fc] = "pidf=\"$1\"; shift; \"$@\" </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$pidf\""; fc = fc + 1
-    full[fc] = "_"; fc = fc + 1
-    full[fc] = pid_file; fc = fc + 1
-    full[fc] = bin; fc = fc + 1
-    for i in 0usize..args.len {
-        if fc < 24 { full[fc] = args[i]; fc = fc + 1 }
-    }
-    var n = 0usize
-    let rc = proc.run("/bin/sh", full[0..fc], b"", g_out2[0..1024], &mut n, 5000) ?? -1i32
-    return rc == 0
+func spawn_bg(pid_file: str, bin: str, args: []str) -> bool uses /fs:rw, /proc:exec {
+    var empty_env: [1]str
+    let pr = proc.start(bin, args, empty_env[0..0], "", "", "/dev/null", "/dev/null")
+    if pr.err != 0 || pr.val <= 0 { return false }
+    var pb: [32]u8
+    let ps = text.FormatU64(pr.val as u64, pb[0..32]) ?? b"0"
+    let _ = fs.write_file(pid_file, ps)
+    return true
 }
 
-func kill_bg(pid_file: str) uses /fs:rw, /proc:exec {
+func kill_bg(pid_file: str) uses /fs:rw, /proc:exec, /clock:ro {
     var pbuf: [64]u8
     let pn = read_file_all(pid_file, pbuf[0..64])
     if pn > 0 {
-        let pid_s = str.from_bytes(pbuf[0..pn as usize])
-        var kargs: [2]str
-        kargs[0] = "-TERM"
-        kargs[1] = pid_s
-        var n = 0usize
-        let _ = proc.run("/bin/kill", kargs[0..2], b"", g_out2[0..256], &mut n, 3000)
+        let pid_i = (text.ParseInt(pbuf[0..pn as usize]) ?? 0i64) as i32
+        if pid_i > 0 {
+            let _ = proc.kill(pid_i, 15i32)
+            for _ in 0usize..20 {
+                var ec = 0i32
+                let wr = proc.wait_nb(pid_i, &mut ec)
+                if wr.err != 0 || wr.val { break }
+                clock.sleep_ms(20u32)
+            }
+            let _ = proc.kill(pid_i, 9i32)
+            var ec2 = 0i32
+            let _ = proc.wait_nb(pid_i, &mut ec2)
+        }
     }
     fs.unlink(pid_file)
 }
@@ -289,6 +289,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     if !b_has(g_out[0..out_n], b"\"kuda\",\"check\",\"./cmd/eusocia\"") || !b_has(g_out[0..out_n], b"\"kuda\",\"build\",\"-o\",\"dist/eusocia\"") {
         return fail("release.eus kuda dialect lowering", g_out[0..out_n])
     }
+    if b_has(g_out[0..out_n], b"\"root.release.unit_tests\",\"root.release.unit_tests\"") || b_has(g_out[0..out_n], b"\"root.release.check_prbot\",\"root.release.check_eusocia\",\"root.release.check_prbot\"") {
+        return fail("release.eus duplicate after edges", g_out[0..out_n])
+    }
     let _ = rel_em
 
     // Verify static-list for_each scatter expansion & approval gate on kudanetes target
@@ -319,6 +322,55 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     if !must_ok("run pipeline.eus", b, rpipe[0..6], &mut out_n) { return 1 }
     if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") || !b_has(g_out[0..out_n], b"Hello, Eusocia!") {
         return fail("pipeline.eus output", g_out[0..out_n])
+    }
+
+    // 4b. Signed & unsigned provenance receipts + tamper rejection
+    var prov_rid_b: [128]u8
+    let prov_rid_n = b_copy(prov_rid_b[0..128], json_str(g_out[0..out_n], b"run_id"))
+    if prov_rid_n == 0 { return fail("pipeline.eus run_id missing for provenance", g_out[0..out_n]) }
+    var prov_rel_b: [256]u8
+    var prp = b_copy(prov_rel_b[0..256], b".eusocia/runs/")
+    prp = prp + b_copy(prov_rel_b[prp..256], prov_rid_b[0..prov_rid_n])
+    prp = prp + b_copy(prov_rel_b[prp..256], b"/provenance.json")
+    let prov_path = join_p(tmp, prov_rel_b[0..prp], pbuf[0..512])
+    if !fs.exists(prov_path) { return fail("provenance.json missing after local run", prov_path.as_bytes()) }
+    var vp_args: [2]str; vp_args[0] = "verify-provenance"; vp_args[1] = prov_path
+    if !must_ok("verify-provenance unsigned", b, vp_args[0..2], &mut out_n) { return 1 }
+
+    // Signed provenance run via EUSOCIA_PROVENANCE_KEY
+    var env_run: [8]str
+    env_run[0] = "EUSOCIA_PROVENANCE_KEY=e2e-prov-key"
+    env_run[1] = b
+    env_run[2] = "run"; env_run[3] = "--dir"; env_run[4] = tmp; env_run[5] = "--format"; env_run[6] = "json"; env_run[7] = "examples/pipeline.eus"
+    if !must_ok("run pipeline.eus signed", "/usr/bin/env", env_run[0..8], &mut out_n) { return 1 }
+    var sp_rid_b: [128]u8
+    let sp_rid_n = b_copy(sp_rid_b[0..128], json_str(g_out[0..out_n], b"run_id"))
+    var sp_rel_b: [256]u8
+    var spp = b_copy(sp_rel_b[0..256], b".eusocia/runs/")
+    spp = spp + b_copy(sp_rel_b[spp..256], sp_rid_b[0..sp_rid_n])
+    spp = spp + b_copy(sp_rel_b[spp..256], b"/provenance.json")
+    var sp_buf: [512]u8
+    let sp_path = join_p(tmp, sp_rel_b[0..spp], sp_buf[0..512])
+    var env_ver: [4]str
+    env_ver[0] = "EUSOCIA_PROVENANCE_KEY=e2e-prov-key"
+    env_ver[1] = b; env_ver[2] = "verify-provenance"; env_ver[3] = sp_path
+    if !must_ok("verify-provenance signed", "/usr/bin/env", env_ver[0..4], &mut out_n) { return 1 }
+    env_ver[0] = "EUSOCIA_PROVENANCE_KEY=wrong-key"
+    if run_cmd("/usr/bin/env", env_ver[0..4], &mut out_n) != 1 {
+        return fail("verify-provenance should fail with wrong key", g_out[0..out_n])
+    }
+    // Flip 1 byte in provenance.json and verify exit 1.
+    var pdata: [65536]u8
+    let plen = read_file_all(sp_path, pdata[0..65536])
+    if plen <= 20 { return fail("signed provenance.json too small", b"") }
+    var tamp_buf: [512]u8
+    let tamp_path = join_p(tmp, b"provenance.tampered.json", tamp_buf[0..512])
+    pdata[2] = pdata[2] ^ 1u8
+    let _ = fs.write_file(tamp_path, pdata[0..plen as usize])
+    env_ver[0] = "EUSOCIA_PROVENANCE_KEY=e2e-prov-key"
+    env_ver[3] = tamp_path
+    if run_cmd("/usr/bin/env", env_ver[0..4], &mut out_n) != 1 {
+        return fail("verify-provenance should exit 1 on tampered file", g_out[0..out_n])
     }
 
     var ocsv_b: [512]u8

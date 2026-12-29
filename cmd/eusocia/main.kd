@@ -664,6 +664,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if cmd == "ui" { return cmd_ui(2, argc) }
     if cmd == "serve" { return cmd_serve(2, argc) }
     if cmd == "cluster" { return cmd_cluster(2, argc) }
+    if cmd == "verify-provenance" { return cmd_verify_provenance(2, argc) }
     let _ = units.ParseMoneyUSD("$0.00")
     eprintln("eusocia: unknown command {}", cmd)
     return 2

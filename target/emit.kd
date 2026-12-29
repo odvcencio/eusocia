@@ -52,7 +52,7 @@ func CapabilitiesFor(name: str) -> ir.Capabilities {
     if name == TargetKudanetes {
         return ir.Capabilities.{
             StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
-            Retry: true, Backoff: false, Race: true, BoundedLoop: false,
+            Retry: true, Backoff: false, Race: true, BoundedLoop: true,
             Approval: true, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: true,
             StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
         }
@@ -336,6 +336,125 @@ func find_static_scatter_region(p: &ir.Program, n: &ir.Node) -> i32 {
     return -1
 }
 
+// Returns the region index (>= 0) if node n belongs to a dynamic (non-static-list) for_each/scatter region.
+func find_dynamic_scatter_region(p: &ir.Program, n: &ir.Node) -> i32 {
+    if n.RegionID.Len == 0 { return -1 }
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if !ir.StrEq(p, r.ID, n.RegionID) { continue }
+        if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
+            let cex = p.Exprs[r.CollectionIdx as usize]
+            if cex.Kind == ir.ExprKind.Ident || cex.Kind == ir.ExprKind.Select {
+                return ri as i32
+            }
+        }
+    }
+    return -1
+}
+
+// Returns the region index (>= 0) if node n belongs to a bounded loop..until region.
+func find_loop_region(p: &ir.Program, n: &ir.Node) -> i32 {
+    if n.RegionID.Len == 0 { return -1 }
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if r.Kind == ir.RegionKind.Loop && ir.StrEq(p, r.ID, n.RegionID) {
+            return ri as i32
+        }
+    }
+    return -1
+}
+
+func emit_ends_with_dot_name(full: []u8, short: []u8) -> bool {
+    if full.len <= short.len { return false }
+    let off = full.len - short.len
+    if full[off - 1] != 46u8 { return false }
+    for i in 0usize..short.len {
+        if full[off + i] != short[i] { return false }
+    }
+    return true
+}
+
+func emit_ends_with_bytes(full: []u8, suffix: []u8) -> bool {
+    if full.len < suffix.len { return false }
+    let off = full.len - suffix.len
+    for i in 0usize..suffix.len {
+        if full[off + i] != suffix[i] { return false }
+    }
+    return true
+}
+
+func extract_scatter_from_id(p: &ir.Program, reg_idx: usize, mut out: []mut u8) -> usize {
+    let r = p.Regions[reg_idx]
+    if !r.HasCollection || r.CollectionIdx == ir.NONE_IDX { return 0 }
+    let cex = p.Exprs[r.CollectionIdx as usize]
+    var raw = b""
+    if cex.Kind == ir.ExprKind.Ident {
+        raw = ir.GetBytes(p, cex.Ident)
+    } else if cex.Kind == ir.ExprKind.Select && cex.Target != ir.NONE_IDX {
+        let tex = p.Exprs[cex.Target as usize]
+        raw = ir.GetBytes(p, tex.Ident)
+    } else {
+        return 0
+    }
+    if raw.len == 0 { return 0 }
+    var step_ref = raw
+    if emit_ends_with_bytes(step_ref, b".stdout") {
+        step_ref = step_ref[0..step_ref.len - 7]
+    }
+    if step_ref.len == 0 { return 0 }
+    let exact = ir.FindNodeByID(p, step_ref)
+    if exact != ir.NONE_IDX {
+        return append_b(out, 0, ir.GetBytes(p, p.Nodes[exact as usize].ID))
+    }
+    for i in 0usize..p.NodeCount {
+        let nb = ir.GetBytes(p, p.Nodes[i].ID)
+        if emit_ends_with_dot_name(nb, step_ref) {
+            return append_b(out, 0, nb)
+        }
+    }
+    return append_b(out, 0, step_ref)
+}
+
+func expr_lit_str_bytes(p: &ir.Program, expr_idx: u32) -> []u8 {
+    if expr_idx == ir.NONE_IDX || (expr_idx as usize) >= p.ExprCount { return b"" }
+    let ex = p.Exprs[expr_idx as usize]
+    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+        let v = p.Values[ex.LitIdx as usize]
+        if v.Kind == ir.ValueKind.String {
+            return ir.GetBytes(p, v.Text)
+        }
+    }
+    return b""
+}
+
+func extract_until_contains(p: &ir.Program, reg_idx: usize) -> []u8 {
+    let r = p.Regions[reg_idx]
+    if !r.HasExitCond || r.ExitCondIdx == ir.NONE_IDX || (r.ExitCondIdx as usize) >= p.ExprCount {
+        return b""
+    }
+    let ex = p.Exprs[r.ExitCondIdx as usize]
+    if ex.Kind == ir.ExprKind.Binary {
+        let op = ir.GetStr(p, ex.Op)
+        if op == "==" || op == "contains" {
+            let rhs = expr_lit_str_bytes(p, ex.Right)
+            if rhs.len > 0 { return rhs }
+            let lhs = expr_lit_str_bytes(p, ex.Target)
+            if lhs.len > 0 { return lhs }
+        }
+        return b""
+    }
+    if ex.Kind == ir.ExprKind.Call {
+        let callee = ir.GetBytes(p, ex.Ident)
+        if emit_ends_with_bytes(callee, b"contains") {
+            for j in 0u32..ex.ArgCount {
+                let s = expr_lit_str_bytes(p, p.ExprArgs[(ex.ArgStart + j) as usize])
+                if s.len > 0 { return s }
+            }
+        }
+    }
+    return b""
+}
+
 func scatter_elem_bytes(p: &ir.Program, reg_idx: usize, elem_idx: u32) -> []u8 {
     let r = p.Regions[reg_idx]
     let cex = p.Exprs[r.CollectionIdx as usize]
@@ -380,7 +499,40 @@ func emit_k8d_expanded_id(base_id: []u8, idx: u32, mut out: []mut u8) -> usize {
     return pos
 }
 
+func emit_k8d_after_unique(
+    w: &mut json.JsonBuf,
+    mut dst: []mut u8,
+    id: []u8,
+    mut seen_buf: []mut u8,
+    mut seen_offs: []mut u32,
+    mut seen_lens: []mut u32,
+    mut seen_used: &mut usize,
+    mut seen_cnt: &mut usize,
+) {
+    for i in 0usize..*seen_cnt {
+        let off = seen_offs[i] as usize
+        let slen = seen_lens[i] as usize
+        if emit_bytes_eq(seen_buf[off..off + slen], id) {
+            return
+        }
+    }
+    if *seen_cnt < seen_offs.len && *seen_used + id.len <= seen_buf.len {
+        let off = *seen_used
+        for k in 0usize..id.len { seen_buf[off + k] = id[k] }
+        seen_offs[*seen_cnt] = off as u32
+        seen_lens[*seen_cnt] = id.len as u32
+        *seen_used = off + id.len
+        *seen_cnt = *seen_cnt + 1
+    }
+    json.StrVal(w, dst, id)
+}
+
 func emit_k8d_after_refs(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    var seen_buf: [4096]u8
+    var seen_offs: [128]u32
+    var seen_lens: [128]u32
+    var seen_used = 0usize
+    var seen_cnt = 0usize
     json.Key(w, dst, b"after")
     json.ArrBegin(w, dst)
     for ei in 0usize..p.EdgeCount {
@@ -399,10 +551,10 @@ func emit_k8d_after_refs(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut 
                 for si in 0u32..cex.ArgCount {
                     var eid_b: [256]u8
                     let eid_n = emit_k8d_expanded_id(fb, si, eid_b[0..256])
-                    json.StrVal(w, dst, eid_b[0..eid_n])
+                    emit_k8d_after_unique(w, dst, eid_b[0..eid_n], seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
                 }
             } else {
-                json.StrVal(w, dst, fb)
+                emit_k8d_after_unique(w, dst, fb, seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
             }
             continue
         }
@@ -419,7 +571,7 @@ func emit_k8d_after_refs(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut 
                             for si in 0u32..cex.ArgCount {
                                 var eid_b: [256]u8
                                 let eid_n = emit_k8d_expanded_id(cnb, si, eid_b[0..256])
-                                json.StrVal(w, dst, eid_b[0..eid_n])
+                                emit_k8d_after_unique(w, dst, eid_b[0..eid_n], seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
                             }
                         }
                     }
@@ -430,7 +582,7 @@ func emit_k8d_after_refs(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut 
     json.ArrEnd(w, dst)
 }
 
-func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool, scatter_idx: u32, bind_var: []u8, elem_val: []u8, w: &mut json.JsonBuf, mut dst: []mut u8) {
+func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool, scatter_idx: u32, bind_var: []u8, elem_val: []u8, scatter_from: []u8, w: &mut json.JsonBuf, mut dst: []mut u8) {
     json.ObjBegin(w, dst)
     json.Key(w, dst, b"id")
     json.StrVal(w, dst, step_id)
@@ -440,6 +592,22 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
         json.I64Val(w, dst, scatter_idx as i64)
         json.Key(w, dst, b"scatter_item")
         json.StrVal(w, dst, elem_val)
+    }
+    if scatter_from.len > 0 {
+        json.Key(w, dst, b"scatter_from")
+        json.StrVal(w, dst, scatter_from)
+    }
+
+    let lri = find_loop_region(p, n)
+    if lri >= 0 {
+        let lr = p.Regions[lri as usize]
+        if lr.MaxBound > 0 {
+            json.Key(w, dst, b"loop_max")
+            json.I64Val(w, dst, lr.MaxBound as i64)
+        }
+        let needle = extract_until_contains(p, lri as usize)
+        json.Key(w, dst, b"until_contains")
+        json.StrVal(w, dst, needle)
     }
 
     var step_cost = 0i64
@@ -492,10 +660,16 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
             if ae.Kind == ir.ExprKind.Literal && ae.LitIdx != ir.NONE_IDX {
                 raw = ir.GetBytes(p, p.Values[ae.LitIdx as usize].Text)
             }
-            if has_scatter {
+            if has_scatter || scatter_from.len > 0 {
                 var sb: [512]u8
                 let sn = subst_var_bytes(raw, bind_var, elem_val, sb[0..512])
-                json.StrVal(w, dst, sb[0..sn])
+                if scatter_from.len > 0 && !emit_bytes_eq(bind_var, b"item") {
+                    var sb2: [512]u8
+                    let sn2 = subst_var_bytes(sb[0..sn], b"item", elem_val, sb2[0..512])
+                    json.StrVal(w, dst, sb2[0..sn2])
+                } else {
+                    json.StrVal(w, dst, sb[0..sn])
+                }
             } else {
                 json.StrVal(w, dst, raw)
             }
@@ -508,10 +682,16 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
             raw = ir.GetBytes(p, p.Values[ce.LitIdx as usize].Text)
         }
         json.Key(w, dst, b"command")
-        if has_scatter {
+        if has_scatter || scatter_from.len > 0 {
             var sb: [1024]u8
             let sn = subst_var_bytes(raw, bind_var, elem_val, sb[0..1024])
-            json.StrVal(w, dst, sb[0..sn])
+            if scatter_from.len > 0 && !emit_bytes_eq(bind_var, b"item") {
+                var sb2: [1024]u8
+                let sn2 = subst_var_bytes(sb[0..sn], b"item", elem_val, sb2[0..1024])
+                json.StrVal(w, dst, sb2[0..sn2])
+            } else {
+                json.StrVal(w, dst, sb[0..sn])
+            }
         } else {
             json.StrVal(w, dst, raw)
         }
@@ -605,10 +785,20 @@ func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
                 var eid_b: [256]u8
                 let eid_n = emit_k8d_expanded_id(base_id, si, eid_b[0..256])
                 let elem_b = scatter_elem_bytes(p, sri as usize, si)
-                emit_k8d_step(p, &n, eid_b[0..eid_n], true, si, bind_v, elem_b, &mut w, dst)
+                emit_k8d_step(p, &n, eid_b[0..eid_n], true, si, bind_v, elem_b, b"", &mut w, dst)
             }
         } else {
-            emit_k8d_step(p, &n, ir.GetBytes(p, n.ID), false, 0u32, b"", b"", &mut w, dst)
+            let dri = find_dynamic_scatter_region(p, &n)
+            if dri >= 0 {
+                let dr = p.Regions[dri as usize]
+                var bind_v = ir.GetBytes(p, dr.BindVar)
+                if bind_v.len == 0 { bind_v = b"item" }
+                var from_b: [256]u8
+                let from_n = extract_scatter_from_id(p, dri as usize, from_b[0..256])
+                emit_k8d_step(p, &n, ir.GetBytes(p, n.ID), false, 0u32, bind_v, b"{{item}}", from_b[0..from_n], &mut w, dst)
+            } else {
+                emit_k8d_step(p, &n, ir.GetBytes(p, n.ID), false, 0u32, b"", b"", b"", &mut w, dst)
+            }
         }
     }
     json.ArrEnd(&mut w, dst)

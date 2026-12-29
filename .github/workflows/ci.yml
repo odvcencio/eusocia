@@ -24,8 +24,8 @@ jobs:
           SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
           test -n "$SEED"
           git clone --depth 1 https://github.com/odvcencio/kuda.git /tmp/kuda-src
-          if [ ! -f /tmp/kuda-src/stdlib/fs.kd ]; then
-            git -C /tmp/kuda-src fetch --depth 1 origin feat/stdlib-zero-shell
+          if ! grep -q "proc_start_pipes" /tmp/kuda-src/kudac/standalone/runtime/process.kd 2>/dev/null; then
+            git -C /tmp/kuda-src fetch --depth 1 origin feat/native-proc-unix-cell
             git -C /tmp/kuda-src checkout FETCH_HEAD
           fi
           (cd /tmp/kuda-src && KUDA_BIN="$SEED" "$SEED" run build.kd -- build)

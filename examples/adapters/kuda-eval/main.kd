@@ -758,9 +758,16 @@ func process_line(raw: []u8) uses /io/stdout:wo {
     }
 }
 
+func read_stdin_chunk(fd: i32, off: u64, mut dst: []mut u8) -> i64 uses /fs:ro, /io/stdin:ro {
+    if fd == 0i32 {
+        let got = io.read_stdin_some(dst) ?? 0usize
+        return got as i64
+    }
+    let got = fs.pread(fd, off, dst) ?? 0usize
+    return got as i64
+}
+
 func main() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo {
-    // TODO(v0.4-phase2): switch fs.pread(0i32, ...) back to io.read_stdin(buf)
-    // once kuda fixes KD2015 (expected &mut system.Region, found []mut u8).
     var fd = 0i32
     var close_fd = false
     let argc = os.argc()
@@ -776,8 +783,9 @@ func main() -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo {
     var off = 0u64
     var line_len = 0usize
     while true {
-        let got = fs.pread(fd, off, g_stdin[0..g_stdin.len]) ?? 0usize
-        if got == 0 { break }
+        let got_i = read_stdin_chunk(fd, off, g_stdin[0..g_stdin.len])
+        if got_i <= 0 { break }
+        let got = got_i as usize
         off = off + (got as u64)
         for i in 0usize..got {
             let b = g_stdin[i]
