@@ -2,7 +2,7 @@
 pkg ui
 
 import (
-    eusocia.cluster
+    kudanetes.cluster
     eusocia.engine
     eusocia.ir
     eusocia.journal

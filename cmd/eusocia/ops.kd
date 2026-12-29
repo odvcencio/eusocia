@@ -6,7 +6,7 @@ pkg main
 import (
     eusocia.adapter
     eusocia.cache
-    eusocia.cluster
+    kudanetes.cluster
     eusocia.diag
     eusocia.dialect
     eusocia.engine
@@ -215,9 +215,9 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
 
     let t0 = clock.mono_ns()
     if cluster_addr.len > 0 {
-        let slen = read_file_into(path, g_src[0..MAX_SOURCE])
-        if slen < 0 {
-            eprintln("eusocia run --cluster: cannot read {}", path)
+        let jn = target.Emit(target.TargetKudanetes, &g_ir, g_src[0..MAX_SOURCE])
+        if jn <= 0 {
+            eprintln("eusocia run --cluster: failed to emit kudanetes job JSON for {}", path)
             return 1
         }
         let _ = journal.RecordEvent(opts.RunsDir, &mut g_run_state, "run_started", b"", b"running", b"")
@@ -225,10 +225,10 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
         let rn = cluster.HttpCall(
             cluster_addr,
             b"POST",
-            b"/api/v1/runs/submit",
+            b"/api/v1/jobs/submit",
             cluster_token.as_bytes(),
-            b"text/plain",
-            g_src[0..slen as usize],
+            b"application/json",
+            g_src[0..jn as usize],
             g_run_out[0..g_run_out.len],
             &mut http_st,
         )
@@ -1726,7 +1726,12 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
             if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
             return 1
         }
-        let rc = cluster.SubmitProgram(cdir, &mut t, &g_ir, now_ms, g_out[0..g_out.len])
+        let jn = target.Emit(target.TargetKudanetes, &g_ir, g_src[0..MAX_SOURCE])
+        if jn <= 0 {
+            eprintln("eusocia cluster submit: failed to emit kudanetes job JSON")
+            return 1
+        }
+        let rc = cluster.SubmitJobJSON(cdir, &mut t, g_src[0..jn as usize], now_ms, g_out[0..g_out.len])
         var p_end = 0usize
         while p_end < g_out.len && g_out[p_end] != 0u8 { p_end = p_end + 1 }
         println("{}", str.from_bytes(g_out[0..p_end]))

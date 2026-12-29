@@ -502,10 +502,18 @@ def _run_e2e_in_tmp(tmp, b, oracle):
         kout = ir_d["outputs"]["root.k"]["string"].strip()
         assert kout.startswith("key=") and len(kout) == 36, kout
 
-        # 13. Standalone Kudanetes (k8d): rootless crun OCI, airgap, instant fork(), scale-to-zero Service,
+        # 12b. Pure --target kudanetes emitter (kudanetes.io/v1alpha1 Job JSON)
+        kj_out = json.loads(run_cmd([b, "emit", "--target", "kudanetes", "examples/pipeline.eus"], check=True).stdout)
+        assert kj_out["apiVersion"] == "kudanetes.io/v1alpha1" and kj_out["kind"] == "Job" and len(kj_out["steps"]) >= 1, kj_out
+
+        # 13. Standalone Kudanetes (k8d, github.com/odvcencio/kudanetes): rootless crun OCI, airgap, instant fork(), scale-to-zero Service,
         #     multi-node server + 2 remote kudlet agents + Raft follower replica + cross-node failover!
-        k8d = os.path.join(os.path.dirname(b), "kudanetes")
-        if os.path.exists(k8d):
+        k8d_candidates = [
+            "/home/draco/work/kudanetes/dist/kudanetes",
+            os.path.join(os.path.dirname(b), "kudanetes"),
+        ]
+        k8d = next((p for p in k8d_candidates if os.path.exists(p)), "")
+        if k8d:
             assert "kudanetes v" in run_cmd([k8d, "version"], check=True).stdout
             doc = json.loads(run_cmd([k8d, "doctor"], check=True).stdout)
             assert doc["crun_oci"] is True, doc
@@ -613,9 +621,9 @@ def _run_e2e_in_tmp(tmp, b, oracle):
                 v_bad = k8d_post(p_fol, "/api/v1/raft/vote", {"term": 10, "candidate_id": 3, "last_log_term": 10, "last_log_index": 5})
                 assert v_bad["granted"] is False, v_bad
 
-                # 14. Standalone Kudanetes /ui HTML dashboard
+                # 14. Standalone Kudanetes /ui Shimu SSR dashboard
                 k8d_ui = wait_http(f"http://127.0.0.1:{p_srv}/ui")
-                assert "Kudanetes (k8d) Control Plane" in k8d_ui, k8d_ui[:200]
+                assert "Kudanetes (k8d) Control Plane" in k8d_ui and "Shimu" in k8d_ui, k8d_ui[:200]
 
                 # 15. L7 Egress Proxy (/api/v1/egress/forward): 200 proxied, 403 EUS5102, 402 EUS5101
                 class _EchoH(http.server.BaseHTTPRequestHandler):

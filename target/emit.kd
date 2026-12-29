@@ -4,6 +4,7 @@ pkg target
 import (
     eusocia.ir
     eusocia.units
+    std.json
 )
 
 const (
@@ -11,6 +12,7 @@ const (
     TargetGHA: str = "github-actions"
     TargetSlurm: str = "slurm"
     TargetAX: str = "ax"
+    TargetKudanetes: str = "kudanetes"
     TargetLocal: str = "local-shell"
 )
 
@@ -47,6 +49,14 @@ func CapabilitiesFor(name: str) -> ir.Capabilities {
             StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
         }
     }
+    if name == TargetKudanetes {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: true, BoundedLoop: false,
+            Approval: false, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: true,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
     return ir.Capabilities.{
         StaticMatrix: false, BoundedScatter: false, TypedArtifacts: false, SecretHandles: false,
         Retry: false, Backoff: false, Race: false, BoundedLoop: false,
@@ -56,7 +66,7 @@ func CapabilitiesFor(name: str) -> ir.Capabilities {
 }
 
 func KnownTarget(name: str) -> bool {
-    return name == TargetIRJSON || name == TargetGHA || name == TargetSlurm || name == TargetAX || name == TargetLocal
+    return name == TargetIRJSON || name == TargetGHA || name == TargetSlurm || name == TargetAX || name == TargetKudanetes || name == TargetLocal
 }
 
 func append_b(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
@@ -260,6 +270,127 @@ func emit_ax(p: &ir.Program, mut dst: []mut u8) -> usize {
     return pos
 }
 
+func node_in_race_region(p: &ir.Program, n: &ir.Node) -> bool {
+    if n.RegionID.Len == 0 { return false }
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if r.Kind == ir.RegionKind.Race && ir.StrEq(p, r.ID, n.RegionID) {
+            return true
+        }
+    }
+    return false
+}
+
+func find_node_attr_expr(p: &ir.Program, n: &ir.Node, attr_name: str) -> u32 {
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, attr_name) {
+            return a.ExprIdx
+        }
+    }
+    return ir.NONE_IDX
+}
+
+func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var hbuf: [64]u8
+    let hlen = ir.SemanticHash(p, hbuf[0..64])
+    var pipe_name = ir.GetBytes(p, p.Metadata.Name)
+    if pipe_name.len == 0 { pipe_name = b"pipeline" }
+    var budget = 0i64
+    if p.RootRegion != ir.NONE_IDX && (p.RootRegion as usize) < p.RegionCount {
+        let rr = p.Regions[p.RootRegion as usize]
+        if rr.Controls.HasBudget {
+            budget = rr.Controls.BudgetMicros
+        }
+    }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"apiVersion")
+    json.StrVal(&mut w, dst, b"kudanetes.io/v1alpha1")
+    json.Key(&mut w, dst, b"kind")
+    json.StrVal(&mut w, dst, b"Job")
+    json.Key(&mut w, dst, b"name")
+    json.StrVal(&mut w, dst, pipe_name)
+    json.Key(&mut w, dst, b"plan_hash")
+    json.StrVal(&mut w, dst, hbuf[0..hlen])
+    json.Key(&mut w, dst, b"mode")
+    json.StrVal(&mut w, dst, b"dag")
+    json.Key(&mut w, dst, b"allowlist")
+    json.StrVal(&mut w, dst, b"*")
+    json.Key(&mut w, dst, b"budget_micros")
+    json.I64Val(&mut w, dst, budget)
+
+    json.Key(&mut w, dst, b"steps")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"id")
+        json.StrVal(&mut w, dst, ir.GetBytes(p, n.ID))
+
+        var step_cost = 0i64
+        let cost_ex = find_node_attr_expr(p, &n, "cost")
+        if cost_ex != ir.NONE_IDX {
+            let cex = p.Exprs[cost_ex as usize]
+            if cex.Kind == ir.ExprKind.Literal && cex.LitIdx != ir.NONE_IDX {
+                let cv = p.Values[cex.LitIdx as usize]
+                if cv.Kind == ir.ValueKind.Money {
+                    step_cost = cv.MoneyMicros
+                }
+            }
+        }
+        json.Key(&mut w, dst, b"cost_micros")
+        json.I64Val(&mut w, dst, step_cost)
+
+        json.Key(&mut w, dst, b"race")
+        json.BoolVal(&mut w, dst, node_in_race_region(p, &n))
+
+        let argv_ex = find_node_attr_expr(p, &n, "argv")
+        let cmd_ex = find_node_attr_expr(p, &n, "command")
+        if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
+            let lex = p.Exprs[argv_ex as usize]
+            json.Key(&mut w, dst, b"argv")
+            json.ArrBegin(&mut w, dst)
+            for j in 0u32..lex.ArgCount {
+                let ae = p.Exprs[p.ExprArgs[(lex.ArgStart + j) as usize] as usize]
+                if ae.Kind == ir.ExprKind.Literal && ae.LitIdx != ir.NONE_IDX {
+                    json.StrVal(&mut w, dst, ir.GetBytes(p, p.Values[ae.LitIdx as usize].Text))
+                } else {
+                    json.StrVal(&mut w, dst, ir.GetBytes(p, ae.Ident))
+                }
+            }
+            json.ArrEnd(&mut w, dst)
+        } else if cmd_ex != ir.NONE_IDX {
+            let ce = p.Exprs[cmd_ex as usize]
+            json.Key(&mut w, dst, b"command")
+            if ce.Kind == ir.ExprKind.Literal && ce.LitIdx != ir.NONE_IDX {
+                json.StrVal(&mut w, dst, ir.GetBytes(p, p.Values[ce.LitIdx as usize].Text))
+            } else {
+                json.StrVal(&mut w, dst, ir.GetBytes(p, ce.Ident))
+            }
+        }
+
+        json.Key(&mut w, dst, b"after")
+        json.ArrBegin(&mut w, dst)
+        for ei in 0usize..p.EdgeCount {
+            let e = p.Edges[ei]
+            if e.Kind != ir.EdgeKind.Mention && ir.StrEq(p, e.To.Node, n.ID) {
+                let fb = ir.GetBytes(p, e.From.Node)
+                if ir.FindNodeByID(p, fb) != ir.NONE_IDX {
+                    json.StrVal(&mut w, dst, fb)
+                }
+            }
+        }
+        json.ArrEnd(&mut w, dst)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
 func Emit(target_name: str, p: &ir.Program, mut dst: []mut u8) -> i64 {
     if target_name == "" || target_name == TargetIRJSON {
         let n = ir.WriteIRJSON(p, dst, false)
@@ -274,6 +405,11 @@ func Emit(target_name: str, p: &ir.Program, mut dst: []mut u8) -> i64 {
     }
     if target_name == TargetAX {
         return emit_ax(p, dst) as i64
+    }
+    if target_name == TargetKudanetes {
+        let n = EmitKudanetesJobJSON(p, dst)
+        if n == 0 { return -1 }
+        return n as i64
     }
     return -1
 }

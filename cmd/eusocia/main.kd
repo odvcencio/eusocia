@@ -591,7 +591,7 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
         i = i + 1
     }
     if path.len == 0 {
-        eprintln("usage: eusocia emit [--target eusocia-ir-json|github-actions|slurm|ax] [-o FILE] <file.eus>")
+        eprintln("usage: eusocia emit [--target eusocia-ir-json|github-actions|slurm|ax|kudanetes] [-o FILE] <file.eus>")
         return 2
     }
     if target_name == target.TargetLocal {
