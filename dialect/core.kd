@@ -97,7 +97,7 @@ func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
         return is_common_exec_attr(attr) || attr == "description" || attr == "model" || attr == "prompt" || attr == "instructions" || attr == "command" || attr == "tools"
     }
     if kind == "shell" || kind == "exec" {
-        return is_common_exec_attr(attr) || attr == "command" || attr == "argv"
+        return is_common_exec_attr(attr) || attr == "image" || attr == "command" || attr == "argv"
     }
     if kind == "container" {
         return is_common_exec_attr(attr) || attr == "image" || attr == "command" || attr == "argv"

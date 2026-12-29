@@ -645,6 +645,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if cmd == "explain" { return cmd_explain(2, argc) }
     if cmd == "emit" { return cmd_emit(2, argc) }
     if cmd == "init" { return cmd_init(2, argc) }
+    if cmd == "new" { return cmd_new(2, argc) }
+    if cmd == "doctor" { return cmd_doctor(2, argc) }
     if cmd == "guide" { return cmd_guide(2, argc) }
     if cmd == "run" { return cmd_run(2, argc) }
     if cmd == "resume" { return cmd_resume(2, argc) }
