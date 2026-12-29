@@ -19,12 +19,13 @@ jobs:
       - name: Bootstrap Kuda compiler
         run: |
           mkdir -p "$HOME/.local/bin" /tmp/kuda-seed
-          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.19.0/kuda-selfhost-linux-amd64.tar.gz \
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.20.0/kuda-selfhost-linux-amd64.tar.gz \
             | tar -xz -C /tmp/kuda-seed
           SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
           test -n "$SEED"
           git clone --depth 1 https://github.com/odvcencio/kuda.git /tmp/kuda-src
-          (cd /tmp/kuda-src && KUDA_BIN="$SEED" "$SEED" run build.kd -- build)
+          (cd /tmp/kuda-src && "$SEED" build --bundle kudac/standalone/native.libs -o /tmp/kuda-stage1 kudac/standalone)
+          (cd /tmp/kuda-src && KUDA_BIN=/tmp/kuda-stage1 /tmp/kuda-stage1 run build.kd -- build)
           install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
