@@ -196,7 +196,7 @@ func count_json_array_objects(arr: []u8) -> usize {
     return cnt
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var bin_arg = "./dist/eusocia"
     var k8d_arg = ""
     let argc = os.argc()
