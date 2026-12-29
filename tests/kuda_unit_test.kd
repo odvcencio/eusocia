@@ -367,7 +367,7 @@ func test_provenance_and_warm_pool() -> i32 {
     return 0
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
     rc = test_compile_and_hash()
