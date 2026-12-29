@@ -27,6 +27,8 @@ var g_dialects: dialect.Registry
 var g_explain: explain.Report
 var g_csv: dataset.Table
 var g_groups: [16]dataset.Group
+var g_big_webhook: [24576]u8
+var g_unit_snap: [262144]u8
 
 func test_units() -> i32 {
     let m1 = units.ParseMoneyUSD("$12.50")
@@ -391,6 +393,33 @@ func test_provenance_and_warm_pool() -> i32 {
     if serve.VerifyWebhookHMAC(b"bad-sec", b"{\"ok\":true}", pfx_sig[0..71]) { return 1024 }
     if serve.VerifyWebhookHMAC(b"wh-sec", b"{\"ok\":false}", pfx_sig[0..71]) { return 1025 }
     if serve.VerifyWebhookHMAC(b"wh-sec", b"{\"ok\":true}", b"sha256=1234") { return 1026 }
+
+    // 7. Large (>20 KiB) webhook payload HMAC-SHA256 verification.
+    let prefix = b"{\"payload\":\""
+    for i in 0usize..prefix.len { g_big_webhook[i] = prefix[i] }
+    for i in prefix.len..24574 { g_big_webhook[i] = 97u8 }
+    g_big_webhook[24574] = 34u8
+    g_big_webhook[24575] = 125u8
+    var big_hex: [64]u8
+    let bhn = history.HmacSha256Hex(b"big-secret", g_big_webhook[0..24576], big_hex[0..64])
+    if bhn != 64 { return 1027 }
+    var big_sig: [71]u8
+    for i in 0usize..7 { big_sig[i] = pfx[i] }
+    for i in 0usize..64 { big_sig[7 + i] = big_hex[i] }
+    if !serve.VerifyWebhookHMAC(b"big-secret", g_big_webhook[0..24576], big_sig[0..71]) { return 1028 }
+    if serve.VerifyWebhookHMAC(b"wrong-sec", g_big_webhook[0..24576], big_sig[0..71]) { return 1029 }
+    g_big_webhook[20000] = 98u8
+    if serve.VerifyWebhookHMAC(b"big-secret", g_big_webhook[0..24576], big_sig[0..71]) { return 1030 }
+
+    // 8. TBS1 snapshot magic and encode validation helpers.
+    if cluster.HasTBS1Magic(b"") { return 1031 }
+    if cluster.HasTBS1Magic(b"TBS1short") { return 1032 }
+    if cluster.HasTBS1Magic(b"XXXX0123456789012345") { return 1033 }
+    var ct: cluster.Tables
+    if !cluster.Init(&mut ct) { return 1034 }
+    let _ = cluster.UpsertNode(&mut ct, b"n-snap", b"127.0.0.1", 4, 0, b"local", 1000, b"Ready")
+    let sn = cluster.EncodeSnapshotBytes(g_unit_snap[0..g_unit_snap.len])
+    if sn < 14 || !cluster.HasTBS1Magic(g_unit_snap[0..sn]) { return 1035 }
     return 0
 }
 

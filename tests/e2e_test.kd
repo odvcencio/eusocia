@@ -552,8 +552,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     // 9. DeltaDB cluster self-check, status (14 tables), egress EUS5102 & budget EUS5101
     var csc: [2]str; csc[0] = "cluster"; csc[1] = "self-check"
     if !must_ok("cluster self-check", b, csc[0..2], &mut out_n) { return 1 }
-    csc[1] = "status"
-    if !must_ok("cluster status", b, csc[0..2], &mut out_n) { return 1 }
+    var csc_st: [3]str; csc_st[0] = "cluster"; csc_st[1] = "status"; csc_st[2] = "--json"
+    if !must_ok("cluster status --json", b, csc_st[0..3], &mut out_n) { return 1 }
     if !b_has(g_out[0..out_n], b"\"tables\":14") { return fail("expected 14 cluster tables", g_out[0..out_n]) }
 
     var cdir_b: [512]u8
@@ -1058,6 +1058,113 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         }
         if !b_has(g_out[0..out_n], b"Payload:   invalid") {
             return fail("inspect tampered expected Payload: invalid", g_out[0..out_n])
+        }
+
+        // 13i. Zero-ceremony v0.8.0 cluster lifecycle:
+        // cluster up -d -> status -> run --cluster auto -> backup -> restore -> down -> status
+        var lc_dir_b: [512]u8
+        let lc_dir = join_p(tmp, b"lifecycle_ws", lc_dir_b[0..512])
+        let _ = fs.mkdir_all(lc_dir)
+        var lc_wf_b: [512]u8
+        let lc_wf = join_p(lc_dir, b"ping.eus", lc_wf_b[0..512])
+        let _ = fs.write_file(lc_wf, b"pipeline \"lc\" {\n  exec \"hello\" {\n    argv = [\"echo\", \"LIFECYCLE_OK\"]\n  }\n}\n")
+        var lc_bak_b: [512]u8
+        let lc_bak = join_p(tmp, b"cluster_backup.tbs1", lc_bak_b[0..512])
+        var lc_bad_b: [512]u8
+        let lc_bad = join_p(tmp, b"bad_backup.tbs1", lc_bad_b[0..512])
+        let _ = fs.write_file(lc_bad, b"NOT_A_VALID_TBS1_SNAPSHOT_FILE")
+
+        var cup: [7]str
+        cup[0] = "cluster"; cup[1] = "up"; cup[2] = "-d"
+        cup[3] = "--dir"; cup[4] = lc_dir
+        cup[5] = "--listen"; cup[6] = "127.0.0.1:18995"
+        var cdown: [4]str
+        cdown[0] = "cluster"; cdown[1] = "down"; cdown[2] = "--dir"; cdown[3] = lc_dir
+        if !must_ok("cluster up -d", b, cup[0..7], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+
+        var cstat: [4]str
+        cstat[0] = "cluster"; cstat[1] = "status"; cstat[2] = "--dir"; cstat[3] = lc_dir
+        if !must_ok("cluster status running text", b, cstat[0..4], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"running (pid=") || !b_has(g_out[0..out_n], b"reachable:       true") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster status text expected running & reachable", g_out[0..out_n])
+        }
+
+        var cstat_j: [5]str
+        for ki in 0usize..4 { cstat_j[ki] = cstat[ki] }
+        cstat_j[4] = "--json"
+        if !must_ok("cluster status running json", b, cstat_j[0..5], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"daemon_running\":true") || !b_has(g_out[0..out_n], b"\"reachable\":true") || !b_has(g_out[0..out_n], b"\"snapshot_exists\":true") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster status json mismatch", g_out[0..out_n])
+        }
+
+        var lc_run: [6]str
+        lc_run[0] = "run"; lc_run[1] = "--dir"; lc_run[2] = lc_dir
+        lc_run[3] = "--cluster"; lc_run[4] = "auto"; lc_run[5] = lc_wf
+        if !must_ok("run --cluster auto after up -d", b, lc_run[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"LIFECYCLE_OK") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("run --cluster auto missing LIFECYCLE_OK", g_out[0..out_n])
+        }
+
+        var cbak: [5]str
+        cbak[0] = "cluster"; cbak[1] = "backup"; cbak[2] = lc_bak; cbak[3] = "--dir"; cbak[4] = lc_dir
+        if !must_ok("cluster backup remote", b, cbak[0..5], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"backed up ") || !fs.exists(lc_bak) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster backup remote missing file", g_out[0..out_n])
+        }
+
+        var crest: [5]str
+        crest[0] = "cluster"; crest[1] = "restore"; crest[2] = lc_bak; crest[3] = "--dir"; crest[4] = lc_dir
+        if !must_ok("cluster restore remote", b, crest[0..5], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"restored\":true") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster restore remote expected restored:true", g_out[0..out_n])
+        }
+
+        var crest_bad: [5]str
+        crest_bad[0] = "cluster"; crest_bad[1] = "restore"; crest_bad[2] = lc_bad; crest_bad[3] = "--dir"; crest_bad[4] = lc_dir
+        if run_cmd(b, crest_bad[0..5], &mut out_n) == 0 {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster restore should reject invalid TBS1", g_out[0..out_n])
+        }
+
+        if !must_ok("cluster down", b, cdown[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"stopped k8d server") {
+            return fail("cluster down expected stopped message", g_out[0..out_n])
+        }
+
+        if !must_ok("cluster status stopped", b, cstat[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"daemon:          stopped") || !b_has(g_out[0..out_n], b"snapshot:        present") {
+            return fail("cluster status after down mismatch", g_out[0..out_n])
+        }
+
+        var crest_loc: [6]str
+        crest_loc[0] = "cluster"; crest_loc[1] = "restore"; crest_loc[2] = lc_bak
+        crest_loc[3] = "--dir"; crest_loc[4] = lc_dir; crest_loc[5] = "--local"
+        if !must_ok("cluster restore --local", b, crest_loc[0..6], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"restored ") {
+            return fail("cluster restore --local mismatch", g_out[0..out_n])
         }
     }
 

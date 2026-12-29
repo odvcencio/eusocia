@@ -668,6 +668,14 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if cmd == "cluster" { return cmd_cluster(2, argc) }
     if cmd == "inspect" { return cmd_inspect(2, argc) }
     if cmd == "verify-provenance" { return cmd_verify_provenance(2, argc) }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        println("eusocia v{} — durable workflow & agent orchestrator", VERSION)
+        println("  core:    parse, fmt, check, explain, emit, init, new, doctor, guide")
+        println("  run:     run, resume, runs, status, approve, signal, pause, stop, recover, backfill, cron")
+        println("  ops:     adapters, cache, history, sunset, inspect, verify-provenance, ui, serve")
+        println("  cluster: up, down, status, backup, restore, gc, logs, images, apply, get, submit, self-check, doctor")
+        return 0
+    }
     let _ = units.ParseMoneyUSD("$0.00")
     eprintln("eusocia: unknown command {}", cmd)
     return 2

@@ -1686,7 +1686,7 @@ func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:e
     return serve.Serve(addr, secret, &g_ir, path, runs_dir)
 }
 
-func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var sub = "status"
     var i = start_i
     if i < argc && !str.starts_with(os.argv(i), "-") {
@@ -1707,6 +1707,11 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         println("{}", str.from_bytes(g_out[0..n]))
         return 0
     }
+    if sub == "up" { return cmd_cluster_up(i, argc) }
+    if sub == "down" { return cmd_cluster_down(i, argc) }
+    if sub == "backup" { return cmd_cluster_backup(i, argc) }
+    if sub == "restore" { return cmd_cluster_restore(i, argc) }
+    if sub == "status" { return cmd_cluster_status(i, argc) }
     if sub == "gc" { return cmd_cluster_gc(i, argc) }
     if sub == "logs" { return cmd_cluster_logs(i, argc) }
 
@@ -1880,11 +1885,6 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         }
         print("{}", str.from_bytes(g_out[0..n]))
         if g_out[n - 1] != 10u8 { println("") }
-        return 0
-    }
-    if sub == "status" {
-        let n = cluster.WriteStatusJSON(&t, g_out[0..g_out.len])
-        println("{}", str.from_bytes(g_out[0..n]))
         return 0
     }
     if sub == "events" {
@@ -2096,8 +2096,515 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {}", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, backup, restore, gc, logs, images, apply, get, submit, self-check, doctor)", sub)
     return 2
+}
+
+func find_k8d_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let env_kb = os.env("KUDANETES_BIN") ?? ""
+    if env_kb.len > 0 && fs.exists(env_kb) {
+        let n = copy_bytes_into(dst, env_kb.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let path_env = os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let pb = path_env.as_bytes()
+    var s = 0usize
+    while s <= pb.len {
+        var e = s
+        while e < pb.len && pb[e] != 58u8 { e = e + 1 }
+        if e > s {
+            var p = copy_bytes_into(dst, pb[s..e])
+            if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+            let n1 = copy_bytes_into(dst[p..dst.len], b"k8d")
+            let cand1 = str.from_bytes(dst[0..p + n1])
+            if fs.exists(cand1) { return cand1 }
+            let n2 = copy_bytes_into(dst[p..dst.len], b"kudanetes")
+            let cand2 = str.from_bytes(dst[0..p + n2])
+            if fs.exists(cand2) { return cand2 }
+        }
+        if e >= pb.len { break }
+        s = e + 1
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        let c1 = join_sub(home, b".local/bin/k8d", dst)
+        if fs.exists(c1) { return c1 }
+        let c2 = join_sub(home, b".local/bin/kudanetes", dst)
+        if fs.exists(c2) { return c2 }
+    }
+    if fs.exists("/usr/local/bin/k8d") { return "/usr/local/bin/k8d" }
+    if fs.exists("/usr/local/bin/kudanetes") { return "/usr/local/bin/kudanetes" }
+    return ""
+}
+
+func read_pid_file(dir: str) -> i32 uses /fs:ro {
+    var ppath_b: [600]u8
+    let ppath = join_sub(dir, b".k8d/server.pid", ppath_b[0..600])
+    var nb: [64]u8
+    let n = read_trimmed_file(ppath, nb[0..64])
+    if n == 0 { return 0 }
+    return (text.ParseInt(nb[0..n]) ?? 0i64) as i32
+}
+
+func pid_is_alive(pid: i32) -> bool uses /proc:exec {
+    if pid <= 0 { return false }
+    let r = proc.kill(pid, 0i32)
+    return r.err == 0
+}
+
+func file_size_if_exists(path: str, mut exists_out: &mut bool) -> u64 uses /fs:ro {
+    if !fs.exists(path) {
+        *exists_out = false
+        return 0u64
+    }
+    *exists_out = true
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return 0u64 }
+    let sz = fs.fsize(fd) ?? 0u64
+    fs.close(fd)
+    return sz
+}
+
+func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var listen = "127.0.0.1:7895"
+    var detach = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && (arg == "--detach" || arg == "-d") { detach = true }
+        else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--listen" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --listen value"); return 2 }
+            listen = os.argv(i)
+        } else if flags && str.starts_with(arg, "--listen=") {
+            listen = str.slice(arg, 9, arg.len)
+        } else {
+            eprintln("eusocia cluster up: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if detach {
+        var kbuf: [512]u8
+        let k8d_bin = find_k8d_bin(kbuf[0..512])
+        if k8d_bin.len == 0 {
+            eprintln("eusocia cluster up --detach: k8d/kudanetes binary not found (set KUDANETES_BIN or install k8d on PATH)")
+            return 1
+        }
+        var args: [6]str
+        args[0] = "up"
+        args[1] = "--dir"
+        args[2] = dir
+        args[3] = "--listen"
+        args[4] = listen
+        args[5] = "--detach"
+        var out_n = 0usize
+        let rc = proc.run(k8d_bin, args[0..6], b"", g_out[0..g_out.len], &mut out_n, 30000) ?? -1i32
+        if out_n > 0 {
+            print("{}", str.from_bytes(g_out[0..out_n]))
+            if g_out[out_n - 1] != 10u8 { println("") }
+        }
+        return rc
+    }
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var peers_empty: [1]str
+    cluster.InitRaft(1u64, "", peers_empty[0..0])
+    return cluster.ServeHTTP(cdir, listen)
+}
+
+func cmd_cluster_down(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster down: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else {
+            eprintln("eusocia cluster down: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    var pid_path_b: [600]u8
+    let pid_path = join_sub(dir, b".k8d/server.pid", pid_path_b[0..600])
+    var ep_path_b: [600]u8
+    let ep_path = join_sub(dir, b".k8d/endpoint", ep_path_b[0..600])
+    let pid = read_pid_file(dir)
+    if pid <= 0 {
+        fs.unlink(pid_path)
+        fs.unlink(ep_path)
+        println("eusocia cluster down: no running server found in {}", dir)
+        return 0
+    }
+    if pid_is_alive(pid) {
+        let _ = proc.kill(pid, 15i32)
+        var stopped = false
+        for _ in 0usize..40 {
+            if !pid_is_alive(pid) {
+                stopped = true
+                break
+            }
+            clock.sleep_ms(50u32)
+        }
+        if !stopped {
+            let _ = proc.kill(pid, 9i32)
+            for _ in 0usize..10 {
+                if !pid_is_alive(pid) { break }
+                clock.sleep_ms(50u32)
+            }
+        }
+    }
+    fs.unlink(pid_path)
+    fs.unlink(ep_path)
+    println("stopped k8d server (pid={})", pid)
+    return 0
+}
+
+func cmd_cluster_backup(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var out_path = ""
+    var local_only = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--local" { local_only = true }
+        else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster backup: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster backup: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster backup: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if out_path.len == 0 && !(flags && str.starts_with(arg, "-")) {
+            out_path = arg
+        } else {
+            eprintln("eusocia cluster backup: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if out_path.len == 0 {
+        eprintln("usage: eusocia cluster backup <out.tbs1> [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+        return 2
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster backup: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    var n = 0usize
+    if use_remote {
+        var http_st = 0i32
+        n = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/snapshot", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+        if http_st != 200 || n == 0 {
+            eprintln("eusocia cluster backup: remote snapshot failed (http {})", http_st)
+            return 1
+        }
+    } else {
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster backup: failed to open state in {}", cdir)
+            return 1
+        }
+        n = cluster.EncodeSnapshotBytes(g_out[0..g_out.len])
+        if n == 0 {
+            eprintln("eusocia cluster backup: failed to encode snapshot")
+            return 1
+        }
+    }
+    if !cluster.HasTBS1Magic(g_out[0..n]) {
+        eprintln("eusocia cluster backup: invalid TBS1 snapshot magic")
+        return 1
+    }
+    let wr = stdfs.WriteFileAtomic(out_path, g_out[0..n])
+    if wr.err != 0 || wr.val != n {
+        eprintln("eusocia cluster backup: failed to write {} (err={})", out_path, wr.err)
+        return 1
+    }
+    println("backed up {} bytes -> {}", n, out_path)
+    return 0
+}
+
+func cmd_cluster_restore(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var in_path = ""
+    var local_only = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--local" { local_only = true }
+        else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster restore: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster restore: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster restore: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if in_path.len == 0 && !(flags && str.starts_with(arg, "-")) {
+            in_path = arg
+        } else {
+            eprintln("eusocia cluster restore: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if in_path.len == 0 {
+        eprintln("usage: eusocia cluster restore <in.tbs1> [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+        return 2
+    }
+    let rn = read_file_into(in_path, g_src[0..MAX_SOURCE])
+    if rn <= 0 {
+        eprintln("eusocia cluster restore: cannot read {}", in_path)
+        return 1
+    }
+    let n = rn as usize
+    if !cluster.HasTBS1Magic(g_src[0..n]) {
+        eprintln("eusocia cluster restore: invalid TBS1 snapshot magic in {}", in_path)
+        return 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster restore: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    if use_remote {
+        var http_st = 0i32
+        let on = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/snapshot/restore", r_tok.as_bytes(), b"application/octet-stream", g_src[0..n], g_out[0..g_out.len], &mut http_st)
+        if http_st != 200 {
+            eprintln("eusocia cluster restore: remote restore failed (http {}): {}", http_st, str.from_bytes(g_out[0..on]))
+            return 1
+        }
+        println("{}", str.from_bytes(g_out[0..on]))
+        return 0
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var t: cluster.Tables
+    if !cluster.RestoreSnapshotLocal(cdir, &mut t, g_src[0..n]) {
+        eprintln("eusocia cluster restore: failed to decode/install TBS1 snapshot into {}", cdir)
+        return 1
+    }
+    println("restored {} bytes <- {} (revision={})", n, in_path, t.Revision)
+    return 0
+}
+
+func cmd_cluster_status(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var json_mode = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--json" { json_mode = true }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster status: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster status: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster status: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster status: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else {
+            eprintln("eusocia cluster status: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    let pid = read_pid_file(dir)
+    let daemon_running = pid_is_alive(pid)
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var sp_buf: [600]u8
+    let spath = join_sub(cdir, b"state.tbs1", sp_buf[0..600])
+    var snap_exists = false
+    let snap_bytes = file_size_if_exists(spath, &mut snap_exists)
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var has_ep = false
+    if server_addr.len > 0 {
+        has_ep = resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    } else {
+        has_ep = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    }
+
+    var reachable = false
+    var st_len = 0usize
+    if has_ep && r_addr.len > 0 {
+        var hst = 0i32
+        let _ = cluster.HttpCall(r_addr, b"GET", b"/healthz", r_tok.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut hst)
+        if hst == 200 {
+            reachable = true
+            var sst = 0i32
+            let sn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/status", r_tok.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut sst)
+            if sst == 200 && sn > 0 {
+                st_len = sn
+            }
+        }
+    }
+    if st_len == 0 {
+        var t: cluster.Tables
+        if cluster.LoadOrInit(cdir, &mut t) {
+            st_len = cluster.WriteStatusJSON(&t, g_ops_tmp[0..g_ops_tmp.len])
+        }
+    }
+
+    let doc = g_ops_tmp[0..st_len]
+    let backend = json_str_or_raw(doc, b"backend")
+    let tables_v = text.ParseInt(json_str_or_raw(doc, b"tables")) ?? 0i64
+    let rev_v = text.ParseInt(json_str_or_raw(doc, b"revision")) ?? 0i64
+    var counts_raw = b"{}"
+    let cf = json.Field(doc, b"counts")
+    if cf.err == 0 && doc[cf.val.start] == 123u8 {
+        counts_raw = doc[cf.val.start..cf.val.end]
+    }
+    let nodes_v = text.ParseInt(json_str_or_raw(counts_raw, b"nodes")) ?? 0i64
+    let runs_v = text.ParseInt(json_str_or_raw(counts_raw, b"runs")) ?? 0i64
+    let imgs_v = text.ParseInt(json_str_or_raw(counts_raw, b"registry_images")) ?? 0i64
+
+    if json_mode {
+        var w = json.JsonInit(g_out.len)
+        json.ObjBegin(&mut w, g_out[0..g_out.len])
+        json.Key(&mut w, g_out[0..g_out.len], b"backend")
+        json.StrVal(&mut w, g_out[0..g_out.len], backend)
+        json.Key(&mut w, g_out[0..g_out.len], b"tables")
+        json.I64Val(&mut w, g_out[0..g_out.len], tables_v)
+        json.Key(&mut w, g_out[0..g_out.len], b"revision")
+        json.I64Val(&mut w, g_out[0..g_out.len], rev_v)
+        json.Key(&mut w, g_out[0..g_out.len], b"daemon_running")
+        json.BoolVal(&mut w, g_out[0..g_out.len], daemon_running)
+        json.Key(&mut w, g_out[0..g_out.len], b"daemon_pid")
+        json.I64Val(&mut w, g_out[0..g_out.len], pid as i64)
+        json.Key(&mut w, g_out[0..g_out.len], b"endpoint")
+        json.StrVal(&mut w, g_out[0..g_out.len], r_addr.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"reachable")
+        json.BoolVal(&mut w, g_out[0..g_out.len], reachable)
+        json.Key(&mut w, g_out[0..g_out.len], b"snapshot_exists")
+        json.BoolVal(&mut w, g_out[0..g_out.len], snap_exists)
+        json.Key(&mut w, g_out[0..g_out.len], b"snapshot_bytes")
+        json.U64Val(&mut w, g_out[0..g_out.len], snap_bytes)
+        json.Key(&mut w, g_out[0..g_out.len], b"counts")
+        w.pos = w.pos + copy_bytes_into(g_out[w.pos..g_out.len], counts_raw)
+        json.ObjEnd(&mut w, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..w.pos]))
+        return 0
+    }
+
+    if daemon_running {
+        println("daemon:          running (pid={})", pid)
+    } else {
+        println("daemon:          stopped")
+    }
+    println("endpoint:        {}", r_addr)
+    println("reachable:       {}", reachable)
+    if snap_exists {
+        println("snapshot:        present ({} bytes)", snap_bytes)
+    } else {
+        println("snapshot:        absent")
+    }
+    println("revision:        {}", rev_v)
+    println("nodes:           {}", nodes_v)
+    println("jobs/runs:       {}", runs_v)
+    println("registry_images: {}", imgs_v)
+    return 0
 }
 
 func hex_nib(c: u8) -> i32 {
