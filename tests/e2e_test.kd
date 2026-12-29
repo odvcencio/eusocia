@@ -196,7 +196,7 @@ func count_json_array_objects(arr: []u8) -> usize {
     return cnt
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var bin_arg = "./dist/eusocia"
     var k8d_arg = ""
     let argc = os.argc()
@@ -360,7 +360,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     var prp = b_copy(prov_rel_b[0..256], b".eusocia/runs/")
     prp = prp + b_copy(prov_rel_b[prp..256], prov_rid_b[0..prov_rid_n])
     prp = prp + b_copy(prov_rel_b[prp..256], b"/provenance.json")
-    let prov_path = join_p(tmp, prov_rel_b[0..prp], pbuf[0..512])
+    var uprov_buf: [512]u8
+    let uprov_path = join_p(tmp, prov_rel_b[0..prp], uprov_buf[0..512])
+    let prov_path = uprov_path
     if !fs.exists(prov_path) { return fail("provenance.json missing after local run", prov_path.as_bytes()) }
     var vp_args: [2]str; vp_args[0] = "verify-provenance"; vp_args[1] = prov_path
     if !must_ok("verify-provenance unsigned", b, vp_args[0..2], &mut out_n) { return 1 }
@@ -868,9 +870,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
         }
 
         // Also push to local <tmp>/.eusocia/cluster and verify local `eusocia cluster images`.
-        var lpush: [6]str
-        lpush[0] = "image"; lpush[1] = "push"; lpush[2] = "localdemo:v1"; lpush[3] = img_src_dir; lpush[4] = "--dir"; lpush[5] = tmp
-        if !must_ok("kudanetes image push local", k8d, lpush[0..6], &mut out_n) {
+        var lpush: [7]str
+        lpush[0] = "image"; lpush[1] = "push"; lpush[2] = "localdemo:v1"; lpush[3] = img_src_dir; lpush[4] = "--dir"; lpush[5] = tmp; lpush[6] = "--local"
+        if !must_ok("kudanetes image push local", k8d, lpush[0..7], &mut out_n) {
             kill_bg(kpid)
             return 1
         }
@@ -897,6 +899,54 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
         if !b_has(g_out[0..out_n], b"\"image\":\"local://demo:v1\"") {
             kill_bg(kpid)
             return fail("emit missing local://demo:v1 image field", g_out[0..out_n])
+        }
+
+        // 13f. `eusocia cluster gc --dry-run` (live server + local dir)
+        var gc_srv: [7]str
+        gc_srv[0] = "cluster"; gc_srv[1] = "gc"; gc_srv[2] = "--dry-run"
+        gc_srv[3] = "--dir"; gc_srv[4] = tmp; gc_srv[5] = "--server"; gc_srv[6] = "auto"
+        if !must_ok("cluster gc --dry-run remote", b, gc_srv[0..7], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"Registry GC (dry-run):") || !b_has(g_out[0..out_n], b"kept=") {
+            kill_bg(kpid)
+            return fail("cluster gc remote summary mismatch", g_out[0..out_n])
+        }
+        var gc_srv_j: [8]str
+        for ki in 0usize..7 { gc_srv_j[ki] = gc_srv[ki] }
+        gc_srv_j[7] = "--json"
+        if !must_ok("cluster gc --dry-run remote json", b, gc_srv_j[0..8], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"dry_run\":true") || !b_has(g_out[0..out_n], b"\"reclaimed_bytes\":") {
+            kill_bg(kpid)
+            return fail("cluster gc remote json mismatch", g_out[0..out_n])
+        }
+
+        // 13g. `eusocia cluster logs <job_id>` (live server, full + --step filter)
+        var clogs: [7]str
+        clogs[0] = "cluster"; clogs[1] = "logs"; clogs[2] = str.from_bytes(dsc_rid_b[0..dsc_rid_n])
+        clogs[3] = "--dir"; clogs[4] = tmp; clogs[5] = "--server"; clogs[6] = "auto"
+        if !must_ok("cluster logs dynamic scatter", b, clogs[0..7], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"ITEM_alpha") || !b_has(g_out[0..out_n], b"ITEM_beta") || !b_has(g_out[0..out_n], b"JOIN_OK") {
+            kill_bg(kpid)
+            return fail("cluster logs missing step stdout", g_out[0..out_n])
+        }
+        var clogs_step: [9]str
+        for ki in 0usize..7 { clogs_step[ki] = clogs[ki] }
+        clogs_step[7] = "--step"; clogs_step[8] = "root.dynsc.join"
+        if !must_ok("cluster logs --step filter", b, clogs_step[0..9], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"JOIN_OK") || b_has(g_out[0..out_n], b"ITEM_alpha") {
+            kill_bg(kpid)
+            return fail("cluster logs --step filter failed", g_out[0..out_n])
         }
 
         // 13e. Live provenance upload on `eusocia run --cluster auto` + fetch back from k8d artifact blob + verify-provenance
@@ -940,6 +990,74 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
         kp_ver[0] = "EUSOCIA_PROVENANCE_KEY=wrong-key"
         if run_cmd("/usr/bin/env", kp_ver[0..4], &mut out_n) != 1 {
             return fail("verify-provenance k8d blob should fail with wrong key", g_out[0..out_n])
+        }
+
+        // Local `eusocia cluster gc --dry-run` (using a dir without .k8d/endpoint)
+        var lgc_dir_b: [512]u8
+        let lgc_dir = join_p(tmp, b"local_gc_ws", lgc_dir_b[0..512])
+        let _ = fs.mkdir_all(lgc_dir)
+        var lpush_gc: [6]str
+        lpush_gc[0] = "image"; lpush_gc[1] = "push"; lpush_gc[2] = "gcdemo:v1"; lpush_gc[3] = img_src_dir; lpush_gc[4] = "--dir"; lpush_gc[5] = lgc_dir
+        if !must_ok("kudanetes image push local gc", k8d, lpush_gc[0..6], &mut out_n) { return 1 }
+        var lgc_args: [6]str
+        lgc_args[0] = "cluster"; lgc_args[1] = "gc"; lgc_args[2] = "--dry-run"
+        lgc_args[3] = "--dir"; lgc_args[4] = lgc_dir; lgc_args[5] = "--json"
+        if !must_ok("cluster gc --dry-run local", b, lgc_args[0..6], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"dry_run\":true") || !b_has(g_out[0..out_n], b"\"kept\":") {
+            return fail("cluster gc local json mismatch", g_out[0..out_n])
+        }
+
+        // 13h. `eusocia inspect <provenance.json>` (unsigned, signed valid, wrong key, tampered)
+        var insp_u: [2]str
+        insp_u[0] = "inspect"; insp_u[1] = uprov_path
+        if !must_ok("inspect unsigned provenance", b, insp_u[0..2], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"Signature: unsigned") || !b_has(g_out[0..out_n], b"Payload:   valid") {
+            return fail("inspect unsigned output mismatch", g_out[0..out_n])
+        }
+
+        var insp_s: [4]str
+        insp_s[0] = "inspect"; insp_s[1] = "--key"; insp_s[2] = "ci-secret"; insp_s[3] = kp_file
+        if !must_ok("inspect signed provenance", b, insp_s[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"Signature: verified") || !b_has(g_out[0..out_n], b"Workflow:  imgpipe") || !b_has(g_out[0..out_n], b"Cost:") {
+            return fail("inspect signed output mismatch", g_out[0..out_n])
+        }
+
+        var insp_sj: [5]str
+        for ki in 0usize..4 { insp_sj[ki] = insp_s[ki] }
+        insp_sj[4] = "--json"
+        if !must_ok("inspect signed provenance json", b, insp_sj[0..5], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"valid\":true") || !b_has(g_out[0..out_n], b"\"signature_status\":\"verified\"") {
+            return fail("inspect signed json mismatch", g_out[0..out_n])
+        }
+
+        insp_s[2] = "wrong-key"
+        if run_cmd(b, insp_s[0..4], &mut out_n) == 0 {
+            return fail("inspect should fail on wrong HMAC key", g_out[0..out_n])
+        }
+        if !b_has(g_out[0..out_n], b"Signature: invalid") {
+            return fail("inspect wrong key expected Signature: invalid", g_out[0..out_n])
+        }
+
+        var kp_tamp_b: [512]u8
+        let kp_tamp = join_p(tmp, b"k8d_prov_tampered.json", kp_tamp_b[0..512])
+        var tamp_buf: [65536]u8
+        let tlen = b_copy(tamp_buf[0..65536], g_http[0..hn])
+        var flipped = false
+        for ti in 0usize..tlen {
+            if tamp_buf[ti] == 105u8 && ti + 1 < tlen && tamp_buf[ti + 1] == 109u8 && tamp_buf[ti + 2] == 103u8 {
+                tamp_buf[ti] = 120u8
+                flipped = true
+                break
+            }
+        }
+        if !flipped { return fail("failed to mutate k8d provenance for inspect tamper test", b"") }
+        let _ = fs.write_file(kp_tamp, tamp_buf[0..tlen])
+        insp_s[2] = "ci-secret"; insp_s[3] = kp_tamp
+        if run_cmd(b, insp_s[0..4], &mut out_n) == 0 {
+            return fail("inspect should fail on tampered provenance", g_out[0..out_n])
+        }
+        if !b_has(g_out[0..out_n], b"Payload:   invalid") {
+            return fail("inspect tampered expected Payload: invalid", g_out[0..out_n])
         }
     }
 

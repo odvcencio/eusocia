@@ -17,6 +17,9 @@ import (
     eusocia.serve
     eusocia.target
     eusocia.ui
+    eusocia.units
+    std.base64
+    std.fs as stdfs
     std.json
     std.text
 )
@@ -68,9 +71,9 @@ func copy_bytes_into(mut dst: []mut u8, src: []u8) -> usize {
 func read_trimmed_file(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
     if !fs.exists(path) { return 0 }
     var raw: [512]u8
-    let n = read_file_into(path, raw[0..512])
-    if n <= 0 { return 0 }
-    return copy_bytes_into(dst, trim_ascii_ws(raw[0..n as usize]))
+    let rr = stdfs.ReadFileAll(path, raw[0..512])
+    if rr.err != 0 || rr.val == 0 { return 0 }
+    return copy_bytes_into(dst, trim_ascii_ws(raw[0..rr.val]))
 }
 
 func resolve_cluster_conn(
@@ -755,29 +758,6 @@ func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
     return rc
 }
 
-func b64_encode(src: []u8, mut dst: []mut u8) -> usize {
-    let tab = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    var i = 0usize
-    var p = 0usize
-    while i < src.len && p + 4 <= dst.len {
-        let b0 = src[i] as u32
-        var b1 = 0u32
-        var b2 = 0u32
-        let has1 = i + 1 < src.len
-        let has2 = i + 2 < src.len
-        if has1 { b1 = src[i + 1] as u32 }
-        if has2 { b2 = src[i + 2] as u32 }
-        let triple = (b0 << 16) | (b1 << 8) | b2
-        dst[p] = tab[((triple >> 18) & 63u32) as usize]
-        dst[p + 1] = tab[((triple >> 12) & 63u32) as usize]
-        if has1 { dst[p + 2] = tab[((triple >> 6) & 63u32) as usize] } else { dst[p + 2] = 61u8 }
-        if has2 { dst[p + 3] = tab[(triple & 63u32) as usize] } else { dst[p + 3] = 61u8 }
-        p = p + 4
-        i = i + 3
-    }
-    return p
-}
-
 func cmd_status(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
@@ -856,7 +836,9 @@ func cmd_status(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, 
         let m2 = b" waiting"
         for k in 0usize..m2.len { raw_msg[mp] = m2[k]; mp = mp + 1 }
         var b64: [256]u8
-        let bn = b64_encode(raw_msg[0..mp], b64[0..256])
+        let br = base64.Encode(raw_msg[0..mp], b64[0..256])
+        var bn = 0usize
+        if br.err == 0 { bn = br.val }
 
         var osc: [512]u8
         var op = 0usize
@@ -1725,6 +1707,8 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         println("{}", str.from_bytes(g_out[0..n]))
         return 0
     }
+    if sub == "gc" { return cmd_cluster_gc(i, argc) }
+    if sub == "logs" { return cmd_cluster_logs(i, argc) }
 
     var dir = "."
     var format = "text"
@@ -2114,6 +2098,533 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
 
     eprintln("eusocia cluster: unknown subcommand {}", sub)
     return 2
+}
+
+func hex_nib(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8) as i32 }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8) as i32 }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8) as i32 }
+    return -1
+}
+
+func unescape_json_str(raw: []u8, mut dst: []mut u8) -> usize {
+    var i = 0usize
+    var p = 0usize
+    while i < raw.len && p < dst.len {
+        let c = raw[i]
+        if c == 92u8 && i + 1 < raw.len {
+            let nx = raw[i + 1]
+            if nx == 110u8 { dst[p] = 10u8; p = p + 1; i = i + 2; continue }
+            if nx == 114u8 { dst[p] = 13u8; p = p + 1; i = i + 2; continue }
+            if nx == 116u8 { dst[p] = 9u8; p = p + 1; i = i + 2; continue }
+            if nx == 34u8 { dst[p] = 34u8; p = p + 1; i = i + 2; continue }
+            if nx == 92u8 { dst[p] = 92u8; p = p + 1; i = i + 2; continue }
+            if nx == 47u8 { dst[p] = 47u8; p = p + 1; i = i + 2; continue }
+            if nx == 117u8 && i + 5 < raw.len {
+                let h0 = hex_nib(raw[i + 2])
+                let h1 = hex_nib(raw[i + 3])
+                let h2 = hex_nib(raw[i + 4])
+                let h3 = hex_nib(raw[i + 5])
+                if h0 == 0 && h1 == 0 && h2 >= 0 && h3 >= 0 {
+                    dst[p] = ((h2 << 4) | h3) as u8
+                    p = p + 1
+                    i = i + 6
+                    continue
+                }
+            }
+            dst[p] = nx
+            p = p + 1
+            i = i + 2
+            continue
+        }
+        dst[p] = c
+        p = p + 1
+        i = i + 1
+    }
+    return p
+}
+
+func is_terminal_job_status(st: []u8) -> bool {
+    let s = str.from_bytes(st)
+    return s == "ok" || s == "succeeded" || s == "failed" || s == "canceled" || s == "cancelled" || s == "error"
+}
+
+func cmd_cluster_gc(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var dry_run = false
+    var json_mode = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--dry-run" { dry_run = true }
+        else if flags && arg == "--json" { json_mode = true }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster gc: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster gc: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster gc: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster gc: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else {
+            eprintln("eusocia cluster gc: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if server_addr.len > 0 {
+        if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+            eprintln("eusocia cluster gc: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+            return 1
+        }
+        use_remote = true
+    } else {
+        use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    }
+
+    var gn = 0usize
+    if use_remote {
+        var req_body = b"{\"dry_run\":false}"
+        if dry_run { req_body = b"{\"dry_run\":true}" }
+        var http_st = 0i32
+        gn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/images/gc", r_tok.as_bytes(), b"application/json", req_body, g_out[0..g_out.len], &mut http_st)
+        if http_st != 200 || gn == 0 {
+            eprintln("eusocia cluster gc: remote request failed (http {})", http_st)
+            return 1
+        }
+    } else {
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster gc: failed to open state in {}", cdir)
+            return 1
+        }
+        gn = cluster.GarbageCollectRegistry(cdir, &t, dry_run, g_out[0..g_out.len])
+        if gn == 0 {
+            eprintln("eusocia cluster gc: garbage collection failed")
+            return 1
+        }
+    }
+
+    let doc = g_out[0..gn]
+    if json_mode {
+        println("{}", str.from_bytes(doc))
+        return 0
+    }
+    let kept = str.from_bytes(json_str_or_raw(doc, b"kept"))
+    let deleted = str.from_bytes(json_str_or_raw(doc, b"deleted"))
+    let reclaimed = str.from_bytes(json_str_or_raw(doc, b"reclaimed_bytes"))
+    let is_dry = json_bool_field(doc, b"dry_run")
+    if is_dry {
+        println("Registry GC (dry-run): kept={} deleted={} reclaimed={} bytes", kept, deleted, reclaimed)
+    } else {
+        println("Registry GC: kept={} deleted={} reclaimed={} bytes", kept, deleted, reclaimed)
+    }
+    return 0
+}
+
+var g_log_step_ids: [64][128]u8
+var g_log_step_id_lens: [64]usize
+var g_log_step_printed: [64]usize
+var g_log_step_status: [64][32]u8
+var g_log_step_status_lens: [64]usize
+var g_log_step_cnt: usize = 0
+var g_log_dec_buf: [65536]u8
+
+func find_or_add_log_step(sid: []u8) -> i32 {
+    for i in 0usize..g_log_step_cnt {
+        let cur = g_log_step_ids[i][0..g_log_step_id_lens[i]]
+        if bytes_equal(cur, sid) { return i as i32 }
+    }
+    if g_log_step_cnt >= 64 { return -1 }
+    let idx = g_log_step_cnt
+    g_log_step_id_lens[idx] = copy_bytes_into(g_log_step_ids[idx][0..128], sid)
+    g_log_step_printed[idx] = 0
+    g_log_step_status_lens[idx] = 0
+    g_log_step_cnt = g_log_step_cnt + 1
+    return idx as i32
+}
+
+func cmd_cluster_logs(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var step_filter = ""
+    var job_id = ""
+    var follow = false
+    var json_mode = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && (arg == "--follow" || arg == "-f") { follow = true }
+        else if flags && arg == "--json" { json_mode = true }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster logs: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--step" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster logs: missing --step value"); return 2 }
+            step_filter = os.argv(i)
+        } else if flags && str.starts_with(arg, "--step=") {
+            step_filter = str.slice(arg, 7, arg.len)
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster logs: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster logs: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster logs: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if job_id.len == 0 && !(flags && str.starts_with(arg, "-")) {
+            job_id = arg
+        } else {
+            eprintln("eusocia cluster logs: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if job_id.len == 0 {
+        eprintln("usage: eusocia cluster logs <job_id> [--step <id>] [--follow|-f] [--dir <dir>] [--server <addr>] [--token <tok>] [--json]")
+        return 2
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if server_addr.len > 0 {
+        if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+            eprintln("eusocia cluster logs: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+            return 1
+        }
+        use_remote = true
+    } else {
+        use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    }
+
+    var q_buf: [512]u8
+    var qp = copy_bytes_into(q_buf[0..512], b"/api/v1/jobs/logs?run_id=")
+    qp = qp + copy_bytes_into(q_buf[qp..512], job_id.as_bytes())
+    if step_filter.len > 0 {
+        qp = qp + copy_bytes_into(q_buf[qp..512], b"&step=")
+        qp = qp + copy_bytes_into(q_buf[qp..512], step_filter.as_bytes())
+    }
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    g_log_step_cnt = 0
+
+    while true {
+        var ln = 0usize
+        if use_remote {
+            var http_st = 0i32
+            ln = cluster.HttpCallFollowRedirect(r_addr, b"GET", q_buf[0..qp], r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st != 200 || ln == 0 {
+                eprintln("eusocia cluster logs: remote request failed (http {})", http_st)
+                return 1
+            }
+        } else {
+            var t: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t) {
+                eprintln("eusocia cluster logs: failed to open state in {}", cdir)
+                return 1
+            }
+            ln = cluster.WriteJobLogsJSON(&t, job_id.as_bytes(), step_filter.as_bytes(), g_out[0..g_out.len])
+            if ln == 0 {
+                eprintln("eusocia cluster logs: failed to read logs for {}", job_id)
+                return 1
+            }
+        }
+
+        let doc = g_out[0..ln]
+        let job_status = json_str_or_raw(doc, b"status")
+        if json_mode && !follow {
+            println("{}", str.from_bytes(doc))
+            if bytes_equal(job_status, b"unknown") { return 1 }
+            return 0
+        }
+
+        let sf = json.Field(doc, b"steps")
+        var step_count = 0usize
+        if sf.err == 0 && doc[sf.val.start] == 91u8 {
+            var pos = json.SkipWs(doc, sf.val.start + 1)
+            while pos < sf.val.end && doc[pos] != 93u8 {
+                if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+                let rv = json.ReadValue(doc, pos)
+                if rv.err != 0 { break }
+                let obj = doc[rv.val.start..rv.val.end]
+                step_count = step_count + 1
+                let sid = json_str_or_raw(obj, b"step_id")
+                let sst = json_str_or_raw(obj, b"status")
+                let sout_raw = json_str_or_raw(obj, b"stdout")
+                let dec_n = unescape_json_str(sout_raw, g_log_dec_buf[0..g_log_dec_buf.len])
+                let idx_i = find_or_add_log_step(sid)
+                if idx_i >= 0 {
+                    let idx = idx_i as usize
+                    let prev_n = g_log_step_printed[idx]
+                    let prev_st = g_log_step_status[idx][0..g_log_step_status_lens[idx]]
+                    let st_changed = !bytes_equal(prev_st, sst)
+                    if st_changed {
+                        g_log_step_status_lens[idx] = copy_bytes_into(g_log_step_status[idx][0..32], sst)
+                    }
+                    if dec_n > prev_n {
+                        if prev_n == 0 {
+                            println("[{}] status={}", str.from_bytes(sid), str.from_bytes(sst))
+                        }
+                        print("{}", str.from_bytes(g_log_dec_buf[prev_n..dec_n]))
+                        if g_log_dec_buf[dec_n - 1] != 10u8 { println("") }
+                        g_log_step_printed[idx] = dec_n
+                    } else if prev_n == 0 && st_changed {
+                        println("[{}] status={}", str.from_bytes(sid), str.from_bytes(sst))
+                    }
+                }
+                pos = json.SkipWs(doc, rv.val.end)
+            }
+        }
+
+        if bytes_equal(job_status, b"unknown") && step_count == 0 && !follow {
+            eprintln("eusocia cluster logs: job {} not found", job_id)
+            return 1
+        }
+        if !follow || is_terminal_job_status(job_status) {
+            if json_mode { println("{}", str.from_bytes(doc)) }
+            if bytes_equal(job_status, b"failed") || bytes_equal(job_status, b"error") || bytes_equal(job_status, b"canceled") || bytes_equal(job_status, b"cancelled") {
+                return 1
+            }
+            return 0
+        }
+        clock.sleep_ms(300u32)
+    }
+    return 0
+}
+
+func cmd_inspect(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var key_override = ""
+    var has_key_flag = false
+    var json_mode = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--json" { json_mode = true }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia inspect: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--key" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia inspect: missing --key value"); return 2 }
+            key_override = os.argv(i)
+            has_key_flag = true
+        } else if flags && str.starts_with(arg, "--key=") {
+            key_override = str.slice(arg, 6, arg.len)
+            has_key_flag = true
+        } else if path.len == 0 && !(flags && str.starts_with(arg, "-")) {
+            path = arg
+        } else {
+            eprintln("eusocia inspect: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if path.len == 0 {
+        eprintln("usage: eusocia inspect <provenance.json> [--key <hmac_key>] [--json]")
+        return 2
+    }
+    if !fs.exists(path) {
+        eprintln("eusocia inspect: file not found: {}", path)
+        return 1
+    }
+    let rr = stdfs.ReadFileAll(path, g_prov_buf[0..g_prov_buf.len])
+    if rr.err != 0 || rr.val == 0 {
+        eprintln("eusocia inspect: cannot read {} or file empty/too large", path)
+        return 1
+    }
+    let doc = g_prov_buf[0..rr.val]
+    var key = key_override
+    if !has_key_flag {
+        key = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+    }
+
+    var msg_buf: [512]u8
+    for k in 0usize..512 { msg_buf[k] = 0u8 }
+    let ok = history.VerifyProvenanceBytes(doc, key.as_bytes(), msg_buf[0..512])
+    var mlen = 0usize
+    while mlen < 512 && msg_buf[mlen] != 0u8 { mlen = mlen + 1 }
+    let msg_b = msg_buf[0..mlen]
+    let msg_s = str.from_bytes(msg_b)
+
+    let schema_b = json_str_or_raw(doc, b"schema")
+    let workflow_b = json_str_or_raw(doc, b"workflow")
+    let run_id_b = json_str_or_raw(doc, b"run_id")
+    let status_b = json_str_or_raw(doc, b"status")
+    let plan_hash_b = json_str_or_raw(doc, b"plan_hash")
+    let env_fp_b = json_str_or_raw(doc, b"env_fingerprint")
+    let lock_sha_b = json_str_or_raw(doc, b"adapter_lock_sha256")
+    let payload_sha_b = json_str_or_raw(doc, b"payload_sha256")
+    let hmac_sha_b = json_str_or_raw(doc, b"hmac_sha256")
+    let cost_raw = json_str_or_raw(doc, b"total_cost_micros")
+    let cost_micros = text.ParseInt(cost_raw) ?? 0i64
+    var usd_buf: [32]u8
+    let usd_n = units.FormatMoneyUSD(cost_micros, usd_buf[0..32])
+    let usd_b = usd_buf[0..usd_n]
+
+    var payload_status = b"valid"
+    var sig_status = b"unsigned"
+    if ok {
+        if hmac_sha_b.len == 0 {
+            sig_status = b"unsigned"
+        } else if key.len > 0 {
+            sig_status = b"verified"
+        } else {
+            sig_status = b"present (no key)"
+        }
+    } else {
+        if str.starts_with(msg_s, "missing hmac_sha256") {
+            payload_status = b"valid"
+            sig_status = b"missing"
+        } else if str.starts_with(msg_s, "hmac_sha256 mismatch") || str.starts_with(msg_s, "malformed hmac_sha256") {
+            payload_status = b"valid"
+            sig_status = b"invalid"
+        } else {
+            payload_status = b"invalid"
+            if hmac_sha_b.len > 0 {
+                if key.len > 0 { sig_status = b"unverified" }
+                else { sig_status = b"present (no key)" }
+            } else if key.len > 0 {
+                sig_status = b"missing"
+            } else {
+                sig_status = b"unsigned"
+            }
+        }
+    }
+
+    if json_mode {
+        var w = json.JsonInit(g_out.len)
+        json.ObjBegin(&mut w, g_out[0..g_out.len])
+        json.Key(&mut w, g_out[0..g_out.len], b"valid")
+        json.BoolVal(&mut w, g_out[0..g_out.len], ok)
+        json.Key(&mut w, g_out[0..g_out.len], b"message")
+        json.StrVal(&mut w, g_out[0..g_out.len], msg_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"schema")
+        json.StrVal(&mut w, g_out[0..g_out.len], schema_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"workflow")
+        json.StrVal(&mut w, g_out[0..g_out.len], workflow_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"run_id")
+        json.StrVal(&mut w, g_out[0..g_out.len], run_id_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"status")
+        json.StrVal(&mut w, g_out[0..g_out.len], status_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"plan_hash")
+        json.StrVal(&mut w, g_out[0..g_out.len], plan_hash_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"env_fingerprint")
+        json.StrVal(&mut w, g_out[0..g_out.len], env_fp_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"adapter_lock_sha256")
+        json.StrVal(&mut w, g_out[0..g_out.len], lock_sha_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"total_cost_micros")
+        json.I64Val(&mut w, g_out[0..g_out.len], cost_micros)
+        json.Key(&mut w, g_out[0..g_out.len], b"total_cost_usd")
+        json.StrVal(&mut w, g_out[0..g_out.len], usd_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"payload_sha256")
+        json.StrVal(&mut w, g_out[0..g_out.len], payload_sha_b)
+        json.Key(&mut w, g_out[0..g_out.len], b"payload_integrity")
+        json.StrVal(&mut w, g_out[0..g_out.len], payload_status)
+        json.Key(&mut w, g_out[0..g_out.len], b"signature_status")
+        json.StrVal(&mut w, g_out[0..g_out.len], sig_status)
+        json.Key(&mut w, g_out[0..g_out.len], b"steps")
+        let stf = json.Field(doc, b"steps")
+        if stf.err == 0 && doc[stf.val.start] == 91u8 {
+            let sraw = doc[stf.val.start..stf.val.end]
+            w.pos = w.pos + copy_bytes_into(g_out[w.pos..g_out.len], sraw)
+        } else {
+            json.ArrBegin(&mut w, g_out[0..g_out.len])
+            json.ArrEnd(&mut w, g_out[0..g_out.len])
+        }
+        json.ObjEnd(&mut w, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..w.pos]))
+        if ok { return 0 }
+        return 1
+    }
+
+    println("Schema:    {}", str.from_bytes(schema_b))
+    println("Workflow:  {}", str.from_bytes(workflow_b))
+    println("Run ID:    {}", str.from_bytes(run_id_b))
+    println("Status:    {}", str.from_bytes(status_b))
+    println("Cost:      {} ({} micros)", str.from_bytes(usd_b), cost_micros)
+    if payload_sha_b.len > 0 {
+        println("Payload:   {} ({})", str.from_bytes(payload_status), str.from_bytes(payload_sha_b))
+    } else {
+        println("Payload:   {}", str.from_bytes(payload_status))
+    }
+    println("Signature: {}", str.from_bytes(sig_status))
+    if !ok {
+        println("Error:     {}", msg_s)
+    }
+    println("Steps:")
+    println("  STEP\tSTATUS\tEXIT\tSTDOUT_SHA256")
+    let stf = json.Field(doc, b"steps")
+    if stf.err == 0 && doc[stf.val.start] == 91u8 {
+        var pos = json.SkipWs(doc, stf.val.start + 1)
+        while pos < stf.val.end && doc[pos] != 93u8 {
+            if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+            let rv = json.ReadValue(doc, pos)
+            if rv.err != 0 { break }
+            let obj = doc[rv.val.start..rv.val.end]
+            let sid = str.from_bytes(json_str_or_raw(obj, b"id"))
+            let sst = str.from_bytes(json_str_or_raw(obj, b"status"))
+            let exc = str.from_bytes(json_str_or_raw(obj, b"exit_code"))
+            let osha = str.from_bytes(json_str_or_raw(obj, b"stdout_sha256"))
+            println("  {}\t{}\t{}\t{}", sid, sst, exc, osha)
+            pos = json.SkipWs(doc, rv.val.end)
+        }
+    }
+    if ok { return 0 }
+    return 1
 }
 
 func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {

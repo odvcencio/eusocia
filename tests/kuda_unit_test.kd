@@ -13,6 +13,7 @@ import (
     eusocia.ir
     eusocia.journal
     eusocia.policy
+    eusocia.serve
     eusocia.syntax
     eusocia.target
     eusocia.ui
@@ -364,6 +365,32 @@ func test_provenance_and_warm_pool() -> i32 {
     if s1 < 0 || s1 == s0 { return 1015 }
     adapter.CloseWarmPool()
     if adapter.FindWarmSlot(0usize, "/work/a") >= 0 { return 1016 }
+
+    // 5. ConstTimeHexEq delegated to crypto.ConstantTimeEq.
+    if !history.ConstTimeHexEq(b"abcdef01", b"abcdef01") { return 1017 }
+    if history.ConstTimeHexEq(b"abcdef01", b"abcdef02") { return 1018 }
+    if history.ConstTimeHexEq(b"abc", b"abcd") { return 1019 }
+
+    // 6. serve.VerifyWebhookHMAC (lowercase, sha256= prefix, uppercase, wrong secret, tampered body, bad len).
+    var wh_hex: [64]u8
+    let wh_n = history.HmacSha256Hex(b"wh-sec", b"{\"ok\":true}", wh_hex[0..64])
+    if wh_n != 64 { return 1020 }
+    if !serve.VerifyWebhookHMAC(b"wh-sec", b"{\"ok\":true}", wh_hex[0..64]) { return 1021 }
+    var pfx_sig: [71]u8
+    let pfx = b"sha256="
+    for i in 0usize..7 { pfx_sig[i] = pfx[i] }
+    for i in 0usize..64 { pfx_sig[7 + i] = wh_hex[i] }
+    if !serve.VerifyWebhookHMAC(b"wh-sec", b"{\"ok\":true}", pfx_sig[0..71]) { return 1022 }
+    var uc_sig: [64]u8
+    for i in 0usize..64 {
+        var c = wh_hex[i]
+        if c >= 97u8 && c <= 102u8 { c = c - 32u8 }
+        uc_sig[i] = c
+    }
+    if !serve.VerifyWebhookHMAC(b"wh-sec", b"{\"ok\":true}", uc_sig[0..64]) { return 1023 }
+    if serve.VerifyWebhookHMAC(b"bad-sec", b"{\"ok\":true}", pfx_sig[0..71]) { return 1024 }
+    if serve.VerifyWebhookHMAC(b"wh-sec", b"{\"ok\":false}", pfx_sig[0..71]) { return 1025 }
+    if serve.VerifyWebhookHMAC(b"wh-sec", b"{\"ok\":true}", b"sha256=1234") { return 1026 }
     return 0
 }
 
