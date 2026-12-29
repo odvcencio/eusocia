@@ -53,12 +53,12 @@ func Serve(listen_addr: str, secret: str, p: &ir.Program, source_path: str, runs
     while true {
         let conn = net.accept(listener.fd) ?? -1i32
         if conn < 0 { continue }
-        let req_opt = http.ReadRequest(conn, g_req[0..g_req.len], 5000)
-        if req_opt.is_none() {
+        let req_res = http.ReceiveLimit(conn, g_req[0..g_req.len], 5000, g_req.len)
+        if req_res.err != 0 {
             net.close(conn)
             continue
         }
-        let req = req_opt.unwrap_or(http.Request.{})
+        let req = req_res.val
         let path = http.StripQuery(req.target)
         let ps = str.from_bytes(path)
         if ps == "/healthz" {
