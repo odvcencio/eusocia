@@ -213,6 +213,12 @@ func WriteLockfileJSON(l: &Lockfile, mut dst: []mut u8) -> usize {
     return w.pos
 }
 
+var g_run_verified_mask: u64 = 0u64
+
+func ClearRunVerifyCache() {
+    g_run_verified_mask = 0u64
+}
+
 // VerifyEntry checks that entry's binary matches its pinned SHA-256 hex digest.
 func VerifyEntry(l: &Lockfile, idx: usize) -> bool uses /fs:ro {
     let e = l.Entries[idx]
@@ -227,4 +233,18 @@ func VerifyEntry(l: &Lockfile, idx: usize) -> bool uses /fs:ro {
         return false
     }
     return bytes_eq_ci(got[0..64], want)
+}
+
+// VerifyEntryForRun memoizes a verified binary within a single ExecutePlan invocation.
+func VerifyEntryForRun(l: &Lockfile, idx: usize) -> bool uses /fs:ro {
+    if idx < 64 && (g_run_verified_mask & (1u64 << (idx as u64))) != 0u64 {
+        return true
+    }
+    if !VerifyEntry(l, idx) {
+        return false
+    }
+    if idx < 64 {
+        g_run_verified_mask = g_run_verified_mask | (1u64 << (idx as u64))
+    }
+    return true
 }

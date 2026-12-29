@@ -100,6 +100,35 @@ func test_deltadb_history_and_cluster() -> i32 {
     var out: [512]u8
     let crc = cluster.SelfCheck(out[0..512])
     if crc != 0 { return 500 + crc }
+    // RaftBallotTerm & RaftGrantVote safety checks.
+    if cluster.RaftBallotTerm(5u64, 5u64) { return 550 }
+    if cluster.RaftBallotTerm(5u64, 6u64) { return 551 }
+    if !cluster.RaftBallotTerm(5u64, 4u64) { return 552 }
+    if cluster.RaftGrantVote(5u64, 0u64, 2u64, 3u64, 1u64, 5u64, 1u64) { return 553 }
+    if !cluster.RaftGrantVote(5u64, 0u64, 2u64, 3u64, 1u64, 4u64, 1u64) { return 554 }
+    return 0
+}
+
+func test_effect_policies_and_secrets() -> i32 {
+    dialect.Reset(&mut g_dialects)
+    let schema = b"{\"version\":\"eusocia.adapter/v1\",\"name\":\"fx\",\"dialect\":\"fx\",\"kinds\":[{\"name\":\"write_once\",\"effects\":[\"external.write\"]},{\"name\":\"write_idem\",\"effects\":[\"external.write\",\"idempotent\"]}]}"
+    if !dialect.LoadManifestBytes(&mut g_dialects, schema) { return 701 }
+    // Non-idempotent write with retry must fail EUS1506.
+    let bad_retry = b"fx.write_once \"w\" {\n  retry 2\n}\n"
+    if compile.CompileSource("b.eus", bad_retry, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 702
+    }
+    // Idempotent write with retry must compile cleanly.
+    let ok_retry = b"fx.write_idem \"w\" {\n  retry 2\n}\n"
+    if !compile.CompileSource("o.eus", ok_retry, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 703
+    }
+    // Secret inside env record triggers NodeContainsSecret.
+    let sec_src = b"exec \"s\" {\n  env = { K = secret(\"MY_KEY\") }\n  argv = [\"echo\"]\n}\n"
+    if !compile.CompileSource("s.eus", sec_src, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 704
+    }
+    if !compile.NodeContainsSecret(&g_ir, &g_ir.Nodes[0]) { return 705 }
     return 0
 }
 
@@ -131,6 +160,8 @@ func main() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     if rc != 0 { eprintln("FAIL test_deltadb_history_and_cluster code={}", rc); return rc }
     rc = test_adapter_pin_roundtrip()
     if rc != 0 { eprintln("FAIL test_adapter_pin_roundtrip code={}", rc); return rc }
+    rc = test_effect_policies_and_secrets()
+    if rc != 0 { eprintln("FAIL test_effect_policies_and_secrets code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

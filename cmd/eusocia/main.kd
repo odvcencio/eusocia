@@ -450,6 +450,7 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
     var path = ""
     var format = "text"
     var lock_override = ""
+    var fixtures_path = ""
     var allow_sunset = false
     var flags = true
     dialect.Reset(&mut g_dialects)
@@ -465,6 +466,11 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
             format = os.argv(i)
         } else if flags && str.starts_with(arg, "--format=") {
             format = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--fixtures" {
+            i = i + 1
+            if i < argc { fixtures_path = os.argv(i) }
+        } else if flags && str.starts_with(arg, "--fixtures=") {
+            fixtures_path = str.slice(arg, 11, arg.len)
         } else if flags && (arg == "--adapter-schema" || arg == "--adapter_schema") {
             i = i + 1
             if i < argc { load_schema_file(os.argv(i)) }
@@ -475,9 +481,9 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
             if i < argc { lock_override = os.argv(i) }
         } else if flags && str.starts_with(arg, "--lockfile=") {
             lock_override = str.slice(arg, 11, arg.len)
-        } else if flags && (arg == "--param" || arg == "--fixtures" || arg == "--target-node" || arg == "--from-node") {
+        } else if flags && (arg == "--param" || arg == "--target-node" || arg == "--from-node") {
             i = i + 1
-        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--fixtures=") || str.starts_with(arg, "--target-node=") || str.starts_with(arg, "--from-node=")) {
+        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--target-node=") || str.starts_with(arg, "--from-node=")) {
             let _ = arg
         } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
             eprintln("eusocia explain: unexpected argument {}", arg)
@@ -488,7 +494,7 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
         i = i + 1
     }
     if path.len == 0 || (format != "text" && format != "json") {
-        eprintln("usage: eusocia explain [--allow-sunset] [--format text|json] <file.eus>")
+        eprintln("usage: eusocia explain [--allow-sunset] [--fixtures FILE] [--format text|json] <file.eus>")
         return 2
     }
     var lpath_buf: [512]u8
@@ -504,9 +510,21 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
         eprintln("eusocia explain: cycle or nesting limit exceeded in {}", path)
         return 1
     }
+    var fix_len = 0i64
+    if fixtures_path.len > 0 {
+        fix_len = read_file_into(fixtures_path, g_src[0..MAX_SOURCE])
+        if fix_len < 0 {
+            eprintln("eusocia explain: cannot read fixtures {}", fixtures_path)
+            return 1
+        }
+    }
     var n = 0usize
     if format == "json" {
-        n = explain.RenderJSON(&g_ir, &g_explain, g_out[0..g_out.len])
+        if fixtures_path.len > 0 {
+            n = explain.RenderFixturePreviewJSON(&g_ir, &g_explain, g_src[0..fix_len as usize], g_out[0..g_out.len])
+        } else {
+            n = explain.RenderJSON(&g_ir, &g_explain, g_out[0..g_out.len])
+        }
     } else {
         n = explain.RenderText(&g_ir, &g_explain, g_out[0..g_out.len])
     }
@@ -515,6 +533,11 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
         return 1
     }
     println("{}", str.from_bytes(g_out[0..n]))
+    if format == "text" && fixtures_path.len > 0 {
+        let missing = explain.CountFixtureMissing(&g_ir, g_src[0..fix_len as usize])
+        let matched = g_ir.NodeCount - missing
+        println("Fixtures: {}/{} matched ({} missing)", matched, g_ir.NodeCount, missing)
+    }
     return 0
 }
 

@@ -24,6 +24,22 @@ var g_cell_buf2: [4096]u8
 var g_path_buf: [512]u8
 var g_tmp_path_buf: [528]u8
 
+struct WatchEvent {
+    Rev: u64,
+    EventType: [16]u8,
+    EventTypeLen: usize,
+    Kind: [24]u8,
+    KindLen: usize,
+    Name: [96]u8,
+    NameLen: usize,
+    Detail: [96]u8,
+    DetailLen: usize,
+}
+
+var g_watch: [256]WatchEvent
+var g_watch_head: usize = 0
+var g_watch_count: usize = 0
+
 struct Tables {
     Nodes: i32,
     WorkerPools: i32,
@@ -33,6 +49,7 @@ struct Tables {
     Claims: i32,
     WorkflowRuns: i32,
     Checkpoints: i32,
+    Services: i32,
     Revision: u64,
     Ready: bool,
 }
@@ -101,8 +118,9 @@ func EnsureSchema(t: &mut Tables) -> bool {
     t.Claims = storage.TblCreate(b"sandbox_claims", true)
     t.WorkflowRuns = storage.TblCreate(b"workflow_runs", true)
     t.Checkpoints = storage.TblCreate(b"checkpoints", true)
+    t.Services = storage.TblCreate(b"services", true)
     if t.Nodes < 0 || t.WorkerPools < 0 || t.Templates < 0 || t.Gateways < 0 ||
-        t.Actors < 0 || t.Claims < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 {
+        t.Actors < 0 || t.Claims < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 || t.Services < 0 {
         return false
     }
 
@@ -177,10 +195,21 @@ func EnsureSchema(t: &mut Tables) -> bool {
     if !add_col(t.Checkpoints, b"size_bytes", 1, false) { return false }
     if !add_col(t.Checkpoints, b"created_ms", 1, false) { return false }
 
-    // Secondary hash indexes (6 <= TBL_IDX_MAX).
+    // 9. services (scale-to-zero actor service endpoints)
+    if !add_col(t.Services, b"name", 2, true) { return false }
+    if !add_col(t.Services, b"template", 2, false) { return false }
+    if !add_col(t.Services, b"pool", 2, false) { return false }
+    if !add_col(t.Services, b"min_scale", 1, false) { return false }
+    if !add_col(t.Services, b"max_scale", 1, false) { return false }
+    if !add_col(t.Services, b"port", 1, false) { return false }
+    if !add_col(t.Services, b"protocol", 2, false) { return false }
+    if !add_col(t.Services, b"revision", 1, false) { return false }
+
+    // Secondary hash indexes (7 <= TBL_IDX_MAX).
     let _ = storage.TblCreateIndex(b"idx_actors_state", t.Actors, 3, true)
     let _ = storage.TblCreateIndex(b"idx_actors_pool", t.Actors, 2, true)
     let _ = storage.TblCreateIndex(b"idx_actors_node", t.Actors, 4, true)
+    let _ = storage.TblCreateIndex(b"idx_actors_tmpl", t.Actors, 1, true)
     let _ = storage.TblCreateIndex(b"idx_claims_phase", t.Claims, 4, true)
     let _ = storage.TblCreateIndex(b"idx_nodes_status", t.Nodes, 6, true)
     let _ = storage.TblCreateIndex(b"idx_tmpls_pool", t.Templates, 4, true)
@@ -237,6 +266,7 @@ func LoadOrInit(cluster_dir: str, t: &mut Tables) -> bool uses /fs:rw {
                     rev = max_rev_in_table(t.Actors, 7, rev)
                     rev = max_rev_in_table(t.Claims, 6, rev)
                     rev = max_rev_in_table(t.WorkflowRuns, 5, rev)
+                    rev = max_rev_in_table(t.Services, 7, rev)
                     t.Revision = rev
                     return true
                 }
@@ -291,6 +321,7 @@ func UpsertNode(t: &mut Tables, node_id: []u8, addr: []u8, capacity: i64, used: 
     let _ = storage.TblSetCell(row, 6, status)
     let rev = next_rev(t)
     let _ = storage.TblSetCell(row, 7, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"MODIFIED", b"Node", node_id, status)
     return row
 }
 
@@ -362,6 +393,7 @@ func UpsertActor(t: &mut Tables, id: []u8, tmpl: []u8, pool: []u8, state: []u8, 
     let _ = storage.TblSetCell(row, 6, fmt_i64(last_active_ms, nb[0..32]))
     let rev = next_rev(t)
     let _ = storage.TblSetCell(row, 7, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"MODIFIED", b"Actor", id, state)
     return row
 }
 
@@ -402,6 +434,63 @@ func UpsertWorkflowRun(t: &mut Tables, run_id: []u8, pipeline: []u8, plan_hash: 
     let _ = storage.TblSetCell(row, 4, fmt_i64(cost_micros, nb[0..32]))
     let rev = next_rev(t)
     let _ = storage.TblSetCell(row, 5, fmt_u64(rev, nb[0..32]))
+    return row
+}
+
+func RecordWatchEvent(t: &Tables, ev_type: []u8, kind: []u8, name: []u8, detail: []u8) {
+    let slot = g_watch_head
+    g_watch_head = (g_watch_head + 1usize) % 256usize
+    if g_watch_count < 256usize { g_watch_count = g_watch_count + 1usize }
+    g_watch[slot].Rev = t.Revision
+    g_watch[slot].EventTypeLen = c_copy(g_watch[slot].EventType[0..16], ev_type)
+    g_watch[slot].KindLen = c_copy(g_watch[slot].Kind[0..24], kind)
+    g_watch[slot].NameLen = c_copy(g_watch[slot].Name[0..96], name)
+    g_watch[slot].DetailLen = c_copy(g_watch[slot].Detail[0..96], detail)
+}
+
+func WriteEventsJSON(since_rev: u64, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    var start = 0usize
+    if g_watch_count == 256usize { start = g_watch_head }
+    for i in 0usize..g_watch_count {
+        let idx = (start + i) % 256usize
+        let ev = g_watch[idx]
+        if ev.Rev <= since_rev { continue }
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"revision")
+        json.U64Val(&mut w, dst, ev.Rev)
+        json.Key(&mut w, dst, b"type")
+        json.StrVal(&mut w, dst, ev.EventType[0..ev.EventTypeLen])
+        json.Key(&mut w, dst, b"kind")
+        json.StrVal(&mut w, dst, ev.Kind[0..ev.KindLen])
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, ev.Name[0..ev.NameLen])
+        if ev.DetailLen > 0 {
+            json.Key(&mut w, dst, b"detail")
+            json.StrVal(&mut w, dst, ev.Detail[0..ev.DetailLen])
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func UpsertService(t: &mut Tables, name: []u8, tmpl: []u8, pool: []u8, min_scale: i64, max_scale: i64, port: i64, protocol: []u8) -> i32 {
+    if !t.Ready { return -1 }
+    let row = upsert_row(t.Services, name)
+    if row < 0 { return row }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(row, 1, tmpl)
+    let _ = storage.TblSetCell(row, 2, pool)
+    let _ = storage.TblSetCell(row, 3, fmt_i64(min_scale, nb[0..32]))
+    let _ = storage.TblSetCell(row, 4, fmt_i64(max_scale, nb[0..32]))
+    let _ = storage.TblSetCell(row, 5, fmt_i64(port, nb[0..32]))
+    let _ = storage.TblSetCell(row, 6, protocol)
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(row, 7, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"MODIFIED", b"Service", name, tmpl)
     return row
 }
 
@@ -485,6 +574,19 @@ func apply_object(t: &mut Tables, kind: []u8, obj: []u8, now_ms: i64) -> bool {
         let spent = j_i64(obj, b"spent_micros", 0i64)
         return UpsertGateway(t, name, allow, secs, budget, spent) >= 0
     }
+    if c_eq(kind, b"Service") || c_eq(kind, b"service") {
+        let name = j_str(obj, b"name")
+        let tmpl = j_str(obj, b"template")
+        if name.len == 0 || tmpl.len == 0 { return false }
+        var pool = j_str(obj, b"pool")
+        if pool.len == 0 { pool = b"default" }
+        let min_s = j_i64(obj, b"min_scale", 0i64)
+        let max_s = j_i64(obj, b"max_scale", 8i64)
+        let port = j_i64(obj, b"port", 8080i64)
+        var proto = j_str(obj, b"protocol")
+        if proto.len == 0 { proto = b"http" }
+        return UpsertService(t, name, tmpl, pool, min_s, max_s, port, proto) >= 0
+    }
     if c_eq(kind, b"SandboxClaim") || c_eq(kind, b"claim") {
         var id = j_str(obj, b"id")
         if id.len == 0 { id = j_str(obj, b"name") }
@@ -539,6 +641,7 @@ func ApplyManifestJSON(t: &mut Tables, doc: []u8, now_ms: i64) -> i32 {
         count = count + apply_array(t, doc, b"gateways", b"Gateway", now_ms)
         count = count + apply_array(t, doc, b"pools", b"WorkerPool", now_ms)
         count = count + apply_array(t, doc, b"templates", b"ActorTemplate", now_ms)
+        count = count + apply_array(t, doc, b"services", b"Service", now_ms)
         count = count + apply_array(t, doc, b"claims", b"SandboxClaim", now_ms)
     }
     if count <= 0 {
@@ -661,6 +764,8 @@ func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
     json.U64Val(&mut w, dst, storage.TblRowCount(t.WorkflowRuns) as u64)
     json.Key(&mut w, dst, b"checkpoints")
     json.U64Val(&mut w, dst, storage.TblRowCount(t.Checkpoints) as u64)
+    json.Key(&mut w, dst, b"services")
+    json.U64Val(&mut w, dst, storage.TblRowCount(t.Services) as u64)
     json.ObjEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
@@ -676,6 +781,7 @@ func resolve_table(t: &Tables, kind: str) -> i32 {
     if kind == "claims" || kind == "claim" { return t.Claims }
     if kind == "runs" || kind == "run" { return t.WorkflowRuns }
     if kind == "checkpoints" || kind == "checkpoint" { return t.Checkpoints }
+    if kind == "services" || kind == "service" { return t.Services }
     return -1
 }
 
@@ -781,6 +887,12 @@ func SelfCheck(mut dst: []mut u8) -> i32 {
     var route_out: [64]u8
     let rn = RouteTemplateByCapabilities(&t, b"kuda,linux,sql", route_out[0..64])
     if rn == 0 || !c_eq(route_out[0..rn], b"kuda-coder") { return 24 }
+
+    // 9th table (services) + RaftBallotTerm safety check.
+    if UpsertService(&mut t, b"coder-svc", b"kuda-coder", b"default", 0, 4, 8080, b"http") < 0 { return 25 }
+    if RaftBallotTerm(10u64, 10u64) { return 26 }
+    if RaftBallotTerm(10u64, 11u64) { return 27 }
+    if !RaftBallotTerm(10u64, 9u64) { return 28 }
 
     let _ = WriteStatusJSON(&t, dst)
     return 0

@@ -142,10 +142,10 @@ def main():
         run_cmd([b, "history", "--dir", os.path.join(tmp, ".eusocia/history"), "--backend", "deltadb"], check=True)
         run_cmd([b, "sunset", "--dir", os.path.join(tmp, ".eusocia/history"), "--reason", "v2", "examples/pipeline.eus"], check=True)
 
-        # 8. DeltaDB cluster self-check & status (8 tables)
+        # 8. DeltaDB cluster self-check & status (9 tables)
         run_cmd([b, "cluster", "self-check"], check=True)
         cs = json.loads(run_cmd([b, "cluster", "status"], check=True).stdout)
-        assert cs["ready"] is True and cs["tables"] == 8, cs
+        assert cs["ready"] is True and cs["tables"] == 9, cs
 
         # 8b. Frontier B: Persistent DeltaDB cluster orchestrator end-to-end
         cdir = os.path.join(tmp, "clust")
@@ -321,7 +321,7 @@ def main():
         ev_out = run_cmd([b, "status", "--dir", tmp, "--events", rid], check=True).stdout
         assert "node_waiting" in ev_out and "approval_decided" in ev_out, ev_out
         osc_out = run_cmd([b, "status", "--dir", tmp, "--format", "osc", rid], check=True).stdout
-        assert "\x1b]7501;state=ok;" in osc_out, repr(osc_out)
+        assert "\x1b]7501;state=done:app=eusocia:" in osc_out and ":msg=" in osc_out, repr(osc_out)
 
         # Recover detects interrupted run
         rec_eus = os.path.join(tmp, "intr.eus")
@@ -355,7 +355,9 @@ def main():
         ui_proc = subprocess.Popen([b, "ui", "--dir", tmp, "--port", str(ui_port), ap_rec], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             manifest = json.loads(wait_http(f"http://127.0.0.1:{ui_port}/webmcp.json"))
+            assert manifest.get("protocol") == "webmcp-v1", manifest
             assert any(t["name"] == "list_environments" for t in manifest["tools"]), manifest
+            assert any(t["name"] == "inspect_cluster" for t in manifest["tools"]), manifest
             js_asset = wait_http(f"http://127.0.0.1:{ui_port}/static/app.js")
             assert "modelContext" in js_asset, "expected real static app.js"
             sse_data = wait_http(f"http://127.0.0.1:{ui_port}/events")
@@ -368,6 +370,9 @@ def main():
                     headers={"Content-Type": "application/json"},
                 )
                 return json.loads(urllib.request.urlopen(req, timeout=3.0).read().decode())
+
+            ic = mcp_call("inspect_cluster")
+            assert ic["result"]["cluster"]["tables"] == 9, ic
 
             insp = mcp_call("inspect_workflow", {"environment": "local"})
             assert insp["result"]["node_count"] == 2, insp
@@ -418,6 +423,161 @@ def main():
         finally:
             sv_proc.terminate()
             sv_proc.wait(timeout=3)
+
+        # 12. Cherry-picked working-tree gems: EUS1506, explain --fixtures, EUSOCIA_IDEMPOTENCY_KEY
+        fx_dir = os.path.join(tmp, "fx")
+        os.makedirs(fx_dir)
+        fx_schema = os.path.join(fx_dir, "fx.adapter.schema.json")
+        json.dump(
+            {
+                "version": "eusocia.adapter/v1",
+                "name": "fx",
+                "dialect": "fx",
+                "kinds": [
+                    {"name": "unsafe_write", "effects": ["external.write"]},
+                    {"name": "safe_write", "effects": ["external.write", "idempotent"]},
+                ],
+            },
+            open(fx_schema, "w"),
+        )
+        fx_bad = os.path.join(fx_dir, "bad.eus")
+        open(fx_bad, "w").write('fx.unsafe_write "u" {\n  retry 2\n}\n')
+        fxc = run_cmd([b, "check", "--adapter-schema", fx_schema, fx_bad])
+        assert fxc.returncode == 1 and "EUS1506" in fxc.stdout, (fxc.returncode, fxc.stdout)
+
+        fx_ok = os.path.join(fx_dir, "ok.eus")
+        open(fx_ok, "w").write('fx.safe_write "s" {\n  retry 2\n}\n')
+        run_cmd([b, "check", "--adapter-schema", fx_schema, fx_ok], check=True)
+
+        fix_file = os.path.join(fx_dir, "fixtures.json")
+        json.dump([{"node_id": "root.s", "status": "ok"}], open(fix_file, "w"))
+        ex_fx = json.loads(run_cmd([b, "explain", "--adapter-schema", fx_schema, "--fixtures", fix_file, "--format", "json", fx_ok], check=True).stdout)
+        assert ex_fx["fixture_preview"]["missing"] == 0 and "effect_policies" in ex_fx, ex_fx
+
+        idemp_eus = os.path.join(tmp, "idemp.eus")
+        open(idemp_eus, "w").write('exec "k" {\n  command = "echo key=$EUSOCIA_IDEMPOTENCY_KEY"\n}\n')
+        ir_d = json.loads(run_cmd([b, "run", "--dir", tmp, "--format", "json", idemp_eus], check=True).stdout)
+        kout = ir_d["outputs"]["root.k"]["string"].strip()
+        assert kout.startswith("key=") and len(kout) == 36, kout
+
+        # 13. Standalone Kudanetes (k8d): rootless crun OCI, airgap, instant fork(), scale-to-zero Service,
+        #     multi-node server + 2 remote kudlet agents + Raft follower replica + cross-node failover!
+        k8d = os.path.join(os.path.dirname(b), "kudanetes")
+        if os.path.exists(k8d):
+            assert "kudanetes v" in run_cmd([k8d, "version"], check=True).stdout
+            doc = json.loads(run_cmd([k8d, "doctor"], check=True).stdout)
+            assert doc["crun_oci"] is True, doc
+            run_cmd([k8d, "self-check"], check=True)
+
+            kdir = os.path.join(tmp, "k8d_oci")
+            kman = os.path.join(tmp, "k8d_manifest.json")
+            json.dump(
+                {
+                    "nodes": [{"node_id": "local-oci", "addr": "127.0.0.1", "capacity": 16, "isolation": "oci", "status": "Ready"}],
+                    "gateways": [{"name": "gw-airgap", "allowlist": "", "secrets": "", "budget_micros": 0}],
+                    "pools": [{"name": "oci-pool", "isolation": "oci", "warm_target": 1, "max_capacity": 16, "status": "Ready"}],
+                    "templates": [
+                        {"name": "oci-coder", "image": "local", "gateway": "gw-airgap", "pool": "oci-pool", "idle_timeout_ms": 60000, "capabilities": "oci,linux,kuda"},
+                        {"name": "svc-coder", "image": "local", "gateway": "gw-airgap", "pool": "oci-pool", "idle_timeout_ms": 60000, "capabilities": "http,svc"},
+                    ],
+                    "services": [{"name": "coder-svc", "template": "svc-coder", "pool": "oci-pool", "min_scale": 0, "max_scale": 4, "port": 8080, "protocol": "http"}],
+                },
+                open(kman, "w"),
+            )
+            run_cmd([k8d, "apply", "--dir", kdir, "-f", kman], check=True)
+            kc = json.loads(run_cmd([k8d, "claim", "--dir", kdir, "--template", "oci-coder", "--pool", "oci-pool", "--id", "kclaim-1", "--format", "json"], check=True).stdout)
+            kaid = kc["actor_id"]
+            # Real rootless crun PID=1 + kernel network airgap (only loopback)
+            kex = json.loads(run_cmd([k8d, "exec", "--dir", kdir, "--format", "json", kaid, "--", "/bin/sh", "-c", "echo pid=$$ && ip link && echo v1 > base.txt"], check=True).stdout)
+            assert kex["exit_code"] == 0 and "pid=1" in kex["stdout"] and "lo:" in kex["stdout"] and "eth0" not in kex["stdout"], kex
+            # Instant workspace fork() into 2 isolated OCI branches
+            run_cmd([k8d, "fork", "--dir", kdir, kaid, "--id", "branch-1"], check=True)
+            run_cmd([k8d, "fork", "--dir", kdir, kaid, "--id", "branch-2"], check=True)
+            run_cmd([k8d, "exec", "--dir", kdir, "branch-1", "--", "/bin/sh", "-c", "echo b1 > base.txt"], check=True)
+            run_cmd([k8d, "exec", "--dir", kdir, "branch-2", "--", "/bin/sh", "-c", "echo b2 > base.txt"], check=True)
+            assert run_cmd([k8d, "exec", "--dir", kdir, kaid, "--", "/bin/cat", "base.txt"], check=True).stdout.strip() == "v1"
+            assert run_cmd([k8d, "exec", "--dir", kdir, "branch-1", "--", "/bin/cat", "base.txt"], check=True).stdout.strip() == "b1"
+            assert run_cmd([k8d, "exec", "--dir", kdir, "branch-2", "--", "/bin/cat", "base.txt"], check=True).stdout.strip() == "b2"
+
+            # Scale-to-zero Service call -> suspend -> wake-on-request call
+            sc1 = json.loads(run_cmd([k8d, "call", "--dir", kdir, "--format", "json", "coder-svc", "--", "/bin/sh", "-c", "echo svc-ok > svc.txt && cat svc.txt"], check=True).stdout)
+            assert sc1["exit_code"] == 0 and "svc-ok" in sc1["stdout"], sc1
+            svc_aid = sc1["actor_id"]
+            run_cmd([k8d, "suspend", "--dir", kdir, svc_aid], check=True)
+            sc2 = json.loads(run_cmd([k8d, "call", "--dir", kdir, "--format", "json", "coder-svc", "--", "/bin/cat", "svc.txt"], check=True).stdout)
+            assert sc2["exit_code"] == 0 and "svc-ok" in sc2["stdout"], sc2
+
+            # Multi-node cluster: Leader + Raft Follower + 2 remote kudlet OCI workers + cross-node migration
+            p_srv = free_port()
+            p_fol = free_port()
+            p_w1 = free_port()
+            p_w2 = free_port()
+            tok = "k8d-secret-tok"
+            d_srv = os.path.join(tmp, "mn_srv")
+            d_fol = os.path.join(tmp, "mn_fol")
+            d_w1 = os.path.join(tmp, "mn_w1")
+            d_w2 = os.path.join(tmp, "mn_w2")
+            procs = []
+            try:
+                procs.append(subprocess.Popen([k8d, "server", "--dir", d_fol, "--listen", f"127.0.0.1:{p_fol}", "--token", tok, "--node-num", "2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                procs.append(subprocess.Popen([k8d, "server", "--dir", d_srv, "--listen", f"127.0.0.1:{p_srv}", "--token", tok, "--node-num", "1", "--peer", f"127.0.0.1:{p_fol}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                wait_http(f"http://127.0.0.1:{p_fol}/healthz")
+                wait_http(f"http://127.0.0.1:{p_srv}/healthz")
+                procs.append(subprocess.Popen([k8d, "agent", "--dir", d_w1, "--server", f"127.0.0.1:{p_srv}", "--listen", f"127.0.0.1:{p_w1}", "--node-id", "worker-1", "--isolation", "oci", "--capacity", "4", "--token", tok], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                procs.append(subprocess.Popen([k8d, "agent", "--dir", d_w2, "--server", f"127.0.0.1:{p_srv}", "--listen", f"127.0.0.1:{p_w2}", "--node-id", "worker-2", "--isolation", "oci", "--capacity", "4", "--token", tok], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+                def k8d_post(port, path, body):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode(),
+                        headers={"Content-Type": "application/json", "X-Kudanetes-Token": tok},
+                    )
+                    return json.loads(urllib.request.urlopen(req, timeout=5.0).read().decode())
+
+                # Wait until both workers registered & replicated to Raft follower.
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    nodes_fol = json.loads(wait_http(f"http://127.0.0.1:{p_fol}/api/v1/nodes"))
+                    nids = {n["node_id"] for n in nodes_fol}
+                    if "worker-1" in nids and "worker-2" in nids:
+                        break
+                    time.sleep(0.1)
+                assert "worker-1" in nids and "worker-2" in nids, f"workers not replicated to follower: {nodes_fol}"
+
+                # Claim & exec on worker-1 (remote OCI container), suspend (pull bundle to leader),
+                # drain/kill worker-1 (NotReady), wake actor on worker-2 -> workspace survives!
+                k8d_post(p_srv, "/api/v1/apply", {
+                    "gateways": [{"name": "gw-mn", "allowlist": "", "secrets": "", "budget_micros": 0}],
+                    "pools": [{"name": "mn-pool", "isolation": "oci", "warm_target": 0, "max_capacity": 8, "status": "Ready"}],
+                    "templates": [{"name": "mn-tmpl", "image": "local", "gateway": "gw-mn", "pool": "mn-pool", "idle_timeout_ms": 60000}],
+                })
+                mc = k8d_post(p_srv, "/api/v1/claims", {"id": "mc-1", "template": "mn-tmpl", "pool": "mn-pool"})
+                maid = mc["actor_id"]
+                mi1 = k8d_post(p_srv, "/api/v1/actors/invoke", {"actor_id": maid, "command": "echo migrated-across-nodes > mig.txt && cat mig.txt"})
+                assert mi1["ok"] is True and "migrated-across-nodes" in mi1["stdout"], mi1
+                ms = k8d_post(p_srv, "/api/v1/actors/suspend", {"actor_id": maid})
+                assert ms["ok"] is True and len(ms["checkpoint"]) == 64, ms
+                # Mark whichever node ran it as NotReady so wake-on-request MUST migrate to the other worker!
+                actors_now = json.loads(wait_http(f"http://127.0.0.1:{p_srv}/api/v1/actors"))
+                other_id = "worker-2"
+                k8d_post(p_srv, "/api/v1/apply", {"kind": "ClusterNode", "node_id": "worker-1", "addr": f"127.0.0.1:{p_w1}", "capacity": 0, "used": 0, "isolation": "oci", "status": "NotReady"})
+                mi2 = k8d_post(p_srv, "/api/v1/actors/invoke", {"actor_id": maid, "command": "cat mig.txt"})
+                assert mi2["ok"] is True and mi2["woke"] is True and "migrated-across-nodes" in mi2["stdout"], mi2
+                actors_after = json.loads(wait_http(f"http://127.0.0.1:{p_srv}/api/v1/actors"))
+                ma_row = [a for a in actors_after if a["id"] == maid][0]
+                assert ma_row["node"] == other_id, ma_row
+
+                # Confirm Raft ballot-term safety endpoint rejects same-term log entries
+                v_bad = k8d_post(p_fol, "/api/v1/raft/vote", {"term": 10, "candidate_id": 3, "last_log_term": 10, "last_log_index": 5})
+                assert v_bad["granted"] is False, v_bad
+            finally:
+                for pr in procs:
+                    pr.terminate()
+                for pr in procs:
+                    try:
+                        pr.wait(timeout=3)
+                    except Exception:
+                        pr.kill()
 
     print("ALL E2E & PARITY TESTS PASSED")
 

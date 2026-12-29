@@ -1,0 +1,135 @@
+// Kudanetes Raft replication & ballot-term safety layer backed by deltadb.raft.
+// Cherry-picks RaftBallotTerm safety invariant from DeltaDB's working tree:
+// a campaign cannot cite a log entry from its own or a higher election term.
+pkg cluster
+
+import (
+    deltadb.raft
+    std.crypto
+)
+
+struct RaftConfig {
+    NodeNum: u64,
+    Term: u64,
+    VotedFor: u64,
+    Token: [128]u8,
+    TokenLen: usize,
+    Peers: [8][128]u8,
+    PeerLens: [8]usize,
+    PeerCount: usize,
+    ReplicatedRev: u64,
+    Role: [16]u8,
+    RoleLen: usize,
+    Enabled: bool,
+}
+
+var g_raft: RaftConfig
+var g_raft_resp: [4096]u8
+var g_raft_snap_buf: [2097152]u8
+
+// RaftBallotTerm enforces strict leader-term descent: a candidate increments its
+// term before campaigning, so its last log entry term must be strictly less
+// than the election term it requests votes for.
+func RaftBallotTerm(election_term: u64, candidate_log_term: u64) -> bool {
+    return candidate_log_term < election_term
+}
+
+func RaftGrantVote(
+    election_term: u64,
+    voted_for: u64,
+    candidate_id: u64,
+    local_log_term: u64,
+    local_index: u64,
+    candidate_log_term: u64,
+    candidate_index: u64,
+) -> bool {
+    if election_term == 0u64 || !RaftBallotTerm(election_term, candidate_log_term) {
+        return false
+    }
+    if voted_for != 0u64 && voted_for != candidate_id {
+        return false
+    }
+    if candidate_log_term < local_log_term {
+        return false
+    }
+    if candidate_log_term == local_log_term && candidate_index < local_index {
+        return false
+    }
+    return true
+}
+
+func InitRaft(node_num: u64, token: str, peers: []str) {
+    var num = node_num
+    if num == 0u64 { num = 1u64 }
+    g_raft.NodeNum = num
+    g_raft.Term = 1u64
+    g_raft.VotedFor = 0u64
+    g_raft.TokenLen = c_copy(g_raft.Token[0..128], token.as_bytes())
+    g_raft.PeerCount = 0
+    for i in 0usize..peers.len {
+        if peers[i].len > 0 && g_raft.PeerCount < 8 {
+            let idx = g_raft.PeerCount
+            g_raft.PeerLens[idx] = c_copy(g_raft.Peers[idx][0..128], peers[i].as_bytes())
+            g_raft.PeerCount = idx + 1
+        }
+    }
+    if num == 1u64 {
+        g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"leader")
+    } else {
+        g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"follower")
+    }
+    g_raft.Enabled = true
+    raft.RaftSetSecret(g_raft.Token[0..g_raft.TokenLen])
+    raft.ReplReset(num, g_raft.Term)
+}
+
+func VerifyClusterToken(provided: []u8) -> bool {
+    if g_raft.TokenLen == 0 {
+        return true
+    }
+    let want = g_raft.Token[0..g_raft.TokenLen]
+    if provided.len != want.len {
+        return false
+    }
+    return crypto.ConstTimeEq(want, provided)
+}
+
+// ReplicateSnapshotToPeers appends an LSN in deltadb.raft and ships the committed
+// TBS1 binary snapshot to every configured follower peer over HTTP.
+func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /net:rw, /clock:ro {
+    if !g_raft.Enabled || g_raft.PeerCount == 0 {
+        return 0u32
+    }
+    let lsn = raft.ReplAppend(clock.wall_ns(), rev)
+    let _ = raft.ReplFlushDurable(lsn)
+
+    var pbuf: [512]u8
+    let spath = c_join(cluster_dir, "state.tbs1", pbuf[0..512])
+    let sn = read_file_bytes(spath, g_raft_snap_buf[0..2097152])
+    if sn <= 0 {
+        return 0u32
+    }
+    var acks = 0u32
+    for i in 0usize..g_raft.PeerCount {
+        let addr = str.from_bytes(g_raft.Peers[i][0..g_raft.PeerLens[i]])
+        var status = 0i32
+        let _ = HttpCall(
+            addr,
+            b"POST",
+            b"/api/v1/raft/replicate",
+            g_raft.Token[0..g_raft.TokenLen],
+            b"application/octet-stream",
+            g_raft_snap_buf[0..sn as usize],
+            g_raft_resp[0..4096],
+            &mut status,
+        )
+        if status == 200 {
+            let _ = raft.ReplAckPeer((i + 1) as u32, g_raft.Term, lsn)
+            acks = acks + 1u32
+        }
+    }
+    if acks > 0u32 {
+        g_raft.ReplicatedRev = rev
+    }
+    return acks
+}

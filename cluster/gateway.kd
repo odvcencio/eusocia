@@ -6,6 +6,7 @@ import (
     eusocia.ir
     std.http
     std.json
+    std.text
 )
 
 var g_http_req: [65536]u8
@@ -26,7 +27,7 @@ func InvokeActor(
     mut woke_out: &mut bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     *woke_out = false
     *out_len = 0
     let arow = FindRowByKey(t.Actors, actor_id)
@@ -46,16 +47,21 @@ func InvokeActor(
             return -2
         }
         let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+        var node_addr_b: [128]u8
+        let node_addr_n = storage.TblGetCell(nrow, 1, node_addr_b[0..128])
         var ckpt_b: [64]u8
         let ckpt_n = storage.TblGetCell(arow, 5, ckpt_b[0..64])
-        if !RestoreWorkspaceBundle(cluster_dir, actor_id, ckpt_b[0..ckpt_n]) {
-            let msg = b"failed to restore checkpoint bundle"
-            *out_len = c_copy(out_buf, msg)
-            return -3
+        if !is_remote_node_addr(node_addr_b[0..node_addr_n]) {
+            if !RestoreWorkspaceBundle(cluster_dir, actor_id, ckpt_b[0..ckpt_n]) {
+                let msg = b"failed to restore checkpoint bundle"
+                *out_len = c_copy(out_buf, msg)
+                return -3
+            }
         }
         let _ = storage.TblSetCell(arow, 3, b"active")
         let _ = storage.TblSetCell(arow, 4, node_id_b[0..node_id_n])
         node_adjust_used(t, node_id_b[0..node_id_n], 1)
+        RecordWatchEvent(t, b"MODIFIED", b"Actor", actor_id, b"woke")
         *woke_out = true
     }
     var nb: [32]u8
@@ -65,13 +71,26 @@ func InvokeActor(
     return ExecInActor(cluster_dir, t, actor_id, argv, cost_micros, egress_host, out_buf, out_len)
 }
 
-func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw {
+func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw, /net:rw, /clock:ro {
     let arow = FindRowByKey(t.Actors, actor_id)
     if arow < 0 { return 0 }
     var node_b: [128]u8
     let node_n = storage.TblGetCell(arow, 4, node_b[0..128])
-    let dn = CheckpointActorWorkspace(cluster_dir, t, actor_id, now_ms, digest_out)
-    EvictActorWorkspace(cluster_dir, actor_id)
+    var node_addr_b: [128]u8
+    var node_addr_n = 0usize
+    if node_n > 0 {
+        let nrow = FindRowByKey(t.Nodes, node_b[0..node_n])
+        if nrow >= 0 {
+            node_addr_n = storage.TblGetCell(nrow, 1, node_addr_b[0..128])
+        }
+    }
+    var dn = 0usize
+    if node_addr_n > 0 && is_remote_node_addr(node_addr_b[0..node_addr_n]) {
+        dn = pull_remote_checkpoint(cluster_dir, t, str.from_bytes(node_addr_b[0..node_addr_n]), actor_id, now_ms, digest_out)
+    } else {
+        dn = CheckpointActorWorkspace(cluster_dir, t, actor_id, now_ms, digest_out)
+        EvictActorWorkspace(cluster_dir, actor_id)
+    }
     if dn > 0 {
         let _ = storage.TblSetCell(arow, 5, digest_out[0..dn])
     }
@@ -85,7 +104,146 @@ func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64,
     if node_n > 0 && !c_eq(st_b[0..st_n], b"suspended") {
         node_adjust_used(t, node_b[0..node_n], -1)
     }
+    RecordWatchEvent(t, b"MODIFIED", b"Actor", actor_id, b"suspended")
     return dn
+}
+
+// ForkActor creates an isolated child actor from a parent's live or checkpointed workspace.
+func ForkActor(
+    cluster_dir: str,
+    t: &mut Tables,
+    parent_id: []u8,
+    child_id: []u8,
+    now_ms: i64,
+    mut ckpt_out: []mut u8,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro {
+    let prow = FindRowByKey(t.Actors, parent_id)
+    if prow < 0 { return -1 }
+    var tmpl_b: [128]u8
+    let tmpl_n = storage.TblGetCell(prow, 1, tmpl_b[0..128])
+    var pool_b: [128]u8
+    let pool_n = storage.TblGetCell(prow, 2, pool_b[0..128])
+    var pnode_b: [128]u8
+    let pnode_n = storage.TblGetCell(prow, 4, pnode_b[0..128])
+    var pckpt_b: [64]u8
+    let pckpt_n = storage.TblGetCell(prow, 5, pckpt_b[0..64])
+    var pst_b: [32]u8
+    let pst_n = storage.TblGetCell(prow, 3, pst_b[0..32])
+
+    var dig_b: [64]u8
+    var dig_n = 0usize
+    if c_eq(pst_b[0..pst_n], b"suspended") && pckpt_n == 64 {
+        dig_n = c_copy(dig_b[0..64], pckpt_b[0..pckpt_n])
+    } else if pnode_n > 0 {
+        let pnr = FindRowByKey(t.Nodes, pnode_b[0..pnode_n])
+        var paddr_b: [128]u8
+        var paddr_n = 0usize
+        if pnr >= 0 { paddr_n = storage.TblGetCell(pnr, 1, paddr_b[0..128]) }
+        if paddr_n > 0 && is_remote_node_addr(paddr_b[0..paddr_n]) {
+            dig_n = pull_remote_checkpoint(cluster_dir, t, str.from_bytes(paddr_b[0..paddr_n]), parent_id, now_ms, dig_b[0..64])
+            if dig_n == 64 {
+                let _ = storage.TblSetCell(prow, 5, dig_b[0..dig_n])
+            }
+        } else {
+            dig_n = CheckpointActorWorkspace(cluster_dir, t, parent_id, now_ms, dig_b[0..64])
+        }
+    } else {
+        dig_n = CheckpointActorWorkspace(cluster_dir, t, parent_id, now_ms, dig_b[0..64])
+    }
+
+    var node_id_b: [128]u8
+    let nrow = find_ready_node(t, node_id_b[0..128])
+    if nrow < 0 { return -2 }
+    let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+    var node_addr_b: [128]u8
+    let node_addr_n = storage.TblGetCell(nrow, 1, node_addr_b[0..128])
+    if !is_remote_node_addr(node_addr_b[0..node_addr_n]) {
+        if !RestoreWorkspaceBundle(cluster_dir, child_id, dig_b[0..dig_n]) {
+            return -3
+        }
+    }
+    let _ = UpsertActor(t, child_id, tmpl_b[0..tmpl_n], pool_b[0..pool_n], b"active", node_id_b[0..node_id_n], dig_b[0..dig_n], now_ms)
+    node_adjust_used(t, node_id_b[0..node_id_n], 1)
+    RecordWatchEvent(t, b"FORKED", b"Actor", child_id, parent_id)
+    let _ = c_copy(ckpt_out, dig_b[0..dig_n])
+    return 0
+}
+
+// CallService implements scale-to-zero routing for a Service:
+// 1) reuse active actor for service.template
+// 2) else wake suspended actor for service.template
+// 3) else claim warm (or cold-spawned) actor via ReconcileOnce
+func CallService(
+    cluster_dir: str,
+    t: &mut Tables,
+    svc_name: []u8,
+    argv: []str,
+    cost_micros: i64,
+    egress_host: []u8,
+    now_ms: i64,
+    mut actor_out: []mut u8,
+    mut actor_len: &mut usize,
+    mut woke_out: &mut bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    *actor_len = 0
+    *woke_out = false
+    *out_len = 0
+    let srow = FindRowByKey(t.Services, svc_name)
+    if srow < 0 {
+        let msg = b"service not found"
+        *out_len = c_copy(out_buf, msg)
+        return -1
+    }
+    var tmpl_b: [128]u8
+    let tmpl_n = storage.TblGetCell(srow, 1, tmpl_b[0..128])
+    var pool_b: [128]u8
+    let pool_n = storage.TblGetCell(srow, 2, pool_b[0..128])
+
+    // Search actors matching template (uses idx_actors_tmpl).
+    var rows: [64]u32
+    let acnt = storage.TblSelectEq(t.Actors, 1, tmpl_b[0..tmpl_n], rows[0..64])
+    var target_b: [128]u8
+    var target_n = 0usize
+    for i in 0u32..acnt {
+        var st_b: [32]u8
+        let st_n = storage.TblGetCell(rows[i as usize] as i32, 3, st_b[0..32])
+        if c_eq(st_b[0..st_n], b"active") {
+            target_n = storage.TblGetCell(rows[i as usize] as i32, 0, target_b[0..128])
+            break
+        }
+    }
+    if target_n == 0 {
+        for i in 0u32..acnt {
+            var st_b: [32]u8
+            let st_n = storage.TblGetCell(rows[i as usize] as i32, 3, st_b[0..32])
+            if c_eq(st_b[0..st_n], b"suspended") {
+                target_n = storage.TblGetCell(rows[i as usize] as i32, 0, target_b[0..128])
+                break
+            }
+        }
+    }
+    if target_n == 0 {
+        var cid_b: [96]u8
+        var cp = c_copy(cid_b[0..96], b"svcclaim-")
+        var nb: [32]u8
+        cp = cp + c_copy(cid_b[cp..96], fmt_u64(t.Revision + 1u64, nb[0..32]))
+        let _ = CreateClaim(t, cid_b[0..cp], tmpl_b[0..tmpl_n], pool_b[0..pool_n], now_ms)
+        var stats: ReconcileStats
+        let _ = ReconcileOnce(cluster_dir, t, now_ms, 60000, &mut stats)
+        let crow = FindRowByKey(t.Claims, cid_b[0..cp])
+        if crow >= 0 {
+            target_n = storage.TblGetCell(crow, 3, target_b[0..128])
+        }
+    }
+    if target_n == 0 {
+        let msg = b"no actor available for service"
+        *out_len = c_copy(out_buf, msg)
+        return -2
+    }
+    *actor_len = c_copy(actor_out, target_b[0..target_n])
+    return InvokeActor(cluster_dir, t, target_b[0..target_n], argv, cost_micros, egress_host, now_ms, woke_out, out_buf, out_len)
 }
 
 func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> bool uses /fs:rw {
@@ -138,7 +296,7 @@ func ir_expr_str(p: &ir.Program, ei: u32) -> str {
 // SubmitProgram lowers an ir.Program into DeltaDB resources (Gateway, WorkerPool,
 // ActorTemplate, WorkflowRun, SandboxClaim) and executes its DAG steps inside a
 // claimed sandbox actor.
-func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     var pipe_b: [128]u8
     var pipe_n = c_copy(pipe_b[0..128], ir.GetBytes(p, p.Metadata.Name))
     if pipe_n == 0 { pipe_n = c_copy(pipe_b[0..128], b"pipeline") }
@@ -287,6 +445,8 @@ func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64
     return 0
 }
 
+var g_srv_req: [2162688]u8
+
 func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
@@ -299,11 +459,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         eprintln("eusocia cluster serve: failed to load cluster state from {}", cluster_dir)
         return 1
     }
-    println("eusocia cluster control plane: http://{}", listen_addr)
+    println("kudanetes control plane: http://{}", listen_addr)
     while true {
         let conn = net.accept(listener.fd) ?? -1i32
         if conn < 0 { continue }
-        let req_opt = http.ReadRequest(conn, g_http_req[0..g_http_req.len], 5000)
+        let req_opt = http.ReadRequest(conn, g_srv_req[0..g_srv_req.len], 8000)
         if req_opt.is_none() {
             net.close(conn)
             continue
@@ -311,12 +471,43 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
-        let _ = LoadOrInit(cluster_dir, &mut t)
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\"}")
-        } else if ps == "/api/v1/status" {
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\"}")
+            net.close(conn)
+            continue
+        }
+        if ps == "/api/v1/doctor" {
+            let n = ProbeDoctorJSON(g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+            net.close(conn)
+            continue
+        }
+
+        // Token auth on mutating/raft routes when configured.
+        let needs_auth = req.method == http.Method.Post
+        if needs_auth && g_raft.TokenLen > 0 {
+            let tok = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Token")
+            if !VerifyClusterToken(tok) {
+                let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
+                net.close(conn)
+                continue
+            }
+        }
+
+        let _ = LoadOrInit(cluster_dir, &mut t)
+
+        if ps == "/api/v1/status" {
             let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+        } else if ps == "/api/v1/events" && req.method == http.Method.Get {
+            let sr_b = query_param(req.target, b"since")
+            var since_rev = 0u64
+            if sr_b.len > 0 {
+                let v = text.ParseInt(sr_b) ?? 0i64
+                if v > 0 { since_rev = v as u64 }
+            }
+            let n = WriteEventsJSON(since_rev, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
         } else if str.starts_with(ps, "/api/v1/") && req.method == http.Method.Get {
             let kind = str.slice(ps, 8, ps.len)
@@ -326,9 +517,51 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             } else {
                 let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"unknown resource\"}")
             }
+        } else if ps == "/api/v1/raft/vote" && req.method == http.Method.Post {
+            let et = j_i64(req.body, b"term", 0i64) as u64
+            let cid = j_i64(req.body, b"candidate_id", 0i64) as u64
+            let llt = j_i64(req.body, b"last_log_term", 0i64) as u64
+            let lli = j_i64(req.body, b"last_log_index", 0i64) as u64
+            let granted = RaftGrantVote(et, g_raft.VotedFor, cid, g_raft.Term - 1u64, t.Revision, llt, lli)
+            if granted { g_raft.VotedFor = cid; if et > g_raft.Term { g_raft.Term = et } }
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"granted")
+            json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], granted)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"term")
+            json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], g_raft.Term)
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/raft/replicate" && req.method == http.Method.Post {
+            if storage.TblSnapshotDecode(req.body) == 0 && EnsureSchema(&mut t) {
+                let _ = Save(cluster_dir)
+                let _ = LoadOrInit(cluster_dir, &mut t)
+                var w = json.JsonInit(g_http_resp.len)
+                json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+                json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"ok")
+                json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], true)
+                json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"revision")
+                json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], t.Revision)
+                json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            } else {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid tbs1 snapshot\"}")
+            }
+        } else if ps == "/api/v1/nodes/register" && req.method == http.Method.Post {
+            let nid = j_str(req.body, b"node_id")
+            let addr = j_str(req.body, b"addr")
+            let iso = j_str(req.body, b"isolation")
+            let cap_v = j_i64(req.body, b"capacity", 8i64)
+            let _ = UpsertNode(&mut t, nid, addr, cap_v, 0, iso, now_ms, b"Ready")
+            var stats: ReconcileStats
+            let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
+            let _ = http.SendJSON(conn, 200, b"", b"{\"registered\":true}")
         } else if ps == "/api/v1/apply" && req.method == http.Method.Post {
             let applied = ApplyManifestJSON(&mut t, req.body, now_ms)
             let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"applied")
@@ -341,6 +574,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var stats: ReconcileStats
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
             let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"evicted_nodes")
@@ -368,6 +602,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var stats: ReconcileStats
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
             let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             let crow = FindRowByKey(t.Claims, cid_b[0..cid_n])
             var aid_b: [128]u8
             var aid_n = 0usize
@@ -382,11 +617,33 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], aid_b[0..aid_n])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/actors/fork" && req.method == http.Method.Post {
+            let pid = j_str(req.body, b"parent_id")
+            var cid_b: [128]u8
+            var cid_n = c_copy(cid_b[0..128], j_str(req.body, b"child_id"))
+            if cid_n == 0 {
+                var nb: [32]u8
+                cid_n = c_copy(cid_b[0..128], b"fork-")
+                cid_n = cid_n + c_copy(cid_b[cid_n..128], fmt_u64(t.Revision + 1u64, nb[0..32]))
+            }
+            var ckpt: [64]u8
+            let rc = ForkActor(cluster_dir, &mut t, pid, cid_b[0..cid_n], now_ms, ckpt[0..64])
+            let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], rc == 0)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"actor_id")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], cid_b[0..cid_n])
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/actors/suspend" && req.method == http.Method.Post {
             let aid = j_str(req.body, b"actor_id")
             var dig: [64]u8
             let dn = SuspendActor(cluster_dir, &mut t, aid, now_ms, dig[0..64])
             let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"ok")
@@ -408,10 +665,41 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var slen = 0usize
             let rc = InvokeActor(cluster_dir, &mut t, aid, sargs[0..3], cost, egress, now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
             let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"ok")
             json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], rc == 0)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"exit_code")
+            json.I64Val(&mut w, g_http_resp[0..g_http_resp.len], rc as i64)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"woke")
+            json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], woke)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stdout")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_gw_out[0..slen])
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/services/call" && req.method == http.Method.Post {
+            let svc = j_str(req.body, b"service")
+            let cmd = str.from_bytes(j_str(req.body, b"command"))
+            let cost = j_i64(req.body, b"cost_micros", 0i64)
+            let egress = j_str(req.body, b"egress_host")
+            var sargs: [3]str
+            sargs[0] = "/bin/sh"
+            sargs[1] = "-c"
+            sargs[2] = cmd
+            var aid_b: [128]u8
+            var aid_n = 0usize
+            var woke = false
+            var slen = 0usize
+            let rc = CallService(cluster_dir, &mut t, svc, sargs[0..3], cost, egress, now_ms, aid_b[0..128], &mut aid_n, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], rc == 0)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"actor_id")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], aid_b[0..aid_n])
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"exit_code")
             json.I64Val(&mut w, g_http_resp[0..g_http_resp.len], rc as i64)
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"woke")

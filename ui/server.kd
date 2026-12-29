@@ -2,6 +2,7 @@
 pkg ui
 
 import (
+    eusocia.cluster
     eusocia.engine
     eusocia.ir
     eusocia.journal
@@ -16,6 +17,7 @@ var asset_buf: [131072]u8
 var g_ui_state: journal.RunState
 var g_ui_out: [65536]u8
 var g_draining: bool = false
+var g_ui_cluster: cluster.Tables
 
 func bytes_eq(a: []u8, b: []u8) -> bool {
     if a.len != b.len { return false }
@@ -72,22 +74,34 @@ func count_runs(runs_dir: str) -> u64 uses /fs:ro {
 func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"protocol")
+    json.StrVal(&mut w, dst, b"webmcp-v1")
     json.Key(&mut w, dst, b"name")
     json.StrVal(&mut w, dst, b"eusocia-control-center")
     json.Key(&mut w, dst, b"version")
     json.StrVal(&mut w, dst, b"0.10.2")
     json.Key(&mut w, dst, b"endpoint")
     json.StrVal(&mut w, dst, session_path.as_bytes())
+    json.Key(&mut w, dst, b"mcpEndpoint")
+    json.StrVal(&mut w, dst, session_path.as_bytes())
+    json.Key(&mut w, dst, b"role")
+    json.StrVal(&mut w, dst, b"operator")
     json.Key(&mut w, dst, b"tools")
     json.ArrBegin(&mut w, dst)
     let names = [
         "list_environments", "inspect_workflow", "inspect_step", "get_run",
+        "get_overview", "get_run_events", "inspect_cluster",
         "start", "drain", "enable", "approve", "reject", "resume", "signal", "cancel"
     ]
     for i in 0usize..names.len {
         json.ObjBegin(&mut w, dst)
         json.Key(&mut w, dst, b"name")
         json.StrVal(&mut w, dst, names[i].as_bytes())
+        json.Key(&mut w, dst, b"outputSchema")
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"type")
+        json.StrVal(&mut w, dst, b"object")
+        json.ObjEnd(&mut w, dst)
         json.ObjEnd(&mut w, dst)
     }
     json.ArrEnd(&mut w, dst)
@@ -133,7 +147,8 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_di
     if bytes_eq(method, b"tools/call") && (
         bytes_eq(tool_name, b"approve") || bytes_eq(tool_name, b"reject") ||
         bytes_eq(tool_name, b"signal") || bytes_eq(tool_name, b"resume") ||
-        bytes_eq(tool_name, b"cancel") || bytes_eq(tool_name, b"get_run")
+        bytes_eq(tool_name, b"cancel") || bytes_eq(tool_name, b"get_run") ||
+        bytes_eq(tool_name, b"get_run_events")
     ) {
         let rid = str.from_bytes(j_str(args_slice, b"run_id"))
         if rid.len == 0 || !journal.LoadState(runs_dir, rid, &mut g_ui_state) {
@@ -141,7 +156,7 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_di
             return
         }
         var exp_rev = 0i64
-        if !bytes_eq(tool_name, b"get_run") && j_has_i64(args_slice, b"expected_revision", &mut exp_rev) {
+        if !bytes_eq(tool_name, b"get_run") && !bytes_eq(tool_name, b"get_run_events") && j_has_i64(args_slice, b"expected_revision", &mut exp_rev) {
             if exp_rev != (g_ui_state.Revision as i64) {
                 send_rpc_err(conn, -32009, b"revision conflict")
                 return
@@ -258,6 +273,41 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_di
             json.StrVal(&mut w, resp_buf[0..resp_buf.len], ir.GetBytes(p, nd.ID))
             json.Key(&mut w, resp_buf[0..resp_buf.len], b"kind")
             json.StrVal(&mut w, resp_buf[0..resp_buf.len], ir.GetBytes(p, nd.KindName))
+        }
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"get_overview") {
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"workspace")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], runs_dir.as_bytes())
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"workflow_count")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], 1u64)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"active_runs")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], count_runs(runs_dir))
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"draining")
+        json.BoolVal(&mut w, resp_buf[0..resp_buf.len], g_draining)
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"get_run_events") {
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"run_id")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], g_ui_state.RunID[0..g_ui_state.RunIDLen])
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"seq")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], g_ui_state.Seq)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"revision")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], g_ui_state.Revision)
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"inspect_cluster") {
+        var cdir_b: [512]u8
+        var cp = 0usize
+        if str.ends_with(runs_dir, "/runs") {
+            cp = u_copy(cdir_b[0..512], str.slice(runs_dir, 0, runs_dir.len - 5).as_bytes())
+        } else {
+            cp = u_copy(cdir_b[0..512], runs_dir.as_bytes())
+        }
+        cp = cp + u_copy(cdir_b[cp..512], b"/cluster")
+        let _ = cluster.LoadOrInit(str.from_bytes(cdir_b[0..cp]), &mut g_ui_cluster)
+        var cjson: [4096]u8
+        let cn = cluster.WriteStatusJSON(&g_ui_cluster, cjson[0..4096])
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"cluster")
+        if cn > 0 && cjson[0] == 123u8 {
+            w.pos = w.pos + u_copy(resp_buf[w.pos..resp_buf.len], cjson[0..cn])
+        } else {
+            json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+            json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
         }
     } else if bytes_eq(method, b"tools/call") && (bytes_eq(tool_name, b"drain") || bytes_eq(tool_name, b"enable")) {
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"draining")

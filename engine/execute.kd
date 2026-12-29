@@ -10,6 +10,7 @@ import (
     eusocia.dataset
     eusocia.ir
     eusocia.journal
+    std.crypto
     std.json
 )
 
@@ -30,6 +31,14 @@ var g_node_secret_lens: [16]usize
 var g_node_secret_cnt: usize = 0
 var g_env_val_bufs: [16][512]u8
 var g_env_val_idx: usize = 0
+var g_idemp_buf: [32]u8
+var g_idemp_env_buf: [64]u8
+var g_origin_env_buf: [256]u8
+var g_node_env_bufs: [16][640]u8
+var g_node_env_cnt: usize = 0
+var g_node_env_lens: [16]usize
+var g_proc_dir_buf: [65536]u8
+var g_proc_env_buf: [65536]u8
 
 struct RunOptions {
     RunsDir: str,
@@ -354,10 +363,87 @@ func has_signal(st: &journal.RunState, sig_name: []u8) -> bool {
     return false
 }
 
-func run_argv_scrubbed(bin: str, args: []str, work_dir: str, mut out_len: &mut usize) -> i32 uses /proc:exec {
-    var wrap: [64]str
+func bytes_contains(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 { return true }
+    if hay.len < needle.len { return false }
+    let lim = hay.len - needle.len + 1
+    for i in 0usize..lim {
+        var ok = true
+        for j in 0usize..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+func is_digits(s: []u8) -> bool {
+    if s.len == 0 { return false }
+    for i in 0usize..s.len {
+        if s[i] < 48u8 || s[i] > 57u8 { return false }
+    }
+    return true
+}
+
+func compute_idempotency_key(run_id: []u8, node_id: []u8, bind_key: []u8, batch_idx: usize, loop_iter: usize) -> usize {
+    var raw: [512]u8
+    var p = copy_b(raw[0..512], run_id)
+    if p < 512 { raw[p] = 124u8; p = p + 1 }
+    p = p + copy_b(raw[p..512], node_id)
+    if p < 512 { raw[p] = 124u8; p = p + 1 }
+    p = p + copy_b(raw[p..512], bind_key)
+    if p < 512 { raw[p] = 124u8; p = p + 1 }
+    var nb: [24]u8
+    let bn = fmt_usize(batch_idx, nb[0..24])
+    p = p + copy_b(raw[p..512], nb[0..bn])
+    if p < 512 { raw[p] = 124u8; p = p + 1 }
+    let ln = fmt_usize(loop_iter, nb[0..24])
+    p = p + copy_b(raw[p..512], nb[0..ln])
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Oneshot(raw[0..p], &mut dig)
+    let hex = b"0123456789abcdef"
+    for i in 0usize..16 {
+        let b = dig.bytes[i]
+        g_idemp_buf[i * 2] = hex[(b >> 4) as usize]
+        g_idemp_buf[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 32
+}
+
+// has_live_worker_origin scans /proc/<pid>/environ for EUSOCIA_WORKER_ORIGIN=<run_id>:<node_id>.
+func has_live_worker_origin(needle: []u8) -> bool uses /fs:ro {
+    let my_pid = os.pid() as u64
+    var my_buf: [24]u8
+    let my_n = fmt_usize(my_pid as usize, my_buf[0..24])
+    let raw_n = fs.list("/proc", g_proc_dir_buf[0..65536]) ?? 0usize
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = (g_proc_dir_buf[off + 16] as usize) | ((g_proc_dir_buf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > raw_n { break }
+        var end = off + 19
+        while end < off + reclen && g_proc_dir_buf[end] != 0u8 { end = end + 1 }
+        let nm = g_proc_dir_buf[off + 19..end]
+        off = off + reclen
+        if !is_digits(nm) || bytes_eq(nm, my_buf[0..my_n]) { continue }
+        var epath: [64]u8
+        var ep = copy_b(epath[0..64], b"/proc/")
+        ep = ep + copy_b(epath[ep..64], nm)
+        ep = ep + copy_b(epath[ep..64], b"/environ")
+        let fd = fs.open_ro(str.from_bytes(epath[0..ep])) ?? -1i32
+        if fd < 0 { continue }
+        let got = fs.pread(fd, 0u64, g_proc_env_buf[0..65536]) ?? 0usize
+        fs.close(fd)
+        if got > 0 && bytes_contains(g_proc_env_buf[0..got], needle) {
+            return true
+        }
+    }
+    return false
+}
+
+func run_argv_scrubbed(bin: str, args: []str, work_dir: str, idemp_len: usize, origin_len: usize, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    var wrap: [80]str
     var wn = 0usize
-    // Scrub workflow secrets not explicitly granted to the current node.
+    // GNU env options (-u, -C) must precede NAME=VALUE assignments and command.
     for i in 0usize..g_all_secret_cnt {
         let sb = g_all_secrets[i][0..g_all_secret_lens[i]]
         if !node_allows_secret(sb) && wn + 2 < 48 {
@@ -369,10 +455,20 @@ func run_argv_scrubbed(bin: str, args: []str, work_dir: str, mut out_len: &mut u
         wrap[wn] = "-C"; wn = wn + 1
         wrap[wn] = work_dir; wn = wn + 1
     }
-    wrap[wn] = "--"; wn = wn + 1
+    if idemp_len > 0 && wn < 64 {
+        wrap[wn] = str.from_bytes(g_idemp_env_buf[0..idemp_len]); wn = wn + 1
+    }
+    if origin_len > 0 && wn < 64 {
+        wrap[wn] = str.from_bytes(g_origin_env_buf[0..origin_len]); wn = wn + 1
+    }
+    for i in 0usize..g_node_env_cnt {
+        if wn < 64 {
+            wrap[wn] = str.from_bytes(g_node_env_bufs[i][0..g_node_env_lens[i]]); wn = wn + 1
+        }
+    }
     wrap[wn] = bin; wn = wn + 1
     for i in 0usize..args.len {
-        if wn < 64 {
+        if wn < 80 {
             wrap[wn] = args[i]
             wn = wn + 1
         }
@@ -451,10 +547,20 @@ func exec_single_node(
         return 0
     }
 
-    // Check on_interrupt recovery policy for nodes that started without completing.
+    // Check on_interrupt recovery policy and leftover live worker origin on resume.
     if opts.ResumeExisting {
         let ex_i = journal.FindOrAddNode(st, nid)
         if st.Nodes[ex_i].Started && !st.Nodes[ex_i].Done {
+            var chk_orig: [256]u8
+            var cop = copy_b(chk_orig[0..256], b"EUSOCIA_WORKER_ORIGIN=")
+            cop = cop + copy_b(chk_orig[cop..256], st.RunID[0..st.RunIDLen])
+            if cop < 256 { chk_orig[cop] = 58u8; cop = cop + 1 }
+            cop = cop + copy_b(chk_orig[cop..256], nid)
+            if has_live_worker_origin(chk_orig[0..cop]) {
+                st.Nodes[ex_i].StatusLen = copy_b(st.Nodes[ex_i].Status[0..32], b"infra_error")
+                let _ = journal.RecordEvent(opts.RunsDir, st, "node_faulted", nid, b"infra_error", b"EUS3202: leftover worker process still active")
+                return 1
+            }
             let oi_ex = find_attr(p, n, "on_interrupt")
             let oi = resolve_expr_str(p, st, opts, oi_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
             if oi == "fail" {
@@ -537,6 +643,32 @@ func exec_single_node(
     for j in 0u32..n.ConfigCount {
         collect_expr_secrets(p, p.Attrs[(n.ConfigStart + j) as usize].ExprIdx, true)
     }
+    // Prepare deterministic idempotency key, worker origin, and declared env bindings.
+    let idemp_n = compute_idempotency_key(st.RunID[0..st.RunIDLen], nid, bind_key, bind_idx, loop_iter)
+    var idemp_env_len = copy_b(g_idemp_env_buf[0..64], b"EUSOCIA_IDEMPOTENCY_KEY=")
+    idemp_env_len = idemp_env_len + copy_b(g_idemp_env_buf[idemp_env_len..64], g_idemp_buf[0..idemp_n])
+    var origin_env_len = copy_b(g_origin_env_buf[0..256], b"EUSOCIA_WORKER_ORIGIN=")
+    origin_env_len = origin_env_len + copy_b(g_origin_env_buf[origin_env_len..256], st.RunID[0..st.RunIDLen])
+    if origin_env_len < 256 { g_origin_env_buf[origin_env_len] = 58u8; origin_env_len = origin_env_len + 1 }
+    origin_env_len = origin_env_len + copy_b(g_origin_env_buf[origin_env_len..256], nid)
+
+    g_node_env_cnt = 0
+    let env_ex = find_attr(p, n, "env")
+    if env_ex != ir.NONE_IDX && p.Exprs[env_ex as usize].Kind == ir.ExprKind.Record {
+        let rex = p.Exprs[env_ex as usize]
+        for j in 0u32..rex.RecCount {
+            if g_node_env_cnt < 16 {
+                let me = p.MapExprs[(rex.RecStart + j) as usize]
+                let kbytes = ir.GetBytes(p, me.Key)
+                let vstr = resolve_expr_str(p, st, opts, me.ExprIdx, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+                var ep = copy_b(g_node_env_bufs[g_node_env_cnt][0..640], kbytes)
+                if ep < 640 { g_node_env_bufs[g_node_env_cnt][ep] = 61u8; ep = ep + 1 }
+                ep = ep + copy_b(g_node_env_bufs[g_node_env_cnt][ep..640], vstr.as_bytes())
+                g_node_env_lens[g_node_env_cnt] = ep
+                g_node_env_cnt = g_node_env_cnt + 1
+            }
+        }
+    }
 
     let _ = journal.RecordEvent(opts.RunsDir, st, "node_started", nid, b"running", b"")
 
@@ -576,6 +708,7 @@ func exec_single_node(
                 adp_idx as usize,
                 nid,
                 ir.GetBytes(p, n.KindName),
+                g_idemp_buf[0..idemp_n],
                 g_cfg_json[0..cfg_n],
                 opts.WorkDir,
                 g_cmd_out[0..g_cmd_out.len],
@@ -614,14 +747,14 @@ func exec_single_node(
                         tail[tn] = arg_strs[k]
                         tn = tn + 1
                     }
-                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], opts.WorkDir, &mut out_len)
+                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
                 }
             } else if cmd_ex != ir.NONE_IDX {
                 let cmd_str = resolve_expr_str(p, st, opts, cmd_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
                 var sargs: [2]str
                 sargs[0] = "-c"
                 sargs[1] = cmd_str
-                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], opts.WorkDir, &mut out_len)
+                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
             } else {
                 exit_code = 0
             }
@@ -646,13 +779,13 @@ func exec_single_node(
                     var tail: [31]str
                     var tn = 0usize
                     for k in 1usize..arg_cnt { tail[tn] = arg_strs[k]; tn = tn + 1 }
-                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], opts.WorkDir, &mut out_len)
+                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
                 }
             } else if fb_cmd != ir.NONE_IDX {
                 var sargs: [2]str
                 sargs[0] = "-c"
                 sargs[1] = resolve_expr_str(p, st, opts, fb_cmd, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
-                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], opts.WorkDir, &mut out_len)
+                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
             }
         }
     }
@@ -746,6 +879,7 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
     if !journal.AcquireClaim(opts.RunsDir, run_id) {
         return 3 // already claimed
     }
+    adapter.ClearRunVerifyCache()
     collect_all_program_secrets(p)
     if !opts.ResumeExisting {
         let _ = journal.RecordEvent(opts.RunsDir, st, "run_started", b"", b"running", b"")

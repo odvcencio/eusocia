@@ -1,0 +1,322 @@
+// Minimal pure-Kuda HTTP/1.1 client and remote kudlet worker agent daemon.
+// Enables multi-node Kudanetes clusters: `kudanetes server` + `kudanetes agent`
+// with CAS bundle push/pull, remote OCI execution, and live cross-node failover.
+pkg cluster
+
+import (
+    std.http
+    std.json
+    std.text
+)
+
+var g_cli_req: [2162688]u8
+var g_cli_resp: [2162688]u8
+var g_agent_req: [2162688]u8
+var g_agent_resp: [2162688]u8
+var g_agent_out: [65536]u8
+
+func find_hdr_end(buf: []u8) -> i64 {
+    if buf.len < 4 { return -1 }
+    for i in 0usize..(buf.len - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return i as i64
+        }
+    }
+    return -1
+}
+
+func parse_http_status(buf: []u8) -> i32 {
+    if buf.len < 12 { return 0 }
+    var i = 0usize
+    while i < buf.len && buf[i] != 32u8 { i = i + 1 }
+    while i < buf.len && buf[i] == 32u8 { i = i + 1 }
+    if i + 3 > buf.len { return 0 }
+    return (text.ParseInt(buf[i..i + 3]) ?? 0i64) as i32
+}
+
+// HttpCall performs a single HTTP/1.1 request with Connection: close and optional
+// X-Kudanetes-Token authentication. Supports up to 2 MiB binary TBS1/EUSB1 bodies.
+func HttpCall(
+    addr: str,
+    method: []u8,
+    path: []u8,
+    token: []u8,
+    content_type: []u8,
+    body: []u8,
+    mut resp_body: []mut u8,
+    mut status_out: &mut i32,
+) -> usize uses /net:rw, /clock:ro {
+    *status_out = 0
+    var p = c_copy(g_cli_req[0..g_cli_req.len], method)
+    if p < g_cli_req.len { g_cli_req[p] = 32u8; p = p + 1 }
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], path)
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], b" HTTP/1.1\r\nHost: ")
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], addr.as_bytes())
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\nConnection: close\r\n")
+    if token.len > 0 {
+        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"X-Kudanetes-Token: ")
+        p = p + c_copy(g_cli_req[p..g_cli_req.len], token)
+        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\n")
+    }
+    if content_type.len > 0 {
+        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"Content-Type: ")
+        p = p + c_copy(g_cli_req[p..g_cli_req.len], content_type)
+        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\n")
+    }
+    var nb: [32]u8
+    let cl = fmt_u64(body.len as u64, nb[0..32])
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], b"Content-Length: ")
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], cl)
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\n\r\n")
+    if p + body.len > g_cli_req.len {
+        return 0
+    }
+    p = p + c_copy(g_cli_req[p..g_cli_req.len], body)
+
+    let fd = net.dial_timeout(addr, 2000) ?? -1i32
+    if fd < 0 {
+        return 0
+    }
+    var sent = 0usize
+    while sent < p {
+        let wn = net.write_timeout(fd, g_cli_req[sent..p], 4000) ?? 0usize
+        if wn == 0 {
+            net.close(fd)
+            return 0
+        }
+        sent = sent + wn
+    }
+    var rlen = 0usize
+    while rlen < g_cli_resp.len {
+        let rn = net.read_timeout(fd, g_cli_resp[rlen..g_cli_resp.len], 8000) ?? 0usize
+        if rn == 0 { break }
+        rlen = rlen + rn
+    }
+    net.close(fd)
+
+    let hend = find_hdr_end(g_cli_resp[0..rlen])
+    if hend < 0 {
+        return 0
+    }
+    *status_out = parse_http_status(g_cli_resp[0..hend as usize])
+    let bstart = (hend as usize) + 4
+    if bstart >= rlen {
+        return 0
+    }
+    return c_copy(resp_body, g_cli_resp[bstart..rlen])
+}
+
+func query_param(target: []u8, key: []u8) -> []u8 {
+    var qi = -1i64
+    for i in 0usize..target.len {
+        if target[i] == 63u8 { qi = i as i64; break }
+    }
+    if qi < 0 { return b"" }
+    var pos = (qi as usize) + 1
+    while pos < target.len {
+        var amp = pos
+        while amp < target.len && target[amp] != 38u8 { amp = amp + 1 }
+        var eq = -1i64
+        for j in pos..amp {
+            if target[j] == 61u8 { eq = j as i64; break }
+        }
+        if eq > (pos as i64) {
+            let k = target[pos..eq as usize]
+            if c_eq(k, key) {
+                return target[(eq as usize) + 1..amp]
+            }
+        }
+        pos = amp + 1
+    }
+    return b""
+}
+
+func agent_mounted_path(agent_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, agent_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"actors/")
+    p = p + c_copy(dst[p..dst.len], actor_id)
+    p = p + c_copy(dst[p..dst.len], b"/.mounted")
+    return str.from_bytes(dst[0..p])
+}
+
+func is_remote_node_addr(addr: []u8) -> bool {
+    for i in 0usize..addr.len {
+        if addr[i] == 58u8 { return true }
+    }
+    return false
+}
+
+// ServeAgent runs the lightweight remote kudlet worker daemon.
+// It registers with the Kudanetes control plane and serves authenticated
+// bundle upload, isolated container execution (crun/cells/unshare/local),
+// and workspace checkpoint+eviction RPCs.
+func ServeAgent(
+    agent_dir: str,
+    listen_addr: str,
+    server_addr: str,
+    node_id: str,
+    isolation: str,
+    capacity: i64,
+    token: str,
+) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var no_peers: [1]str
+    InitRaft(2u64, token, no_peers[0..0])
+    let _ = fs.mkdir_all(agent_dir)
+    var ck_buf: [512]u8
+    let _ = fs.mkdir_all(c_join(agent_dir, "checkpoints", ck_buf[0..512]))
+
+    let ln = http.Bind(listen_addr)
+    if ln.err != 0 {
+        eprintln("kudanetes agent: bind failed on {}", listen_addr)
+        return 1
+    }
+    let listener = ln.val
+
+    // Register node with control plane.
+    if server_addr.len > 0 {
+        var rw = json.JsonInit(1024)
+        var reg: [1024]u8
+        json.ObjBegin(&mut rw, reg[0..1024])
+        json.Key(&mut rw, reg[0..1024], b"node_id")
+        json.StrVal(&mut rw, reg[0..1024], node_id.as_bytes())
+        json.Key(&mut rw, reg[0..1024], b"addr")
+        json.StrVal(&mut rw, reg[0..1024], listen_addr.as_bytes())
+        json.Key(&mut rw, reg[0..1024], b"capacity")
+        json.I64Val(&mut rw, reg[0..1024], capacity)
+        json.Key(&mut rw, reg[0..1024], b"isolation")
+        json.StrVal(&mut rw, reg[0..1024], isolation.as_bytes())
+        json.ObjEnd(&mut rw, reg[0..1024])
+        var st = 0i32
+        let _ = HttpCall(server_addr, b"POST", b"/api/v1/nodes/register", token.as_bytes(), b"application/json", reg[0..rw.pos], g_agent_resp[0..4096], &mut st)
+        if st != 200 {
+            eprintln("kudanetes agent: warning - registration with {} returned status {}", server_addr, st)
+        }
+    }
+
+    println("kudlet agent {} listening on http://{} (isolation={})", node_id, listen_addr, isolation)
+    while true {
+        let conn = net.accept(listener.fd) ?? -1i32
+        if conn < 0 { continue }
+        let req_opt = http.ReadRequest(conn, g_agent_req[0..g_agent_req.len], 8000)
+        if req_opt.is_none() {
+            net.close(conn)
+            continue
+        }
+        let req = req_opt.unwrap_or(http.Request.{})
+        let ps = str.from_bytes(http.StripQuery(req.target))
+        if ps == "/healthz" {
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\"}")
+            net.close(conn)
+            continue
+        }
+        let tok_hdr = http.Header(g_agent_req[0..g_agent_req.len], req.headersOff, b"X-Kudanetes-Token")
+        if !VerifyClusterToken(tok_hdr) {
+            let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/kudlet/v1/bundle/put" && req.method == http.Method.Post {
+            let dig = query_param(req.target, b"digest")
+            if dig.len != 64 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid digest\"}")
+            } else {
+                var bp: [512]u8
+                let bpath = checkpoint_file_path(agent_dir, dig, bp[0..512])
+                let wrote = fs.write_file(bpath, req.body) ?? 0usize
+                if wrote == req.body.len {
+                    let _ = http.SendJSON(conn, 200, b"", b"{\"stored\":true}")
+                } else {
+                    let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"write failed\"}")
+                }
+            }
+        } else if ps == "/kudlet/v1/checkpoint" && req.method == http.Method.Post {
+            let aid = query_param(req.target, b"actor_id")
+            if aid.len == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
+            } else {
+                var ws_b: [512]u8
+                let ws = EnsureActorWorkspace(agent_dir, aid, ws_b[0..512])
+                let blen = pack_dir_to_bundle(ws)
+                var mp: [512]u8
+                fs.unlink(agent_mounted_path(agent_dir, aid, mp[0..512]))
+                EvictActorWorkspace(agent_dir, aid)
+                let _ = http.SendBytes(conn, 200, b"application/octet-stream", b"", g_bundle_buf[0..blen])
+            }
+        } else if ps == "/kudlet/v1/exec" && req.method == http.Method.Post {
+            let aid = j_str(req.body, b"actor_id")
+            let iso = str.from_bytes(j_str(req.body, b"isolation"))
+            let ckpt = j_str(req.body, b"checkpoint")
+            let airgap_raw = j_str(req.body, b"airgap")
+            let airgap = !c_eq(airgap_raw, b"false")
+
+            var mp: [512]u8
+            let mpath = agent_mounted_path(agent_dir, aid, mp[0..512])
+            if !fs.exists(mpath) && ckpt.len == 64 {
+                let _ = RestoreWorkspaceBundle(agent_dir, aid, ckpt)
+                let _ = fs.write_file(mpath, b"1")
+            }
+            var ws_b: [512]u8
+            let ws = EnsureActorWorkspace(agent_dir, aid, ws_b[0..512])
+
+            // Parse argv array.
+            var argv_s: [32]str
+            var ac = 0usize
+            let af = json.Field(req.body, b"argv")
+            if af.err == 0 && req.body[af.val.start] == 91u8 {
+                var pos = json.SkipWs(req.body, af.val.start + 1)
+                while pos < af.val.end && req.body[pos] != 93u8 && ac < 32 {
+                    if req.body[pos] == 44u8 { pos = json.SkipWs(req.body, pos + 1); continue }
+                    let rv = json.ReadValue(req.body, pos)
+                    if rv.err != 0 { break }
+                    var raw = req.body[rv.val.start..rv.val.end]
+                    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                        raw = raw[1..raw.len - 1]
+                    }
+                    argv_s[ac] = str.from_bytes(raw)
+                    ac = ac + 1
+                    pos = json.SkipWs(req.body, rv.val.end)
+                }
+            }
+            var eff_iso = iso
+            if eff_iso.len == 0 { eff_iso = isolation }
+            var slen = 0usize
+            var empty_env: [1]str
+            var rc = 0i32
+            if eff_iso == "oci" {
+                rc = exec_via_crun_oci(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+            } else if eff_iso == "cells" {
+                rc = exec_via_cells(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+            } else if eff_iso == "namespace" {
+                rc = exec_via_namespace(ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+            } else {
+                var wrap: [40]str
+                var wn = 0usize
+                wrap[wn] = "-i"; wn = wn + 1
+                wrap[wn] = "-C"; wn = wn + 1
+                wrap[wn] = ws; wn = wn + 1
+                wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
+                for k in 0usize..ac {
+                    if wn < 40 { wrap[wn] = argv_s[k]; wn = wn + 1 }
+                }
+                var n = 0usize
+                rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_agent_out[0..g_agent_out.len], &mut n, 60000) ?? -1i32
+                slen = n
+            }
+
+            var w = json.JsonInit(g_agent_resp.len)
+            json.ObjBegin(&mut w, g_agent_resp[0..g_agent_resp.len])
+            json.Key(&mut w, g_agent_resp[0..g_agent_resp.len], b"exit_code")
+            json.I64Val(&mut w, g_agent_resp[0..g_agent_resp.len], rc as i64)
+            json.Key(&mut w, g_agent_resp[0..g_agent_resp.len], b"stdout")
+            json.StrVal(&mut w, g_agent_resp[0..g_agent_resp.len], g_agent_out[0..slen])
+            json.ObjEnd(&mut w, g_agent_resp[0..g_agent_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_agent_resp[0..w.pos])
+        } else {
+            let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+        }
+        net.close(conn)
+    }
+    return 0
+}

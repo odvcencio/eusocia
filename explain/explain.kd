@@ -2,6 +2,7 @@
 pkg explain
 
 import (
+    eusocia.compile
     eusocia.ir
     eusocia.units
     std.json
@@ -273,7 +274,53 @@ func RenderText(p: &ir.Program, r: &Report, mut dst: []mut u8) -> usize {
     return pos
 }
 
-func RenderJSON(p: &ir.Program, r: &Report, mut dst: []mut u8) -> usize {
+func bytes_eq_ex(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func json_str_ex(obj: []u8, key: []u8) -> []u8 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return b"" }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func find_fixture_status(fixtures_json: []u8, node_id: []u8) -> []u8 {
+    if fixtures_json.len < 2 || fixtures_json[0] != 91u8 { return b"" }
+    var pos = json.SkipWs(fixtures_json, 1)
+    while pos < fixtures_json.len && fixtures_json[pos] != 93u8 {
+        if fixtures_json[pos] == 44u8 { pos = json.SkipWs(fixtures_json, pos + 1); continue }
+        let rv = json.ReadValue(fixtures_json, pos)
+        if rv.err != 0 { break }
+        let obj = fixtures_json[rv.val.start..rv.val.end]
+        let nid = json_str_ex(obj, b"node_id")
+        if bytes_eq_ex(nid, node_id) {
+            let st = json_str_ex(obj, b"status")
+            if st.len > 0 { return st }
+            return b"ok"
+        }
+        pos = json.SkipWs(fixtures_json, rv.val.end)
+    }
+    return b""
+}
+
+func CountFixtureMissing(p: &ir.Program, fixtures_json: []u8) -> usize {
+    var missing = 0usize
+    for i in 0usize..p.NodeCount {
+        let st = find_fixture_status(fixtures_json, ir.GetBytes(p, p.Nodes[i].ID))
+        if st.len == 0 { missing = missing + 1 }
+    }
+    return missing
+}
+
+func render_json_inner(p: &ir.Program, r: &Report, fixtures_json: []u8, with_fixtures: bool, mut dst: []mut u8) -> usize {
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"pipeline")
@@ -380,9 +427,58 @@ func RenderJSON(p: &ir.Program, r: &Report, mut dst: []mut u8) -> usize {
     json.ObjEnd(&mut w, dst)
     json.Key(&mut w, dst, b"critical_path_ms")
     json.I64Val(&mut w, dst, r.CriticalPathMs)
+    json.Key(&mut w, dst, b"effect_policies")
+    json.ObjBegin(&mut w, dst)
+    for i in 0usize..p.NodeCount {
+        let nd = p.Nodes[i]
+        let pol = compile.PolicyForNode(p, &nd)
+        json.Key(&mut w, dst, ir.GetBytes(p, nd.ID))
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"cache")
+        json.BoolVal(&mut w, dst, pol.Cache)
+        json.Key(&mut w, dst, b"retry")
+        json.BoolVal(&mut w, dst, pol.Retry)
+        json.Key(&mut w, dst, b"region_retry")
+        json.BoolVal(&mut w, dst, pol.RegionRetry)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ObjEnd(&mut w, dst)
+    if with_fixtures {
+        json.Key(&mut w, dst, b"fixture_preview")
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"steps")
+        json.ArrBegin(&mut w, dst)
+        var missing = 0u64
+        for i in 0usize..p.NodeCount {
+            let nid = ir.GetBytes(p, p.Nodes[i].ID)
+            var st = find_fixture_status(fixtures_json, nid)
+            if st.len == 0 {
+                st = b"missing"
+                missing = missing + 1u64
+            }
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"node_id")
+            json.StrVal(&mut w, dst, nid)
+            json.Key(&mut w, dst, b"status")
+            json.StrVal(&mut w, dst, st)
+            json.ObjEnd(&mut w, dst)
+        }
+        json.ArrEnd(&mut w, dst)
+        json.Key(&mut w, dst, b"missing")
+        json.U64Val(&mut w, dst, missing)
+        json.ObjEnd(&mut w, dst)
+    }
     json.ObjEnd(&mut w, dst)
     if w.overflow {
         return 0
     }
     return w.pos
+}
+
+func RenderJSON(p: &ir.Program, r: &Report, mut dst: []mut u8) -> usize {
+    return render_json_inner(p, r, b"", false, dst)
+}
+
+func RenderFixturePreviewJSON(p: &ir.Program, r: &Report, fixtures_json: []u8, mut dst: []mut u8) -> usize {
+    return render_json_inner(p, r, fixtures_json, true, dst)
 }

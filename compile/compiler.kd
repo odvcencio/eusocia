@@ -850,7 +850,15 @@ func lower_expr_node(
             } else if bit.Kind == syntax.ItemKind.Attr && bit.ExprIdx != syntax.AST_NONE {
                 let ak = syntax.AstGetStr(c.ast, bit.Name)
                 let aex = c.ast.Exprs[bit.ExprIdx as usize]
-                if ak == "timeout" && aex.LitKind == syntax.LitKind.Duration {
+                if ak == "cache" {
+                    ctrl.HasCache = true
+                    if aex.Kind == syntax.ExprKind.Lit && aex.LitKind == syntax.LitKind.Bool && !aex.BoolVal {
+                        ctrl.HasCache = false
+                    }
+                } else if ak == "retry" && aex.LitKind == syntax.LitKind.Int && aex.IntVal > 0 {
+                    ctrl.HasRetry = true
+                    ctrl.RetryAdditional = aex.IntVal as u32
+                } else if ak == "timeout" && aex.LitKind == syntax.LitKind.Duration {
                     ctrl.HasTimeout = true
                     ctrl.TimeoutNs = aex.IntVal
                 } else if ak == "budget" && aex.LitKind == syntax.LitKind.Money {
@@ -884,8 +892,27 @@ func lower_expr_node(
     }
 
     let eff_start = p.EffectCount as u32
-    let eff_name = dialect.CoreDefaultEffect(ir.GetStr(p, name_ref))
-    let _ = ir.AllocEffect(p, ir.PutStr(p, eff_name))
+    var eff_count = 0u32
+    if !ir.StrEqLit(p, dial_ref, "core") && !ir.StrEqLit(p, dial_ref, "std") {
+        let eff_csv = dialect.GetKindEffects(c.reg, ir.GetBytes(p, dial_ref), ir.GetBytes(p, name_ref))
+        if eff_csv.len > 0 {
+            var es = 0usize
+            while es < eff_csv.len {
+                var ee = es
+                while ee < eff_csv.len && eff_csv[ee] != 44u8 { ee = ee + 1 }
+                if ee > es {
+                    let _ = ir.AllocEffect(p, ir.PutBytes(p, eff_csv[es..ee]))
+                    eff_count = eff_count + 1u32
+                }
+                es = ee + 1
+            }
+        }
+    }
+    if eff_count == 0u32 {
+        let eff_name = dialect.CoreDefaultEffect(ir.GetStr(p, name_ref))
+        let _ = ir.AllocEffect(p, ir.PutStr(p, eff_name))
+        eff_count = 1u32
+    }
 
     let orig = ir.Origin.{
         File: ir.PutBytes(p, syntax.AstGetBytes(c.ast, c.ast.FilePath)),
@@ -906,7 +933,7 @@ func lower_expr_node(
         ConfigStart: cfg_start, ConfigCount: cfg_count,
         Controls: ctrl,
         ClaimStart: 0, ClaimCount: 0,
-        EffectStart: eff_start, EffectCount: 1,
+        EffectStart: eff_start, EffectCount: eff_count,
         Origin: orig,
         SchemaDigest: ir.EmptyStr(),
     })
@@ -1043,6 +1070,14 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
         if n.Controls.HasBudget && n.Controls.BudgetMicros < 0 {
             diag.AddError(ds, "EUS1303", "negative budget")
         }
+        // Effect & secret cache/retry policies (EUS1505 / EUS1506).
+        let epol = PolicyForNode(p, &n)
+        if n.Controls.HasCache && (!epol.Cache || NodeContainsSecret(p, &n)) {
+            diag.AddWarn(ds, "EUS1505", "declared effects or secret references bypass local step caching")
+        }
+        if n.Controls.HasRetry && n.Controls.RetryAdditional > 0u32 && !epol.Retry {
+            diag.AddError(ds, "EUS1506", "retry could repeat non-idempotent write effects; declare idempotent effect or remove retry")
+        }
         // Target capability negotiation for control nodes (EUS4201).
         if opts.HasTarget {
             let kn = ir.GetStr(p, n.KindName)
@@ -1066,6 +1101,16 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
         let r = p.Regions[ri]
         if (r.Kind == ir.RegionKind.Scatter || r.Kind == ir.RegionKind.Loop) && r.MaxBound <= 0 {
             diag.AddError(ds, "EUS1401", "scatter and loop regions require positive max bound")
+        }
+        if r.Controls.HasRetry && r.Controls.RetryAdditional > 0u32 {
+            for ni in 0usize..p.NodeCount {
+                if ir.StrEq(p, p.Nodes[ni].RegionID, r.ID) {
+                    let npol = PolicyForNode(p, &p.Nodes[ni])
+                    if !npol.RegionRetry {
+                        diag.AddError(ds, "EUS1506", "enclosing region retry could repeat non-idempotent write effects")
+                    }
+                }
+            }
         }
         if opts.HasTarget {
             if r.Kind == ir.RegionKind.Scatter && !opts.Caps.BoundedScatter {

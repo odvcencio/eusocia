@@ -1,0 +1,441 @@
+// Kudanetes 4-tier kernel isolation runners:
+//   - "oci":       rootless /usr/bin/crun OCI 1.0.2 container (no containerd, no shim)
+//   - "cells":     /home/draco/.local/bin/cells micro-runtime (Landlock + overlayfs)
+//   - "namespace": /usr/bin/unshare user+pid+uts+ipc[+net] namespaces
+//   - "local":     /usr/bin/env -i -C scrubbed workspace sandbox
+pkg cluster
+
+import (
+    std.json
+    std.text
+)
+
+var g_oci_cfg: [32768]u8
+var g_oci_status_buf: [8192]u8
+var g_oci_path1: [512]u8
+var g_oci_path2: [512]u8
+var g_oci_ws_abs: [640]u8
+var g_oci_cid: [128]u8
+var g_oci_host: [128]u8
+var g_oci_cmd_join: [8192]u8
+var g_oci_out: [65536]u8
+
+func find_cells_bin() -> str uses /fs:ro {
+    if fs.exists("/home/draco/.local/bin/cells") { return "/home/draco/.local/bin/cells" }
+    if fs.exists("/usr/local/bin/cells") { return "/usr/local/bin/cells" }
+    if fs.exists("/usr/bin/cells") { return "/usr/bin/cells" }
+    return ""
+}
+
+func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro {
+    let has_crun = fs.exists("/usr/bin/crun")
+    let cells_bin = find_cells_bin()
+    let has_cells = cells_bin.len > 0
+    let has_unshare = fs.exists("/usr/bin/unshare")
+    let has_kvm = fs.exists("/dev/kvm")
+    let has_cgroup = fs.exists("/sys/fs/cgroup/cgroup.controllers")
+    var def_iso = b"local"
+    if has_crun { def_iso = b"oci" }
+    else if has_unshare { def_iso = b"namespace" }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"host_os")
+    json.StrVal(&mut w, dst, b"linux")
+    json.Key(&mut w, dst, b"crun_oci")
+    json.BoolVal(&mut w, dst, has_crun)
+    json.Key(&mut w, dst, b"cells_runtime")
+    json.BoolVal(&mut w, dst, has_cells)
+    json.Key(&mut w, dst, b"user_namespaces")
+    json.BoolVal(&mut w, dst, has_unshare)
+    json.Key(&mut w, dst, b"network_isolation")
+    json.BoolVal(&mut w, dst, has_crun || has_unshare)
+    json.Key(&mut w, dst, b"cgroup_v2")
+    json.BoolVal(&mut w, dst, has_cgroup)
+    json.Key(&mut w, dst, b"kvm")
+    json.BoolVal(&mut w, dst, has_kvm)
+    json.Key(&mut w, dst, b"default_isolation")
+    json.StrVal(&mut w, dst, def_iso)
+    json.Key(&mut w, dst, b"multi_tenant_safe")
+    json.BoolVal(&mut w, dst, false)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func parse_uid_gid_line(data: []u8, key: []u8) -> u64 {
+    if data.len < key.len { return 1000u64 }
+    var pos = 0usize
+    while pos + key.len < data.len {
+        var matched = true
+        for j in 0usize..key.len {
+            if data[pos + j] != key[j] { matched = false; break }
+        }
+        if matched && (pos == 0 || data[pos - 1] == 10u8) {
+            var p = pos + key.len
+            while p < data.len && (data[p] == 9u8 || data[p] == 32u8) { p = p + 1 }
+            var e = p
+            while e < data.len && data[e] >= 48u8 && data[e] <= 57u8 { e = e + 1 }
+            if e > p {
+                let v = text.ParseInt(data[p..e]) ?? 1000i64
+                if v >= 0 { return v as u64 }
+            }
+        }
+        pos = pos + 1
+    }
+    return 1000u64
+}
+
+func current_uid(mut gid_out: &mut u64) -> u64 uses /fs:ro {
+    let fd = fs.open_ro("/proc/self/status") ?? -1i32
+    if fd < 0 {
+        *gid_out = 1000u64
+        return 1000u64
+    }
+    let got = fs.pread(fd, 0u64, g_oci_status_buf[0..8192]) ?? 0usize
+    fs.close(fd)
+    let data = g_oci_status_buf[0..got]
+    *gid_out = parse_uid_gid_line(data, b"Gid:")
+    return parse_uid_gid_line(data, b"Uid:")
+}
+
+func abs_path_for_mount(p: str, mut dst: []mut u8) -> []u8 {
+    let pb = p.as_bytes()
+    if pb.len > 0 && pb[0] == 47u8 {
+        let n = c_copy(dst, pb)
+        return dst[0..n]
+    }
+    var pos = c_copy(dst, b"/proc/self/cwd/")
+    pos = pos + c_copy(dst[pos..dst.len], pb)
+    return dst[0..pos]
+}
+
+func add_ro_bind_mount(mut w: &mut json.JsonBuf, mut dst: []mut u8, path: []u8) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"destination")
+    json.StrVal(w, dst, path)
+    json.Key(w, dst, b"type")
+    json.StrVal(w, dst, b"bind")
+    json.Key(w, dst, b"source")
+    json.StrVal(w, dst, path)
+    json.Key(w, dst, b"options")
+    json.ArrBegin(w, dst)
+    json.StrVal(w, dst, b"rbind")
+    json.StrVal(w, dst, b"ro")
+    json.ArrEnd(w, dst)
+    json.ObjEnd(w, dst)
+}
+
+func add_ns_entry(mut w: &mut json.JsonBuf, mut dst: []mut u8, ns_name: []u8) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"type")
+    json.StrVal(w, dst, ns_name)
+    json.ObjEnd(w, dst)
+}
+
+func sanitize_cid(actor_id: []u8, seq: u64, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, b"k8d-")
+    for i in 0usize..actor_id.len {
+        if p >= 96 { break }
+        let b = actor_id[i]
+        if (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 {
+            dst[p] = b
+        } else {
+            dst[p] = 45u8
+        }
+        p = p + 1
+    }
+    if p < dst.len { dst[p] = 45u8; p = p + 1 }
+    var nb: [32]u8
+    let rb = fmt_u64(seq, nb[0..32])
+    p = p + c_copy(dst[p..dst.len], rb)
+    return p
+}
+
+// exec_via_crun_oci runs argv inside a rootless OCI 1.0.2 container via /usr/bin/crun
+// with zero containerd daemon and zero per-pod Go shim overhead.
+func exec_via_crun_oci(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    *out_len = 0
+    if !fs.exists("/usr/bin/crun") {
+        let msg = b"EUS5201: /usr/bin/crun not found for oci isolation"
+        *out_len = c_copy(out_buf, msg)
+        return 127
+    }
+    var gid = 1000u64
+    let uid = current_uid(&mut gid)
+
+    // Create OCI bundle and minimal rootfs mountpoint tree.
+    var p = c_copy(g_oci_path1[0..512], cluster_dir.as_bytes())
+    if p > 0 && g_oci_path1[p - 1] != 47u8 && p < 512 { g_oci_path1[p] = 47u8; p = p + 1 }
+    p = p + c_copy(g_oci_path1[p..512], b"actors/")
+    p = p + c_copy(g_oci_path1[p..512], actor_id)
+    p = p + c_copy(g_oci_path1[p..512], b"/oci")
+    let oci_dir = str.from_bytes(g_oci_path1[0..p])
+    let _ = fs.mkdir_all(oci_dir)
+
+    let subdirs = ["rootfs/bin", "rootfs/usr", "rootfs/lib", "rootfs/lib64", "rootfs/sbin", "rootfs/proc", "rootfs/dev", "rootfs/etc", "rootfs/tmp", "rootfs/work"]
+    for i in 0usize..subdirs.len {
+        let sp = c_join(oci_dir, subdirs[i], g_oci_path2[0..512])
+        let _ = fs.mkdir_all(sp)
+    }
+
+    let ws_abs = abs_path_for_mount(ws, g_oci_ws_abs[0..640])
+    var hp = c_copy(g_oci_host[0..128], b"k8d-")
+    hp = hp + c_copy(g_oci_host[hp..128], actor_id)
+
+    var w = json.JsonInit(g_oci_cfg.len)
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"ociVersion")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"1.0.2")
+
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"root")
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"path")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rootfs")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"readonly")
+    json.BoolVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], false)
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"hostname")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], g_oci_host[0..hp])
+
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"process")
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"user")
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"uid")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 0u64)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"gid")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 0u64)
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"cwd")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/work")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"noNewPrivileges")
+    json.BoolVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], true)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"args")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    for i in 0usize..argv.len {
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], argv[i].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"env")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"HOME=/work")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_ISOLATION=oci")
+    for i in 0usize..env_extras.len {
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], env_extras[i].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    // Mounts: proc, dev tmpfs, tmp tmpfs, host system binaries ro, workspace rw.
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"mounts")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/proc")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"proc")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"proc")
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/dev")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"tmpfs")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"tmpfs")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"nosuid")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"strictatime")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"mode=755")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"size=4096k")
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/tmp")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"tmpfs")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"tmpfs")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"nosuid")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"nodev")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"size=65536k")
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/bin")
+    add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/usr")
+    add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/lib")
+    if fs.exists("/lib64") { add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/lib64") }
+    if fs.exists("/sbin") { add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/sbin") }
+    if !airgap && fs.exists("/etc") { add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/etc") }
+
+    // Bind actor workspace rw into /work.
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/work")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"bind")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], ws_abs)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rbind")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rw")
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    // Linux rootless user + pid + ipc + uts + mount (+ network when airgapped).
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"linux")
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"uidMappings")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"containerID")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 0u64)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"hostID")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], uid)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"size")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 1u64)
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"gidMappings")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"containerID")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 0u64)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"hostID")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], gid)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"size")
+    json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 1u64)
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"namespaces")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"user")
+    add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"pid")
+    add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"ipc")
+    add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"uts")
+    add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"mount")
+    if airgap {
+        add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"network")
+    }
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    let cfg_path = c_join(oci_dir, "config.json", g_oci_path2[0..512])
+    let wrote = fs.write_file(cfg_path, g_oci_cfg[0..w.pos]) ?? 0usize
+    if wrote != w.pos {
+        let msg = b"failed to write oci config.json"
+        *out_len = c_copy(out_buf, msg)
+        return 1
+    }
+
+    let cid_n = sanitize_cid(actor_id, (clock.mono_ns() ^ (os.pid() as u64)) & 0xffffffffu64, g_oci_cid[0..128])
+    var args: [4]str
+    args[0] = "run"
+    args[1] = "-b"
+    args[2] = oci_dir
+    args[3] = str.from_bytes(g_oci_cid[0..cid_n])
+    var n = 0usize
+    let rc = proc.run("/usr/bin/crun", args[0..4], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    *out_len = c_copy(out_buf, g_oci_out[0..n])
+    return rc
+}
+
+func exec_via_cells(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    let bin = find_cells_bin()
+    if bin.len == 0 {
+        return exec_via_crun_oci(cluster_dir, actor_id, ws, argv, env_extras, airgap, out_buf, out_len)
+    }
+    var cp = 0usize
+    for i in 0usize..argv.len {
+        if i > 0 && cp < 8192 { g_oci_cmd_join[cp] = 32u8; cp = cp + 1 }
+        cp = cp + c_copy(g_oci_cmd_join[cp..8192], argv[i].as_bytes())
+    }
+    var args: [12]str
+    var ac = 0usize
+    args[ac] = "run"; ac = ac + 1
+    args[ac] = "--dir"; ac = ac + 1
+    args[ac] = ws; ac = ac + 1
+    if airgap {
+        args[ac] = "--network"; ac = ac + 1
+        args[ac] = "none"; ac = ac + 1
+    }
+    args[ac] = "--"; ac = ac + 1
+    args[ac] = str.from_bytes(g_oci_cmd_join[0..cp]); ac = ac + 1
+    var n = 0usize
+    let rc = proc.run(bin, args[0..ac], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    *out_len = c_copy(out_buf, g_oci_out[0..n])
+    return rc
+}
+
+func exec_via_namespace(
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /proc:exec {
+    var wrap: [64]str
+    var wn = 0usize
+    wrap[wn] = "-i"; wn = wn + 1
+    wrap[wn] = "-C"; wn = wn + 1
+    wrap[wn] = ws; wn = wn + 1
+    wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
+    for i in 0usize..env_extras.len {
+        if wn < 32 { wrap[wn] = env_extras[i]; wn = wn + 1 }
+    }
+    wrap[wn] = "/usr/bin/unshare"; wn = wn + 1
+    wrap[wn] = "--user"; wn = wn + 1
+    wrap[wn] = "--map-root-user"; wn = wn + 1
+    wrap[wn] = "--pid"; wn = wn + 1
+    wrap[wn] = "--mount-proc"; wn = wn + 1
+    wrap[wn] = "--uts"; wn = wn + 1
+    wrap[wn] = "--ipc"; wn = wn + 1
+    if airgap {
+        wrap[wn] = "--net"; wn = wn + 1
+    }
+    wrap[wn] = "--fork"; wn = wn + 1
+    wrap[wn] = "--"; wn = wn + 1
+    for i in 0usize..argv.len {
+        if wn < 64 { wrap[wn] = argv[i]; wn = wn + 1 }
+    }
+    var n = 0usize
+    let rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    *out_len = c_copy(out_buf, g_oci_out[0..n])
+    return rc
+}

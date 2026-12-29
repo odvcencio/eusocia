@@ -27,17 +27,21 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Persistent DeltaDB Kubernetes / Agent-Substrate orchestrator
+# Standalone Kudanetes (k8d, 259 KB pure-Kuda agent-native k3s alternative)
+dist/kudanetes doctor
+dist/kudanetes self-check
+dist/kudanetes apply -f manifest.json
+dist/kudanetes claim --template oci-coder --pool oci-pool
+dist/kudanetes exec <actor-id> -- /bin/sh -c 'echo pid=$$ && ip link'
+dist/kudanetes fork <actor-id> --id branch-1
+dist/kudanetes call coder-svc -- /bin/sh -c 'echo hello'
+dist/kudanetes server --listen 127.0.0.1:6443 --token SECRET --peer 127.0.0.1:6444
+dist/kudanetes agent --server 127.0.0.1:6443 --listen 127.0.0.1:7896 --node-id worker-1 --isolation oci --token SECRET
+
+# Also accessible via eusocia cluster
 dist/eusocia cluster self-check
-dist/eusocia cluster apply manifest.json
-dist/eusocia cluster snapshot --from ./seed-workspace
-dist/eusocia cluster reconcile
-dist/eusocia cluster claim --template kuda-coder --pool coders
-dist/eusocia cluster invoke <actor-id> -- /bin/sh -c 'echo hello'
-dist/eusocia cluster suspend <actor-id>
-dist/eusocia cluster route --capabilities kuda,linux,sql
+dist/eusocia cluster doctor
 dist/eusocia cluster submit pipeline.eus
-dist/eusocia cluster serve --listen 127.0.0.1:7895
 ```
 
 `init` creates [pipeline.eus](examples/pipeline.eus) in the current directory and refuses to overwrite a file. The example runs `echo` from your path. On Windows, use a shell environment with an `echo` executable or change `argv` to a command on your path.

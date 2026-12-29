@@ -141,13 +141,36 @@ func LoadManifestBytes(r: &mut Registry, data: []u8) -> bool {
                 let obj = data[pos..end]
                 let kname = json_str_field(obj, b"name")
                 if kname.len > 0 && r.KindCount < MAX_ADAPTER_KINDS {
+                    var eff_buf: [256]u8
+                    var eff_len = 0usize
+                    let esp = json.Field(obj, b"effects")
+                    if esp.err == 0 && esp.val.end > esp.val.start && obj[esp.val.start] == 91u8 {
+                        var epos = json.SkipWs(obj, esp.val.start + 1)
+                        while epos < esp.val.end && obj[epos] != 93u8 {
+                            if obj[epos] == 44u8 { epos = json.SkipWs(obj, epos + 1); continue }
+                            let evs = json.ReadValue(obj, epos)
+                            if evs.err != 0 { break }
+                            var eraw = obj[evs.val.start..evs.val.end]
+                            if eraw.len >= 2 && eraw[0] == 34u8 && eraw[eraw.len - 1] == 34u8 {
+                                eraw = eraw[1..eraw.len - 1]
+                            }
+                            if eraw.len > 0 && eff_len + eraw.len + 1 < 256 {
+                                if eff_len > 0 { eff_buf[eff_len] = 44u8; eff_len = eff_len + 1 }
+                                for ei in 0usize..eraw.len { eff_buf[eff_len + ei] = eraw[ei] }
+                                eff_len = eff_len + eraw.len
+                            }
+                            epos = json.SkipWs(obj, evs.val.end)
+                        }
+                    }
+                    var eff_slice = b"external.write"
+                    if eff_len > 0 { eff_slice = eff_buf[0..eff_len] }
                     let kr = put_bytes(r, kname)
                     r.Kinds[r.KindCount] = AdapterKind.{
                         Dialect: dref,
                         Name: kr,
                         Version: vref,
                         Digest: gref,
-                        Effect: put_bytes(r, b"external.write"),
+                        Effect: put_bytes(r, eff_slice),
                     }
                     r.KindCount = r.KindCount + 1
                 }
@@ -179,4 +202,12 @@ func FindKind(r: &Registry, dial: []u8, name: []u8) -> i32 {
         }
     }
     return -1
+}
+
+func GetKindEffects(r: &Registry, dial: []u8, name: []u8) -> []u8 {
+    let idx = FindKind(r, dial, name)
+    if idx < 0 {
+        return b""
+    }
+    return GetBytes(r, r.Kinds[idx as usize].Effect)
 }

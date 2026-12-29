@@ -16,7 +16,7 @@ func adp_copy(mut dst: []mut u8, src: []u8) -> usize {
     return n
 }
 
-func append_req_line(mut dst: []mut u8, op: []u8, id_str: []u8, node_id: []u8, kind_name: []u8, cfg_json: []u8) -> usize {
+func append_req_line(mut dst: []mut u8, op: []u8, id_str: []u8, node_id: []u8, kind_name: []u8, idemp_key: []u8, cfg_json: []u8) -> usize {
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"protocol")
@@ -29,6 +29,10 @@ func append_req_line(mut dst: []mut u8, op: []u8, id_str: []u8, node_id: []u8, k
     json.StrVal(&mut w, dst, node_id)
     json.Key(&mut w, dst, b"kind")
     json.StrVal(&mut w, dst, kind_name)
+    if idemp_key.len > 0 {
+        json.Key(&mut w, dst, b"idempotency_key")
+        json.StrVal(&mut w, dst, idemp_key)
+    }
     json.Key(&mut w, dst, b"config")
     if cfg_json.len >= 2 && cfg_json[0] == 123u8 {
         // json.Key leaves trailing ':' ready for a raw object value.
@@ -73,6 +77,7 @@ func InvokeStdio(
     idx: usize,
     node_id: []u8,
     kind_name: []u8,
+    idemp_key: []u8,
     cfg_json: []u8,
     work_dir: str,
     mut stdout_dst: []mut u8,
@@ -86,14 +91,14 @@ func InvokeStdio(
         *out_len = adp_copy(stdout_dst, msg)
         return 32
     }
-    if !VerifyEntry(l, idx) {
+    if !VerifyEntryForRun(l, idx) {
         let msg = b"EUS3101: adapter binary sha256 mismatch"
         *out_len = adp_copy(stdout_dst, msg)
         return 31
     }
 
-    var rpos = append_req_line(g_adp_req[0..g_adp_req.len], b"prepare", b"1", node_id, kind_name, cfg_json)
-    rpos = rpos + append_req_line(g_adp_req[rpos..g_adp_req.len], b"invoke", b"2", node_id, kind_name, cfg_json)
+    var rpos = append_req_line(g_adp_req[0..g_adp_req.len], b"prepare", b"1", node_id, kind_name, idemp_key, cfg_json)
+    rpos = rpos + append_req_line(g_adp_req[rpos..g_adp_req.len], b"invoke", b"2", node_id, kind_name, idemp_key, cfg_json)
 
     let cmd = str.from_bytes(GetBytes(l, l.Entries[idx].Command))
     var wd = work_dir

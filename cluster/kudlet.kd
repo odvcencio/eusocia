@@ -5,6 +5,7 @@ pkg cluster
 
 import (
     std.crypto
+    std.json
 )
 
 var g_bundle_buf: [2097152]u8
@@ -296,7 +297,7 @@ func ExecInActor(
     egress_host: []u8,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     *out_len = 0
     if argv.len == 0 { return 1 }
     let arow = FindRowByKey(t.Actors, actor_id)
@@ -320,11 +321,13 @@ func ExecInActor(
 
     var secrets_csv: [512]u8
     var secrets_len = 0usize
+    var airgap = true
     if gw_len > 0 {
         let grow = FindRowByKey(t.Gateways, gw_name[0..gw_len])
         if grow >= 0 {
             var allow_buf: [1024]u8
             let alen = deltadb_get(t.Gateways, grow, 1, allow_buf[0..1024])
+            airgap = alen == 0
             if egress_host.len > 0 && !HostAllowedByGateway(allow_buf[0..alen], egress_host) {
                 let msg = b"EUS5102: gateway egress denied"
                 *out_len = c_copy(out_buf, msg)
@@ -340,7 +343,6 @@ func ExecInActor(
             }
             if cost_micros > 0 {
                 let new_spent = spent + cost_micros
-                var nb: [32]u8
                 let _ = UpsertGateway(
                     t,
                     gw_name[0..gw_len],
@@ -349,32 +351,66 @@ func ExecInActor(
                     budget,
                     new_spent,
                 )
-                let _ = nb
             }
         }
     }
 
+    // Resolve effective isolation: worker pool -> assigned node -> "local".
+    var pool_b: [128]u8
+    let pool_n = deltadb_get(t.Actors, arow, 2, pool_b[0..128])
+    var node_b: [128]u8
+    let node_n = deltadb_get(t.Actors, arow, 4, node_b[0..128])
+    var iso_b: [32]u8
+    var iso_n = 0usize
+    if pool_n > 0 {
+        let prow = FindRowByKey(t.WorkerPools, pool_b[0..pool_n])
+        if prow >= 0 {
+            iso_n = deltadb_get(t.WorkerPools, prow, 1, iso_b[0..32])
+        }
+    }
+    var node_addr_b: [128]u8
+    var node_addr_n = 0usize
+    if node_n > 0 {
+        let nrow = FindRowByKey(t.Nodes, node_b[0..node_n])
+        if nrow >= 0 {
+            node_addr_n = deltadb_get(t.Nodes, nrow, 1, node_addr_b[0..128])
+            if iso_n == 0 {
+                iso_n = deltadb_get(t.Nodes, nrow, 4, iso_b[0..32])
+            }
+        }
+    }
+    var eff_iso = str.from_bytes(iso_b[0..iso_n])
+    if eff_iso.len == 0 { eff_iso = "local" }
+
+    // If assigned node is a remote kudlet agent (addr contains ':'), dispatch via HTTP.
+    if node_addr_n > 0 && is_remote_node_addr(node_addr_b[0..node_addr_n]) {
+        var ckpt_b: [64]u8
+        let ckpt_n = deltadb_get(t.Actors, arow, 5, ckpt_b[0..64])
+        return exec_remote_agent(
+            cluster_dir,
+            str.from_bytes(node_addr_b[0..node_addr_n]),
+            actor_id,
+            eff_iso,
+            airgap,
+            ckpt_b[0..ckpt_n],
+            argv,
+            out_buf,
+            out_len,
+        )
+    }
+
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
 
-    // Build scrubbed /usr/bin/env argv with only gateway-granted secrets.
-    // Options (-i, -C <ws>) must precede NAME=VALUE assignments for GNU env.
-    var wrap: [64]str
-    var wn = 0usize
-    wrap[wn] = "-i"; wn = wn + 1
-    wrap[wn] = "-C"; wn = wn + 1
-    wrap[wn] = ws; wn = wn + 1
-    wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
-    var hp = c_copy(g_home_env_buf[0..544], b"HOME=")
-    hp = hp + c_copy(g_home_env_buf[hp..544], ws.as_bytes())
-    wrap[wn] = str.from_bytes(g_home_env_buf[0..hp]); wn = wn + 1
+    // Collect granted secret env assignments + actor ID.
+    var extra_env: [20]str
+    var ec = 0usize
     var ap = c_copy(g_actor_env_buf[0..192], b"EUSOCIA_ACTOR_ID=")
     ap = ap + c_copy(g_actor_env_buf[ap..192], actor_id)
-    wrap[wn] = str.from_bytes(g_actor_env_buf[0..ap]); wn = wn + 1
+    extra_env[ec] = str.from_bytes(g_actor_env_buf[0..ap]); ec = ec + 1
 
-    // Inject only explicitly granted secrets from host env.
     var s_idx = 0usize
     var sc = 0usize
-    while sc < secrets_len && s_idx < 16 && wn < 40 {
+    while sc < secrets_len && s_idx < 16 && ec < 20 {
         while sc < secrets_len && (secrets_csv[sc] == 32u8 || secrets_csv[sc] == 44u8) { sc = sc + 1 }
         var se = sc
         while se < secrets_len && secrets_csv[se] != 44u8 && secrets_csv[se] != 32u8 { se = se + 1 }
@@ -385,25 +421,143 @@ func ExecInActor(
                 var ep = c_copy(g_env_entries[s_idx][0..256], secrets_csv[sc..se])
                 if ep < 256 { g_env_entries[s_idx][ep] = 61u8; ep = ep + 1 }
                 ep = ep + c_copy(g_env_entries[s_idx][ep..256], sval.as_bytes())
-                wrap[wn] = str.from_bytes(g_env_entries[s_idx][0..ep])
-                wn = wn + 1
+                extra_env[ec] = str.from_bytes(g_env_entries[s_idx][0..ep])
+                ec = ec + 1
                 s_idx = s_idx + 1
             }
         }
         sc = se + 1
     }
 
-    for i in 0usize..argv.len {
-        if wn < 64 {
-            wrap[wn] = argv[i]
-            wn = wn + 1
-        }
+    if eff_iso == "oci" {
+        return exec_via_crun_oci(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+    }
+    if eff_iso == "cells" {
+        return exec_via_cells(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+    }
+    if eff_iso == "namespace" {
+        return exec_via_namespace(ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
     }
 
+    // Default "local": scrubbed /usr/bin/env -i -C workspace sandbox.
+    var wrap: [64]str
+    var wn = 0usize
+    wrap[wn] = "-i"; wn = wn + 1
+    wrap[wn] = "-C"; wn = wn + 1
+    wrap[wn] = ws; wn = wn + 1
+    wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
+    var hp = c_copy(g_home_env_buf[0..544], b"HOME=")
+    hp = hp + c_copy(g_home_env_buf[hp..544], ws.as_bytes())
+    wrap[wn] = str.from_bytes(g_home_env_buf[0..hp]); wn = wn + 1
+    for i in 0usize..ec {
+        if wn < 40 { wrap[wn] = extra_env[i]; wn = wn + 1 }
+    }
+    for i in 0usize..argv.len {
+        if wn < 64 { wrap[wn] = argv[i]; wn = wn + 1 }
+    }
     var n = 0usize
     let rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_exec_out[0..g_exec_out.len], &mut n, 60000) ?? -1i32
     *out_len = c_copy(out_buf, g_exec_out[0..n])
     return rc
+}
+
+var g_rem_req: [16384]u8
+var g_rem_resp: [131072]u8
+var g_rem_bundle: [2097152]u8
+
+func exec_remote_agent(
+    cluster_dir: str,
+    node_addr: str,
+    actor_id: []u8,
+    isolation: str,
+    airgap: bool,
+    ckpt: []u8,
+    argv: []str,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:ro, /net:rw, /clock:ro {
+    // Push checkpoint bundle to agent CAS before exec when present.
+    if ckpt.len == 64 {
+        var bp: [512]u8
+        let bpath = checkpoint_file_path(cluster_dir, ckpt, bp[0..512])
+        let bn = read_file_bytes(bpath, g_rem_bundle[0..2097152])
+        if bn > 0 {
+            var qpath: [160]u8
+            var qp = c_copy(qpath[0..160], b"/kudlet/v1/bundle/put?digest=")
+            qp = qp + c_copy(qpath[qp..160], ckpt)
+            var pst = 0i32
+            let _ = HttpCall(node_addr, b"POST", qpath[0..qp], g_raft.Token[0..g_raft.TokenLen], b"application/octet-stream", g_rem_bundle[0..bn as usize], g_rem_resp[0..4096], &mut pst)
+        }
+    }
+
+    var w = json.JsonInit(g_rem_req.len)
+    json.ObjBegin(&mut w, g_rem_req[0..g_rem_req.len])
+    json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"actor_id")
+    json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], actor_id)
+    json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"isolation")
+    json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], isolation.as_bytes())
+    json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"airgap")
+    json.BoolVal(&mut w, g_rem_req[0..g_rem_req.len], airgap)
+    json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"checkpoint")
+    json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], ckpt)
+    json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"argv")
+    json.ArrBegin(&mut w, g_rem_req[0..g_rem_req.len])
+    for i in 0usize..argv.len {
+        json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], argv[i].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_rem_req[0..g_rem_req.len])
+    json.ObjEnd(&mut w, g_rem_req[0..g_rem_req.len])
+
+    var status = 0i32
+    let rn = HttpCall(node_addr, b"POST", b"/kudlet/v1/exec", g_raft.Token[0..g_raft.TokenLen], b"application/json", g_rem_req[0..w.pos], g_rem_resp[0..g_rem_resp.len], &mut status)
+    if status != 200 || rn == 0 {
+        let msg = b"remote kudlet exec failed"
+        *out_len = c_copy(out_buf, msg)
+        return 1
+    }
+    let body = g_rem_resp[0..rn]
+    let ec = j_i64(body, b"exit_code", 1i64) as i32
+    let so = j_str(body, b"stdout")
+    // Unescape JSON \n / \r / \t / \" / \\ into out_buf.
+    var op = 0usize
+    var i = 0usize
+    while i < so.len && op < out_buf.len {
+        if so[i] == 92u8 && i + 1 < so.len {
+            let nx = so[i + 1]
+            if nx == 110u8 { out_buf[op] = 10u8 }
+            else if nx == 114u8 { out_buf[op] = 13u8 }
+            else if nx == 116u8 { out_buf[op] = 9u8 }
+            else { out_buf[op] = nx }
+            op = op + 1
+            i = i + 2
+        } else {
+            out_buf[op] = so[i]
+            op = op + 1
+            i = i + 1
+        }
+    }
+    *out_len = op
+    return ec
+}
+
+func pull_remote_checkpoint(cluster_dir: str, t: &mut Tables, node_addr: str, actor_id: []u8, now_ms: i64, mut dig_out: []mut u8) -> usize uses /fs:rw, /net:rw, /clock:ro {
+    var qpath: [160]u8
+    var qp = c_copy(qpath[0..160], b"/kudlet/v1/checkpoint?actor_id=")
+    qp = qp + c_copy(qpath[qp..160], actor_id)
+    var status = 0i32
+    let bn = HttpCall(node_addr, b"POST", qpath[0..qp], g_raft.Token[0..g_raft.TokenLen], b"", b"", g_rem_bundle[0..2097152], &mut status)
+    if status != 200 || bn < 8 { return 0 }
+    var dig: [64]u8
+    let dn = sha256_hex(g_rem_bundle[0..bn], dig[0..64])
+    if dn != 64 { return 0 }
+    var ck_dir_buf: [512]u8
+    let _ = fs.mkdir_all(c_join(cluster_dir, "checkpoints", ck_dir_buf[0..512]))
+    var bp: [512]u8
+    let out_path = checkpoint_file_path(cluster_dir, dig[0..64], bp[0..512])
+    let wrote = fs.write_file(out_path, g_rem_bundle[0..bn]) ?? 0usize
+    if wrote != bn { return 0 }
+    let _ = RecordCheckpoint(t, dig[0..64], actor_id, b"delta", bn as i64, now_ms)
+    return c_copy(dig_out, dig[0..64])
 }
 
 func deltadb_get(tid: i32, row: i32, cid: i32, mut dst: []mut u8) -> usize {

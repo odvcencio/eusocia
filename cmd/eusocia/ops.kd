@@ -303,6 +303,29 @@ func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
     return rc
 }
 
+func b64_encode(src: []u8, mut dst: []mut u8) -> usize {
+    let tab = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var i = 0usize
+    var p = 0usize
+    while i < src.len && p + 4 <= dst.len {
+        let b0 = src[i] as u32
+        var b1 = 0u32
+        var b2 = 0u32
+        let has1 = i + 1 < src.len
+        let has2 = i + 2 < src.len
+        if has1 { b1 = src[i + 1] as u32 }
+        if has2 { b2 = src[i + 2] as u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        dst[p] = tab[((triple >> 18) & 63u32) as usize]
+        dst[p + 1] = tab[((triple >> 12) & 63u32) as usize]
+        if has1 { dst[p + 2] = tab[((triple >> 6) & 63u32) as usize] } else { dst[p + 2] = 61u8 }
+        if has2 { dst[p + 3] = tab[(triple & 63u32) as usize] } else { dst[p + 3] = 61u8 }
+        p = p + 4
+        i = i + 3
+    }
+    return p
+}
+
 func cmd_status(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
@@ -357,19 +380,46 @@ func cmd_status(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, 
         let n = journal.WriteStateJSON(&g_run_state, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..n]))
     } else if format == "osc" {
-        // OSC 7501 status sequence + plain summary.
-        var osc: [256]u8
+        // Hardened OSC 7501 programstatus sequence with mapped state, app, id, and base64 msg.
+        var osc_state = b"error"
+        if st_str == "ok" { osc_state = b"done" }
+        else if st_str == "waiting" { osc_state = b"blocked" }
+        else if st_str == "running" { osc_state = b"working" }
+        else if st_str == "canceled" { osc_state = b"idle" }
+        var done_cnt = 0i64
+        for ni in 0usize..g_run_state.NodeCount {
+            if g_run_state.Nodes[ni].Done { done_cnt = done_cnt + 1 }
+        }
+        var wait_cnt = 0i64
+        if g_run_state.WaitingNodeLen > 0 { wait_cnt = 1 }
+        var raw_msg: [128]u8
+        var mp = 0usize
+        var nb: [24]u8
+        let d_b = text.FormatI64(done_cnt, nb[0..24]) ?? b"0"
+        for k in 0usize..d_b.len { raw_msg[mp] = d_b[k]; mp = mp + 1 }
+        let m1 = b" completed, "
+        for k in 0usize..m1.len { raw_msg[mp] = m1[k]; mp = mp + 1 }
+        let w_b = text.FormatI64(wait_cnt, nb[0..24]) ?? b"0"
+        for k in 0usize..w_b.len { raw_msg[mp] = w_b[k]; mp = mp + 1 }
+        let m2 = b" waiting"
+        for k in 0usize..m2.len { raw_msg[mp] = m2[k]; mp = mp + 1 }
+        var b64: [256]u8
+        let bn = b64_encode(raw_msg[0..mp], b64[0..256])
+
+        var osc: [512]u8
         var op = 0usize
         osc[op] = 27u8; op = op + 1
         osc[op] = 93u8; op = op + 1
         let mid = b"7501;state="
         for k in 0usize..mid.len { osc[op] = mid[k]; op = op + 1 }
-        let sb = st_str.as_bytes()
-        for k in 0usize..sb.len { if op < 240 { osc[op] = sb[k]; op = op + 1 } }
-        let mid2 = b";run="
-        for k in 0usize..mid2.len { osc[op] = mid2[k]; op = op + 1 }
+        for k in 0usize..osc_state.len { osc[op] = osc_state[k]; op = op + 1 }
+        let app_s = b":app=eusocia:id="
+        for k in 0usize..app_s.len { osc[op] = app_s[k]; op = op + 1 }
         let rb = run_id.as_bytes()
-        for k in 0usize..rb.len { if op < 250 { osc[op] = rb[k]; op = op + 1 } }
+        for k in 0usize..rb.len { if op < 480 { osc[op] = rb[k]; op = op + 1 } }
+        let ms_s = b":msg="
+        for k in 0usize..ms_s.len { osc[op] = ms_s[k]; op = op + 1 }
+        for k in 0usize..bn { if op < 508 { osc[op] = b64[k]; op = op + 1 } }
         osc[op] = 7u8; op = op + 1
         print("{}", str.from_bytes(osc[0..op]))
         println("state={} run={}", st_str, run_id)
@@ -1215,7 +1265,12 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
             eprintln("eusocia cluster self-check failed (code {})", rc)
             return 1
         }
-        println("eusocia cluster self-check ok (deltadb-v0.6.0, 8 tables, TBS1 snapshot, indexes, gateway policy, QJL routing verified)")
+        println("eusocia cluster self-check ok (deltadb-v0.6.0, 9 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm verified)")
+        return 0
+    }
+    if sub == "doctor" {
+        let n = cluster.ProbeDoctorJSON(g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
         return 0
     }
 
@@ -1230,6 +1285,15 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     var cost_micros = 0i64
     var lease_ttl = 60000i64
     var listen = "127.0.0.1:7895"
+    var server_addr = ""
+    var node_id = "worker-1"
+    var node_num = 1u64
+    var token = ""
+    var isolation = "oci"
+    var capacity = 8i64
+    var peers: [8]str
+    var peer_cnt = 0usize
+    var since_rev = 0u64
     var pos_args: [32]str
     var pos_cnt = 0usize
     var flags = true
@@ -1285,6 +1349,44 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
             i = i + 1
             if i >= argc { return 2 }
             listen = os.argv(i) }
+        else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { return 2 }
+            server_addr = os.argv(i) }
+        else if flags && arg == "--node-id" {
+            i = i + 1
+            if i >= argc { return 2 }
+            node_id = os.argv(i) }
+        else if flags && arg == "--node-num" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let nv = text.ParseInt(os.argv(i).as_bytes()) ?? 1i64
+            if nv > 0 { node_num = nv as u64 }
+        }
+        else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { return 2 }
+            token = os.argv(i) }
+        else if flags && arg == "--isolation" {
+            i = i + 1
+            if i >= argc { return 2 }
+            isolation = os.argv(i) }
+        else if flags && arg == "--capacity" {
+            i = i + 1
+            if i >= argc { return 2 }
+            capacity = text.ParseInt(os.argv(i).as_bytes()) ?? 8i64
+        }
+        else if flags && arg == "--peer" {
+            i = i + 1
+            if i >= argc { return 2 }
+            if peer_cnt < 8 { peers[peer_cnt] = os.argv(i); peer_cnt = peer_cnt + 1 }
+        }
+        else if flags && arg == "--since" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let sv = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            if sv > 0 { since_rev = sv as u64 }
+        }
         else {
             if pos_cnt < 32 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
         }
@@ -1293,8 +1395,14 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
 
     var cdbuf: [512]u8
     let cdir = default_cluster_dir(dir, cdbuf[0..512])
-    if sub == "serve" {
+    if sub == "serve" || sub == "server" {
+        cluster.InitRaft(node_num, token, peers[0..peer_cnt])
         return cluster.ServeHTTP(cdir, listen)
+    }
+    if sub == "agent" {
+        var al = listen
+        if al == "127.0.0.1:7895" { al = "127.0.0.1:7896" }
+        return cluster.ServeAgent(cdir, al, server_addr, node_id, isolation, capacity, token)
     }
 
     var t: cluster.Tables
@@ -1308,6 +1416,65 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         let n = cluster.WriteStatusJSON(&t, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..n]))
         return 0
+    }
+    if sub == "events" {
+        let n = cluster.WriteEventsJSON(since_rev, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    if sub == "fork" {
+        if pos_cnt == 0 { eprintln("usage: eusocia cluster fork <parent-actor-id> [--id CHILD_ID]"); return 2 }
+        var cid_b: [128]u8
+        var cid_n = 0usize
+        if id_arg.len > 0 {
+            let ib = id_arg.as_bytes()
+            for k in 0usize..ib.len { if cid_n < 128 { cid_b[cid_n] = ib[k]; cid_n = cid_n + 1 } }
+        } else {
+            let pre = b"fork-"
+            for k in 0usize..pre.len { cid_b[cid_n] = pre[k]; cid_n = cid_n + 1 }
+            var nb: [32]u8
+            let rb = text.FormatI64((t.Revision + 1u64) as i64, nb[0..32]) ?? b"1"
+            for k in 0usize..rb.len { cid_b[cid_n] = rb[k]; cid_n = cid_n + 1 }
+        }
+        var ckpt: [64]u8
+        let rc = cluster.ForkActor(cdir, &mut t, pos_args[0].as_bytes(), cid_b[0..cid_n], now_ms, ckpt[0..64])
+        let _ = cluster.Save(cdir)
+        if rc != 0 { eprintln("eusocia cluster fork: failed (code {})", rc); return 1 }
+        if format == "json" {
+            println("{\"parent_id\":\"{}\",\"actor_id\":\"{}\",\"checkpoint\":\"{}\"}", pos_args[0], str.from_bytes(cid_b[0..cid_n]), str.from_bytes(ckpt[0..64]))
+        } else {
+            println("{}", str.from_bytes(cid_b[0..cid_n]))
+        }
+        return 0
+    }
+    if sub == "call" {
+        if pos_cnt < 2 { eprintln("usage: eusocia cluster call <service-name> -- <cmd> [args...]"); return 2 }
+        var argv_s: [31]str
+        var ac = 0usize
+        for k in 1usize..pos_cnt { argv_s[ac] = pos_args[k]; ac = ac + 1 }
+        var aid_b: [128]u8
+        var aid_n = 0usize
+        var woke = false
+        var slen = 0usize
+        let rc = cluster.CallService(cdir, &mut t, pos_args[0].as_bytes(), argv_s[0..ac], cost_micros, egress.as_bytes(), now_ms, aid_b[0..128], &mut aid_n, &mut woke, g_run_out[0..g_run_out.len], &mut slen)
+        let _ = cluster.Save(cdir)
+        if format == "json" {
+            var w = json.JsonInit(g_out.len)
+            json.ObjBegin(&mut w, g_out[0..g_out.len])
+            json.Key(&mut w, g_out[0..g_out.len], b"actor_id")
+            json.StrVal(&mut w, g_out[0..g_out.len], aid_b[0..aid_n])
+            json.Key(&mut w, g_out[0..g_out.len], b"exit_code")
+            json.I64Val(&mut w, g_out[0..g_out.len], rc as i64)
+            json.Key(&mut w, g_out[0..g_out.len], b"woke")
+            json.BoolVal(&mut w, g_out[0..g_out.len], woke)
+            json.Key(&mut w, g_out[0..g_out.len], b"stdout")
+            json.StrVal(&mut w, g_out[0..g_out.len], g_run_out[0..slen])
+            json.ObjEnd(&mut w, g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else {
+            print("{}", str.from_bytes(g_run_out[0..slen]))
+        }
+        return rc
     }
     if sub == "apply" {
         if pos_cnt == 0 { eprintln("usage: eusocia cluster apply [--dir DIR] <manifest.json>"); return 2 }
