@@ -187,13 +187,14 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     var html: [65536]u8
     var hdr: [1024]u8
     var hlen2 = 0usize
-    let fn_len = ui.RenderControlCenterPage(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 16usize, "/", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, &t, html[0..65536], hdr[0..1024], &mut hlen2)
+    let fn_len = ui.RenderControlCenterPage(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 16usize, "/", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, 3i32, &t, html[0..65536], hdr[0..1024], &mut hlen2)
     if fn_len < 100 || !cluster.BytesHasSub(html[0..fn_len], b"<!doctype html>") { return 810 }
     if !cluster.BytesHasSub(html[0..fn_len], b"Shimu") { return 811 }
     let p_req = b"GET /cluster HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
-    let pn_len = ui.RenderControlCenterPage(p_req, 23usize, "/cluster", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, &t, html[0..65536], hdr[0..1024], &mut hlen2)
+    let pn_len = ui.RenderControlCenterPage(p_req, 23usize, "/cluster", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, 3i32, &t, html[0..65536], hdr[0..1024], &mut hlen2)
     if pn_len < 50 || cluster.BytesHasSub(html[0..pn_len], b"<!doctype html>") { return 812 }
     if !cluster.BytesHasSub(html[0..pn_len], b"yaml-pool") { return 813 }
+    if !cluster.BytesHasSub(html[0..pn_len], b"landlock_abi") || !cluster.BytesHasSub(html[0..pn_len], b"token-mint") { return 816 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
     // 4. Pure Kudanetes Job JSON emitter
     var job_buf: [16384]u8

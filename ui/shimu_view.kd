@@ -36,6 +36,7 @@ func RenderControlCenterPage(
     runs_dir: str,
     run_count: u64,
     draining: bool,
+    landlock_abi: i32,
     ct: &cluster.Tables,
     mut out: []mut u8,
     mut hdr_out: []mut u8,
@@ -69,6 +70,9 @@ func RenderControlCenterPage(
 
     if route_path == "/cluster" {
         n = text.Put(out, n, b"<div class='eyebrow'>Kudanetes &middot; deltadb v0.6.0 &middot; pure Kuda 0.16.0</div><h1 style='font-size:2.6rem'>Cluster Topology</h1>")
+        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Cell Sandbox (<code>landlock_abi</code>)</div><div class='k8d-kpi'>")
+        n = put_i64_html(out, n, landlock_abi as i64)
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Scoped Worker Tokens</div><p>Mint least-privilege tokens via <code>kudanetes token-mint --token &lt;MASTER&gt; --role worker --subject &lt;ID&gt; --ttl 3600</code>.</p></div></div>")
         n = text.Put(out, n, b"<div class='k8d-card'><strong>Status</strong><pre class='k8d-pre'>")
         let sn = cluster.WriteStatusJSON(ct, g_shimu_json[0..g_shimu_json.len])
         n = web.Escaped(out, n, g_shimu_json[0..sn])

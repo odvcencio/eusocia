@@ -215,8 +215,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     let prbot = join_p(bdir, b"prbot", g_prbot[0..512])
     let keval = join_p(bdir, b"kuda-eval", g_keval[0..512])
     var k8d = ""
+    let k8d_env = os.env("KUDANETES_BIN") ?? ""
     if k8d_arg.len > 0 && fs.exists(k8d_arg) {
         k8d = make_abs(k8d_arg, g_k8d[0..512])
+    } else if k8d_env.len > 0 && fs.exists(k8d_env) {
+        k8d = make_abs(k8d_env, g_k8d[0..512])
     } else if fs.exists("/home/draco/work/kudanetes/dist/kudanetes") {
         k8d = "/home/draco/work/kudanetes/dist/kudanetes"
     }
@@ -599,7 +602,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     hn = cluster.HttpCall(ui_addr, b"GET", b"/runs", b"", b"", b"", g_http[0..g_http.len], &mut hst)
     if hst != 200 { kill_bg(ui_pid); return fail("Shimu /runs", g_http[0..hn]) }
     hn = cluster.HttpCall(ui_addr, b"GET", b"/cluster", b"", b"", b"", g_http[0..g_http.len], &mut hst)
-    if hst != 200 || !b_has(g_http[0..hn], b"Cluster Topology") {
+    if hst != 200 || !b_has(g_http[0..hn], b"Cluster Topology") || !b_has(g_http[0..hn], b"landlock_abi") || !b_has(g_http[0..hn], b"token-mint") {
         kill_bg(ui_pid)
         return fail("Shimu /cluster", g_http[0..hn])
     }
@@ -717,9 +720,116 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
         cr_args[7] = "--format"; cr_args[8] = "json"
         cr_args[9] = race_eus
         let crc = run_cmd(b, cr_args[0..10], &mut out_n)
-        kill_bg(kpid)
         if crc != 0 || !b_has(g_out[0..out_n], b"\"target_id\":\"kudanetes\"") || !b_has(g_out[0..out_n], b"\"succeeded\":true") {
+            kill_bg(kpid)
             return fail("eusocia run --cluster race", g_out[0..out_n])
+        }
+
+        // 13b. Live dynamic scatter (from = plan.stdout) emitted via eusocia emit --target kudanetes
+        var dsc_path_b: [512]u8
+        let dsc_path = join_p(tmp, b"dyn_scatter_k8d.eus", dsc_path_b[0..512])
+        let _ = fs.write_file(dsc_path, b"pipeline \"dynsc\" {\n  exec \"plan\" { argv = [\"printf\", \"[\\\"alpha\\\",\\\"beta\\\"]\"] }\n  scatter(max = 3) {\n    from = plan.stdout\n    exec \"work\" { argv = [\"echo\", \"ITEM_${item}\"] }\n  }\n  exec \"join\" { after work\n argv = [\"echo\", \"JOIN_OK\"] }\n}\n")
+        var dem_args: [4]str
+        dem_args[0] = "emit"; dem_args[1] = "--target"; dem_args[2] = "kudanetes"; dem_args[3] = dsc_path
+        if !must_ok("emit dynamic scatter k8d", b, dem_args[0..4], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        hn = cluster.HttpCall(kaddr, b"POST", b"/api/v1/jobs/submit?async=1", b"k8d-tok", b"application/json", g_out[0..out_n], g_http[0..g_http.len], &mut hst)
+        if hst != 202 {
+            kill_bg(kpid)
+            return fail("k8d dynamic scatter submit expected 202", g_http[0..hn])
+        }
+        var dsc_rid_b: [64]u8
+        let dsc_rid_n = b_copy(dsc_rid_b[0..64], json_str(g_http[0..hn], b"run_id"))
+        var dsc_lp_b: [160]u8
+        var dsc_lpp = b_copy(dsc_lp_b[0..160], b"/api/v1/jobs/logs?run_id=")
+        dsc_lpp = dsc_lpp + b_copy(dsc_lp_b[dsc_lpp..160], dsc_rid_b[0..dsc_rid_n])
+        var dsc_ok = false
+        for _t in 0usize..80 {
+            hn = cluster.HttpCall(kaddr, b"GET", dsc_lp_b[0..dsc_lpp], b"k8d-tok", b"", b"", g_http[0..g_http.len], &mut hst)
+            if hst == 200 && b_has(g_http[0..hn], b"\"status\":\"ok\"") && b_has(g_http[0..hn], b"work__0") && b_has(g_http[0..hn], b"work__1") && b_has(g_http[0..hn], b"ITEM_alpha") && b_has(g_http[0..hn], b"ITEM_beta") && b_has(g_http[0..hn], b"JOIN_OK") {
+                dsc_ok = true
+                break
+            }
+            cluster.WaitPollMs(100u32)
+        }
+        if !dsc_ok {
+            kill_bg(kpid)
+            return fail("k8d dynamic scatter fan-out", g_http[0..hn])
+        }
+
+        // 13c. Live bounded loop(max = 3) { ... } until ... emitted via eusocia emit --target kudanetes
+        var dlp_path_b: [512]u8
+        let dlp_path = join_p(tmp, b"dyn_loop_k8d.eus", dlp_path_b[0..512])
+        let _ = fs.write_file(dlp_path, b"pipeline \"dynlp\" {\n  loop \"l\"(max = 3) {\n    exec \"tick\" { command = \"c=$(cat cnt 2>/dev/null || echo 0); c=$((c+1)); echo $c > cnt; echo READY_$c\" }\n  } until tick.stdout == \"READY_3\"\n}\n")
+        dem_args[3] = dlp_path
+        if !must_ok("emit bounded loop k8d", b, dem_args[0..4], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        hn = cluster.HttpCall(kaddr, b"POST", b"/api/v1/jobs/submit?async=1", b"k8d-tok", b"application/json", g_out[0..out_n], g_http[0..g_http.len], &mut hst)
+        if hst != 202 {
+            kill_bg(kpid)
+            return fail("k8d bounded loop submit expected 202", g_http[0..hn])
+        }
+        var dlp_rid_b: [64]u8
+        let dlp_rid_n = b_copy(dlp_rid_b[0..64], json_str(g_http[0..hn], b"run_id"))
+        var dlp_lp_b: [160]u8
+        var dlp_lpp = b_copy(dlp_lp_b[0..160], b"/api/v1/jobs/logs?run_id=")
+        dlp_lpp = dlp_lpp + b_copy(dlp_lp_b[dlp_lpp..160], dlp_rid_b[0..dlp_rid_n])
+        var dlp_ok = false
+        for _t in 0usize..80 {
+            hn = cluster.HttpCall(kaddr, b"GET", dlp_lp_b[0..dlp_lpp], b"k8d-tok", b"", b"", g_http[0..g_http.len], &mut hst)
+            if hst == 200 && b_has(g_http[0..hn], b"\"status\":\"ok\"") && b_has(g_http[0..hn], b"READY_3") {
+                dlp_ok = true
+                break
+            }
+            cluster.WaitPollMs(100u32)
+        }
+        if !dlp_ok {
+            kill_bg(kpid)
+            return fail("k8d bounded loop convergence", g_http[0..hn])
+        }
+
+        // 13d. Live provenance upload on `eusocia run --cluster` + fetch back from k8d artifact blob + verify-provenance
+        var kprov_run: [12]str
+        kprov_run[0] = "EUSOCIA_PROVENANCE_KEY=ci-secret"
+        kprov_run[1] = b
+        kprov_run[2] = "run"; kprov_run[3] = "--dir"; kprov_run[4] = tmp
+        kprov_run[5] = "--cluster"; kprov_run[6] = kaddr
+        kprov_run[7] = "--cluster-token"; kprov_run[8] = "k8d-tok"
+        kprov_run[9] = "--format"; kprov_run[10] = "json"
+        kprov_run[11] = "examples/pipeline.eus"
+        if !must_ok("run --cluster signed provenance", "/usr/bin/env", kprov_run[0..12], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        var kp_rid_b: [128]u8
+        let kp_rid_n = b_copy(kp_rid_b[0..128], json_str(g_out[0..out_n], b"run_id"))
+        if kp_rid_n == 0 {
+            kill_bg(kpid)
+            return fail("cluster provenance run_id missing", g_out[0..out_n])
+        }
+        var kp_url_b: [256]u8
+        var kpup = b_copy(kp_url_b[0..256], b"/api/v1/artifacts/blob?key=provenance/")
+        kpup = kpup + b_copy(kp_url_b[kpup..256], kp_rid_b[0..kp_rid_n])
+        kpup = kpup + b_copy(kp_url_b[kpup..256], b".json")
+        hn = cluster.HttpCall(kaddr, b"GET", kp_url_b[0..kpup], b"k8d-tok", b"", b"", g_http[0..g_http.len], &mut hst)
+        kill_bg(kpid)
+        if hst != 200 || hn == 0 {
+            return fail("k8d provenance artifact blob fetch", g_http[0..hn])
+        }
+        var kp_file_b: [512]u8
+        let kp_file = join_p(tmp, b"k8d_provenance.json", kp_file_b[0..512])
+        let _ = fs.write_file(kp_file, g_http[0..hn])
+        var kp_ver: [4]str
+        kp_ver[0] = "EUSOCIA_PROVENANCE_KEY=ci-secret"
+        kp_ver[1] = b; kp_ver[2] = "verify-provenance"; kp_ver[3] = kp_file
+        if !must_ok("verify-provenance k8d blob ok", "/usr/bin/env", kp_ver[0..4], &mut out_n) { return 1 }
+        kp_ver[0] = "EUSOCIA_PROVENANCE_KEY=wrong-key"
+        if run_cmd("/usr/bin/env", kp_ver[0..4], &mut out_n) != 1 {
+            return fail("verify-provenance k8d blob should fail with wrong key", g_out[0..out_n])
         }
     }
 
