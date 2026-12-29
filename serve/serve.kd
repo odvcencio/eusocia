@@ -1,12 +1,19 @@
-// Pure-Kuda webhook daemon with constant-time HMAC-SHA256 verification.
+// Pure-Kuda webhook daemon with constant-time HMAC-SHA256 verification
+// and live workflow triggering via engine.ExecutePlan.
 pkg serve
 
 import (
+    eusocia.engine
+    eusocia.ir
+    eusocia.journal
     std.crypto
     std.http
 )
 
 var g_req: [65536]u8
+var g_resp: [8192]u8
+var g_srv_state: journal.RunState
+var g_srv_out: [65536]u8
 
 func hex_decode_byte(hi: u8, lo: u8) -> i32 {
     var a = -1i32
@@ -40,7 +47,14 @@ func VerifyWebhookHMAC(secret: []u8, body: []u8, sig_hex: []u8) -> bool {
     return crypto.ConstTimeEq(dig.bytes[0..32], provided[0..32])
 }
 
-func Serve(listen_addr: str, secret: str) -> i32 uses /net:rw, /io/stdout:wo, /io/stderr:wo {
+func copy_s(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func Serve(listen_addr: str, secret: str, p: &ir.Program, source_path: str, runs_dir: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
         eprintln("eusocia serve: bind failed on {}", listen_addr)
@@ -70,7 +84,23 @@ func Serve(listen_addr: str, secret: str) -> i32 uses /net:rw, /io/stdout:wo, /i
                     continue
                 }
             }
-            let _ = http.SendJSON(conn, 202, b"", b"{\"accepted\":true}")
+            if source_path.len > 0 && p.NodeCount > 0 {
+                var rid_b: [64]u8
+                let rid_n = journal.NewRunID(rid_b[0..64])
+                var hbuf: [64]u8
+                let hlen = ir.SemanticHash(p, hbuf[0..64])
+                journal.InitState(&mut g_srv_state, rid_b[0..rid_n], ir.GetBytes(p, p.Metadata.Name), source_path.as_bytes(), hbuf[0..hlen])
+                var opts = engine.RunOptions.{ RunsDir: runs_dir, WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: false }
+                let _ = engine.ExecutePlan(p, &mut g_srv_state, &opts, g_srv_out[0..g_srv_out.len])
+                var rp = copy_s(g_resp[0..8192], b"{\"accepted\":true,\"run_id\":\"")
+                rp = rp + copy_s(g_resp[rp..8192], g_srv_state.RunID[0..g_srv_state.RunIDLen])
+                rp = rp + copy_s(g_resp[rp..8192], b"\",\"status\":\"")
+                rp = rp + copy_s(g_resp[rp..8192], g_srv_state.Status[0..g_srv_state.StatusLen])
+                rp = rp + copy_s(g_resp[rp..8192], b"\"}")
+                let _ = http.SendJSON(conn, 202, b"", g_resp[0..rp])
+            } else {
+                let _ = http.SendJSON(conn, 202, b"", b"{\"accepted\":true}")
+            }
         } else {
             let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
         }

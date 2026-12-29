@@ -1,6 +1,6 @@
-// Full CLI command implementations: run, resume, runs, status, approve, signal,
-// pause, stop/cancel, recover, backfill, adapters, cache, history, sunset, ui,
-// serve, cluster, init, guide, cron.
+// Full CLI command implementations: run, resume, runs, status (--events/--follow/OSC 7501),
+// approve, signal, pause, stop/cancel, recover, backfill, cron, adapters (pin/verify/list/doctor),
+// cache, history (list/search/recall/compact/compare), sunset, ui, serve, cluster, init, guide.
 pkg main
 
 import (
@@ -8,6 +8,7 @@ import (
     eusocia.cache
     eusocia.cluster
     eusocia.diag
+    eusocia.dialect
     eusocia.engine
     eusocia.history
     eusocia.ir
@@ -17,39 +18,40 @@ import (
     eusocia.target
     eusocia.ui
     std.json
+    std.text
 )
 
 var g_run_state: journal.RunState
 var g_lockfile: adapter.Lockfile
 var g_run_out: [262144]u8
+var g_ops_tmp: [65536]u8
 
-func default_runs_dir(dir: str, override: str, mut buf: []mut u8) -> str {
-    if override.len > 0 { return override }
+func join_sub(dir: str, suf: []u8, mut buf: []mut u8) -> str {
     var pos = 0usize
     let db = dir.as_bytes()
     for i in 0usize..db.len { if pos < buf.len { buf[pos] = db[i]; pos = pos + 1 } }
     if pos > 0 && buf[pos - 1] != 47u8 && pos < buf.len { buf[pos] = 47u8; pos = pos + 1 }
-    let suf = b".eusocia/runs"
     for i in 0usize..suf.len { if pos < buf.len { buf[pos] = suf[i]; pos = pos + 1 } }
     return str.from_bytes(buf[0..pos])
+}
+
+func default_runs_dir(dir: str, override: str, mut buf: []mut u8) -> str {
+    if override.len > 0 { return override }
+    return join_sub(dir, b".eusocia/runs", buf)
 }
 
 func default_history_dir(dir: str, override: str, mut buf: []mut u8) -> str {
     if override.len > 0 { return override }
-    var pos = 0usize
-    let db = dir.as_bytes()
-    for i in 0usize..db.len { if pos < buf.len { buf[pos] = db[i]; pos = pos + 1 } }
-    if pos > 0 && buf[pos - 1] != 47u8 && pos < buf.len { buf[pos] = 47u8; pos = pos + 1 }
-    let suf = b".eusocia/history"
-    for i in 0usize..suf.len { if pos < buf.len { buf[pos] = suf[i]; pos = pos + 1 } }
-    return str.from_bytes(buf[0..pos])
+    return join_sub(dir, b".eusocia/history", buf)
+}
+
+func default_cluster_dir(dir: str, mut buf: []mut u8) -> str {
+    return join_sub(dir, b".eusocia/cluster", buf)
 }
 
 func cmd_init(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var path = "pipeline.eus"
-    if start_i < argc {
-        path = os.argv(start_i)
-    }
+    if start_i < argc { path = os.argv(start_i) }
     if fs.exists(path) {
         eprintln("eusocia init: {} already exists", path)
         return 1
@@ -66,13 +68,12 @@ func cmd_init(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
 
 func cmd_guide(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     var topic = "recovery"
-    if start_i < argc {
-        topic = os.argv(start_i)
-    }
+    if start_i < argc { topic = os.argv(start_i) }
     if topic == "recovery" {
         println("Eusocia Durable Recovery Guide (v{})", VERSION)
         println("  eusocia runs                 # list persisted runs")
-        println("  eusocia status <run-id>      # inspect state, waits, and approvals")
+        println("  eusocia recover [--resume]   # detect & resume interrupted runs")
+        println("  eusocia status [--events] ID # inspect state, waits, and journal events")
         println("  eusocia approve <run-id>     # decide a pending approval")
         println("  eusocia signal <run-id> NAME # deliver a named signal")
         println("  eusocia resume <run-id>      # resume without repeating finished steps")
@@ -81,6 +82,7 @@ func cmd_guide(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/stder
     }
     if topic == "adapters" {
         println("Eusocia Adapters Guide (v{})", VERSION)
+        println("  eusocia adapters pin --dialect D --command CMD [--schema PATH]")
         println("  eusocia adapters verify eusocia.adapters.lock")
         println("  eusocia adapters list eusocia.adapters.lock")
         println("  eusocia adapters doctor eusocia.adapters.lock")
@@ -90,16 +92,19 @@ func cmd_guide(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/stder
     return 2
 }
 
-func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var path = ""
     var dir = "."
     var runs_override = ""
     var hist_override = ""
+    var lock_override = ""
     var format = "text"
     var allow_sunset = false
     var opts = engine.RunOptions.{ RunsDir: "", WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: false }
     var flags = true
+    dialect.Reset(&mut g_dialects)
+    engine.ClearActiveLockfile()
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" { flags = false }
@@ -119,7 +124,17 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock
             if i >= argc { return 2 }
             hist_override = os.argv(i) }
         else if flags && str.starts_with(arg, "--history-dir=") { hist_override = str.slice(arg, 14, arg.len) }
-        else if flags && arg == "--format" {
+        else if flags && arg == "--lockfile" {
+            i = i + 1
+            if i >= argc { return 2 }
+            lock_override = os.argv(i) }
+        else if flags && str.starts_with(arg, "--lockfile=") { lock_override = str.slice(arg, 11, arg.len) }
+        else if flags && (arg == "--adapter-schema" || arg == "--adapter_schema") {
+            i = i + 1
+            if i < argc { load_schema_file(os.argv(i)) }
+        } else if flags && str.starts_with(arg, "--adapter-schema=") {
+            load_schema_file(str.slice(arg, 17, arg.len))
+        } else if flags && arg == "--format" {
             i = i + 1
             if i >= argc { return 2 }
             format = os.argv(i) }
@@ -144,7 +159,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock
             }
         } else if flags && (arg == "--no-cache" || arg == "--refresh-cache" || arg == "--remote-cache-readonly") {
             let _ = arg
-        } else if flags && (arg == "--cache-dir" || arg == "--remote-cache" || arg == "--lockfile" || arg == "--pipeline" || arg == "--max-parallel" || arg == "--backend" || arg == "--adapter-schema" || arg == "--target-node" || arg == "--from-node") {
+        } else if flags && (arg == "--cache-dir" || arg == "--remote-cache" || arg == "--pipeline" || arg == "--max-parallel" || arg == "--backend" || arg == "--target-node" || arg == "--from-node") {
             i = i + 1
         } else if flags && str.starts_with(arg, "-") {
             let _ = arg
@@ -156,6 +171,12 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock
     if path.len == 0 {
         eprintln("usage: eusocia run [--format text|json] <file.eus>")
         return 2
+    }
+    var lpath_buf: [512]u8
+    let lpath = discover_lockfile_for(path, lock_override, lpath_buf[0..512])
+    if lpath.len > 0 {
+        load_adapter_schemas_from_lock(lpath)
+        engine.SetActiveLockfile(&g_lockfile)
     }
     let crc = compile_file_with_target(path, target.TargetLocal, allow_sunset)
     if crc != 0 {
@@ -204,18 +225,21 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock
             }
         }
     }
-    if rc == 2 { return 0 } // waiting is a clean durable pause
+    if rc == 2 { return 0 }
     return rc
 }
 
-func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var runs_override = ""
+    var lock_override = ""
     var format = "text"
     var run_id = ""
     var file_arg = ""
     var flags = true
+    dialect.Reset(&mut g_dialects)
+    engine.ClearActiveLockfile()
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--dir" {
@@ -228,6 +252,10 @@ func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /cl
             if i >= argc { return 2 }
             runs_override = os.argv(i) }
         else if flags && str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if flags && arg == "--lockfile" {
+            i = i + 1
+            if i >= argc { return 2 }
+            lock_override = os.argv(i) }
         else if flags && arg == "--format" {
             i = i + 1
             if i >= argc { return 2 }
@@ -252,6 +280,12 @@ func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /cl
     if src_path.len == 0 {
         src_path = str.from_bytes(g_run_state.SourcePath[0..g_run_state.SourcePathLen])
     }
+    var lpath_buf: [512]u8
+    let lpath = discover_lockfile_for(src_path, lock_override, lpath_buf[0..512])
+    if lpath.len > 0 {
+        load_adapter_schemas_from_lock(lpath)
+        engine.SetActiveLockfile(&g_lockfile)
+    }
     if compile_file_with_target(src_path, target.TargetLocal, true) != 0 {
         let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
         if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
@@ -275,6 +309,7 @@ func cmd_status(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, 
     var runs_override = ""
     var format = "text"
     var run_id = ""
+    var show_events = false
     while i < argc {
         let arg = os.argv(i)
         if arg == "--dir" {
@@ -292,29 +327,56 @@ func cmd_status(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, 
             if i >= argc { return 2 }
             format = os.argv(i) }
         else if str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if arg == "--events" { show_events = true }
+        else if arg == "--follow" { show_events = true }
         else if str.starts_with(arg, "-") { let _ = arg }
         else { run_id = arg }
         i = i + 1
     }
     if run_id.len == 0 {
-        eprintln("usage: eusocia status [--format text|json|osc] <run-id>")
+        eprintln("usage: eusocia status [--events] [--format text|json|osc] <run-id>")
         return 2
     }
     var rdbuf: [512]u8
     let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    if show_events {
+        var rdir_buf: [512]u8
+        let rdir = join_sub(runs_dir, run_id.as_bytes(), rdir_buf[0..512])
+        var jpath_buf: [600]u8
+        let jpath = join_sub(rdir, b"journal.jsonl", jpath_buf[0..600])
+        let n = read_file_into(jpath, g_ops_tmp[0..g_ops_tmp.len])
+        if n > 0 { print("{}", str.from_bytes(g_ops_tmp[0..n as usize])) }
+        return 0
+    }
     if !journal.LoadState(runs_dir, run_id, &mut g_run_state) {
         eprintln("eusocia status: run {} not found", run_id)
         return 1
     }
+    let st_str = str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen])
     if format == "json" {
         let n = journal.WriteStateJSON(&g_run_state, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..n]))
     } else if format == "osc" {
-        println("state={} run={}", str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]), run_id)
+        // OSC 7501 status sequence + plain summary.
+        var osc: [256]u8
+        var op = 0usize
+        osc[op] = 27u8; op = op + 1
+        osc[op] = 93u8; op = op + 1
+        let mid = b"7501;state="
+        for k in 0usize..mid.len { osc[op] = mid[k]; op = op + 1 }
+        let sb = st_str.as_bytes()
+        for k in 0usize..sb.len { if op < 240 { osc[op] = sb[k]; op = op + 1 } }
+        let mid2 = b";run="
+        for k in 0usize..mid2.len { osc[op] = mid2[k]; op = op + 1 }
+        let rb = run_id.as_bytes()
+        for k in 0usize..rb.len { if op < 250 { osc[op] = rb[k]; op = op + 1 } }
+        osc[op] = 7u8; op = op + 1
+        print("{}", str.from_bytes(osc[0..op]))
+        println("state={} run={}", st_str, run_id)
     } else {
         println("run:      {}", run_id)
         println("pipeline: {}", str.from_bytes(g_run_state.PipelineID[0..g_run_state.PipelineIDLen]))
-        println("status:   {}", str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]))
+        println("status:   {}", st_str)
         if g_run_state.WaitingNodeLen > 0 {
             println("waiting:  {} ({})", str.from_bytes(g_run_state.WaitingNode[0..g_run_state.WaitingNodeLen]), str.from_bytes(g_run_state.WaitKind[0..g_run_state.WaitKindLen]))
         }
@@ -326,17 +388,11 @@ func print_dirents(raw: []u8) uses /io/stdout:wo {
     var off = 0usize
     while off + 19 <= raw.len {
         let reclen = (raw[off + 16] as usize) | ((raw[off + 17] as usize) << 8)
-        if reclen < 19 || off + reclen > raw.len {
-            break
-        }
+        if reclen < 19 || off + reclen > raw.len { break }
         var end = off + 19
-        while end < off + reclen && raw[end] != 0u8 {
-            end = end + 1
-        }
+        while end < off + reclen && raw[end] != 0u8 { end = end + 1 }
         let name = str.from_bytes(raw[off + 19..end])
-        if name.len > 0 && name != "." && name != ".." {
-            println("{}", name)
-        }
+        if name.len > 0 && name != "." && name != ".." { println("{}", name) }
         off = off + reclen
     }
 }
@@ -363,10 +419,328 @@ func cmd_runs(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo {
     let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
     var lbuf: [65536]u8
     let n = fs.list(runs_dir, lbuf[0..65536]) ?? 0usize
-    if n > 0 {
-        print_dirents(lbuf[0..n])
-    }
+    if n > 0 { print_dirents(lbuf[0..n]) }
     return 0
+}
+
+func cmd_recover(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    var format = "text"
+    var do_resume = false
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if arg == "--format" {
+            i = i + 1
+            if i >= argc { return 2 }
+            format = os.argv(i) }
+        else if str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if arg == "--resume" { do_resume = true }
+        i = i + 1
+    }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    var lbuf: [65536]u8
+    let n = fs.list(runs_dir, lbuf[0..65536]) ?? 0usize
+    var w = json.JsonInit(g_out.len)
+    json.ArrBegin(&mut w, g_out[0..g_out.len])
+    var off = 0usize
+    while off + 19 <= n {
+        let reclen = (lbuf[off + 16] as usize) | ((lbuf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > n { break }
+        var end = off + 19
+        while end < off + reclen && lbuf[end] != 0u8 { end = end + 1 }
+        let name = str.from_bytes(lbuf[off + 19..end])
+        off = off + reclen
+        if name.len == 0 || name == "." || name == ".." { continue }
+        if !journal.LoadState(runs_dir, name, &mut g_run_state) { continue }
+        var st_str = str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen])
+        let is_stale_running = st_str == "running" && !journal.IsClaimLive(runs_dir, name)
+        if is_stale_running {
+            journal.ReleaseClaim(runs_dir, name)
+            let ib = b"interrupted"
+            for k in 0usize..ib.len { g_run_state.Status[k] = ib[k] }
+            g_run_state.StatusLen = ib.len
+            let _ = journal.SaveStateAtomic(runs_dir, &g_run_state)
+            st_str = "interrupted"
+        }
+        if do_resume && (st_str == "interrupted" || st_str == "waiting") {
+            let src_path = str.from_bytes(g_run_state.SourcePath[0..g_run_state.SourcePathLen])
+            if src_path.len > 0 && compile_file_with_target(src_path, target.TargetLocal, true) == 0 {
+                var opts = engine.RunOptions.{ RunsDir: runs_dir, WorkDir: dir, MaxParallel: 0, ParamCount: 0, ResumeExisting: true }
+                let _ = engine.ExecutePlan(&g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
+                st_str = str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen])
+            }
+        }
+        if format == "json" {
+            json.ObjBegin(&mut w, g_out[0..g_out.len])
+            json.Key(&mut w, g_out[0..g_out.len], b"run_id")
+            json.StrVal(&mut w, g_out[0..g_out.len], name.as_bytes())
+            json.Key(&mut w, g_out[0..g_out.len], b"status")
+            json.StrVal(&mut w, g_out[0..g_out.len], st_str.as_bytes())
+            json.ObjEnd(&mut w, g_out[0..g_out.len])
+        } else {
+            println("{}\t{}", name, st_str)
+        }
+    }
+    json.ArrEnd(&mut w, g_out[0..g_out.len])
+    if format == "json" { println("{}", str.from_bytes(g_out[0..w.pos])) }
+    return 0
+}
+
+func cmd_backfill(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var runs_override = ""
+    var param_key = "day"
+    var values_csv = ""
+    var range_str = ""
+    var step_val = 1i64
+    var dry_run = false
+    var cont_err = false
+    var format = "text"
+    var path = ""
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if arg == "--param" || arg == "--partition" {
+            i = i + 1
+            if i >= argc { return 2 }
+            param_key = os.argv(i) }
+        else if arg == "--values" {
+            i = i + 1
+            if i >= argc { return 2 }
+            values_csv = os.argv(i) }
+        else if arg == "--range" {
+            i = i + 1
+            if i >= argc { return 2 }
+            range_str = os.argv(i) }
+        else if arg == "--step" {
+            i = i + 1
+            if i >= argc { return 2 }
+            step_val = text.ParseInt(os.argv(i).as_bytes()) ?? 1i64
+            if step_val <= 0 { step_val = 1 }
+        }
+        else if arg == "--dry-run" { dry_run = true }
+        else if arg == "--continue-on-error" { cont_err = true }
+        else if arg == "--format" {
+            i = i + 1
+            if i >= argc { return 2 }
+            format = os.argv(i) }
+        else if str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if str.starts_with(arg, "-") { let _ = arg }
+        else { path = arg }
+        i = i + 1
+    }
+    if path.len == 0 || (values_csv.len == 0 && range_str.len == 0) {
+        eprintln("usage: eusocia backfill --param KEY (--values A,B | --range START..END [--step N]) [--dry-run] <file.eus>")
+        return 2
+    }
+    var pvals: [64][64]u8
+    var pval_lens: [64]usize
+    var pcnt = 0usize
+    if values_csv.len > 0 {
+        let vb = values_csv.as_bytes()
+        var s = 0usize
+        while s < vb.len && pcnt < 64 {
+            var e = s
+            while e < vb.len && vb[e] != 44u8 { e = e + 1 }
+            if e > s {
+                var n = e - s
+                if n > 64 { n = 64 }
+                for k in 0usize..n { pvals[pcnt][k] = vb[s + k] }
+                pval_lens[pcnt] = n
+                pcnt = pcnt + 1
+            }
+            s = e + 1
+        }
+    } else {
+        let dots = str.index_of(range_str, "..")
+        if dots < 0 {
+            eprintln("eusocia backfill: invalid --range {}", range_str)
+            return 2
+        }
+        let a_s = str.slice(range_str, 0, dots as usize)
+        let b_s = str.slice(range_str, (dots + 2) as usize, range_str.len)
+        let start_n = text.ParseInt(a_s.as_bytes()) ?? 0i64
+        let end_n = text.ParseInt(b_s.as_bytes()) ?? 0i64
+        var cur = start_n
+        while cur <= end_n && pcnt < 64 {
+            var nb: [32]u8
+            let fb = text.FormatI64(cur, nb[0..32]) ?? b"0"
+            for k in 0usize..fb.len { pvals[pcnt][k] = fb[k] }
+            pval_lens[pcnt] = fb.len
+            pcnt = pcnt + 1
+            cur = cur + step_val
+        }
+    }
+
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    var w = json.JsonInit(g_out.len)
+    json.ArrBegin(&mut w, g_out[0..g_out.len])
+    var any_fail = false
+    if !dry_run {
+        if compile_file_with_target(path, target.TargetLocal, true) != 0 {
+            let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+            if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+            return 1
+        }
+    }
+    var hbuf: [64]u8
+    let hlen = ir.SemanticHash(&g_ir, hbuf[0..64])
+    for idx in 0usize..pcnt {
+        let pv = str.from_bytes(pvals[idx][0..pval_lens[idx]])
+        if dry_run {
+            if format == "json" {
+                json.ObjBegin(&mut w, g_out[0..g_out.len])
+                json.Key(&mut w, g_out[0..g_out.len], b"param")
+                json.StrVal(&mut w, g_out[0..g_out.len], param_key.as_bytes())
+                json.Key(&mut w, g_out[0..g_out.len], b"value")
+                json.StrVal(&mut w, g_out[0..g_out.len], pv.as_bytes())
+                json.Key(&mut w, g_out[0..g_out.len], b"dry_run")
+                json.BoolVal(&mut w, g_out[0..g_out.len], true)
+                json.ObjEnd(&mut w, g_out[0..g_out.len])
+            } else {
+                println("plan\t{}={}", param_key, pv)
+            }
+            continue
+        }
+        var rid_buf: [64]u8
+        let rid_len = journal.NewRunID(rid_buf[0..64])
+        journal.InitState(&mut g_run_state, rid_buf[0..rid_len], ir.GetBytes(&g_ir, g_ir.Metadata.Name), path.as_bytes(), hbuf[0..hlen])
+        var opts = engine.RunOptions.{ RunsDir: runs_dir, WorkDir: dir, MaxParallel: 0, ParamCount: 1, ResumeExisting: false }
+        opts.ParamKeys[0] = param_key
+        opts.ParamVals[0] = pv
+        let rc = engine.ExecutePlan(&g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
+        if rc != 0 { any_fail = true }
+        let st_b = g_run_state.Status[0..g_run_state.StatusLen]
+        if format == "json" {
+            json.ObjBegin(&mut w, g_out[0..g_out.len])
+            json.Key(&mut w, g_out[0..g_out.len], b"value")
+            json.StrVal(&mut w, g_out[0..g_out.len], pv.as_bytes())
+            json.Key(&mut w, g_out[0..g_out.len], b"run_id")
+            json.StrVal(&mut w, g_out[0..g_out.len], g_run_state.RunID[0..g_run_state.RunIDLen])
+            json.Key(&mut w, g_out[0..g_out.len], b"status")
+            json.StrVal(&mut w, g_out[0..g_out.len], st_b)
+            json.ObjEnd(&mut w, g_out[0..g_out.len])
+        } else {
+            println("{}={}\t{}\t{}", param_key, pv, str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]), str.from_bytes(st_b))
+        }
+        if rc != 0 && !cont_err { break }
+    }
+    json.ArrEnd(&mut w, g_out[0..g_out.len])
+    if format == "json" { println("{}", str.from_bytes(g_out[0..w.pos])) }
+    if any_fail { return 1 }
+    return 0
+}
+
+func cmd_cron(start_i: usize, argc: usize) -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cron install|status|remove [--unit-dir DIR] [--every DUR] [--name NAME] [file.eus]")
+        return 2
+    }
+    let sub = os.argv(start_i)
+    var unit_dir = ""
+    var every = "1h"
+    var name = "eusocia-job"
+    var path = ""
+    var i = start_i + 1
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--unit-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            unit_dir = os.argv(i) }
+        else if arg == "--every" {
+            i = i + 1
+            if i >= argc { return 2 }
+            every = os.argv(i) }
+        else if arg == "--name" {
+            i = i + 1
+            if i >= argc { return 2 }
+            name = os.argv(i) }
+        else if str.starts_with(arg, "-") { let _ = arg }
+        else { path = arg }
+        i = i + 1
+    }
+    var home_buf: [512]u8
+    if unit_dir.len == 0 {
+        let home = os.env("HOME") ?? "."
+        unit_dir = join_sub(home, b".config/systemd/user", home_buf[0..512])
+    }
+    var svc_name: [160]u8
+    var sn = 0usize
+    let nb = name.as_bytes()
+    for k in 0usize..nb.len { svc_name[sn] = nb[k]; sn = sn + 1 }
+    let svc_ext = b".service"
+    for k in 0usize..svc_ext.len { svc_name[sn] = svc_ext[k]; sn = sn + 1 }
+    var tmr_name: [160]u8
+    var tn = 0usize
+    for k in 0usize..nb.len { tmr_name[tn] = nb[k]; tn = tn + 1 }
+    let tmr_ext = b".timer"
+    for k in 0usize..tmr_ext.len { tmr_name[tn] = tmr_ext[k]; tn = tn + 1 }
+    var sp_buf: [600]u8
+    var tp_buf: [600]u8
+    let svc_path = join_sub(unit_dir, svc_name[0..sn], sp_buf[0..600])
+    let tmr_path = join_sub(unit_dir, tmr_name[0..tn], tp_buf[0..600])
+
+    if sub == "install" {
+        if path.len == 0 { eprintln("eusocia cron install: missing <file.eus>"); return 2 }
+        let _ = fs.mkdir_all(unit_dir)
+        let svc_hdr = b"[Unit]\nDescription=Eusocia scheduled workflow\n\n[Service]\nType=oneshot\nExecStart=eusocia run "
+        var sp = 0usize
+        for k in 0usize..svc_hdr.len { g_ops_tmp[sp] = svc_hdr[k]; sp = sp + 1 }
+        let pb = path.as_bytes()
+        for k in 0usize..pb.len { g_ops_tmp[sp] = pb[k]; sp = sp + 1 }
+        let svc_tail = b"\n\n[Install]\nWantedBy=default.target\n"
+        for k in 0usize..svc_tail.len { g_ops_tmp[sp] = svc_tail[k]; sp = sp + 1 }
+        let _ = fs.write_file(svc_path, g_ops_tmp[0..sp])
+
+        let tmr_hdr = b"[Unit]\nDescription=Eusocia workflow timer\n\n[Timer]\nOnUnitActiveSec="
+        var tp = 0usize
+        for k in 0usize..tmr_hdr.len { g_ops_tmp[tp] = tmr_hdr[k]; tp = tp + 1 }
+        let eb = every.as_bytes()
+        for k in 0usize..eb.len { g_ops_tmp[tp] = eb[k]; tp = tp + 1 }
+        let tmr_tail = b"\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+        for k in 0usize..tmr_tail.len { g_ops_tmp[tp] = tmr_tail[k]; tp = tp + 1 }
+        let _ = fs.write_file(tmr_path, g_ops_tmp[0..tp])
+        println("installed {} and {}", svc_path, tmr_path)
+        return 0
+    }
+    if sub == "status" {
+        var lbuf: [65536]u8
+        let n = fs.list(unit_dir, lbuf[0..65536]) ?? 0usize
+        if n > 0 { print_dirents(lbuf[0..n]) }
+        return 0
+    }
+    if sub == "remove" {
+        fs.unlink(svc_path)
+        fs.unlink(tmr_path)
+        println("removed {} and {}", svc_path, tmr_path)
+        return 0
+    }
+    eprintln("eusocia cron: unknown subcommand {}", sub)
+    return 2
 }
 
 func cmd_approve(start_i: usize, argc: usize) -> i32 uses /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
@@ -512,10 +886,7 @@ func cmd_pause_or_stop(start_i: usize, argc: usize, is_stop: bool) -> i32 uses /
         else { run_id = arg }
         i = i + 1
     }
-    if run_id.len == 0 {
-        eprintln("eusocia: missing run-id")
-        return 2
-    }
+    if run_id.len == 0 { eprintln("eusocia: missing run-id"); return 2 }
     var rdbuf: [512]u8
     let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
     if !journal.LoadState(runs_dir, run_id, &mut g_run_state) {
@@ -537,21 +908,67 @@ func cmd_pause_or_stop(start_i: usize, argc: usize, is_stop: bool) -> i32 uses /
     return 0
 }
 
-func cmd_adapters(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_adapters(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if start_i >= argc {
-        eprintln("usage: eusocia adapters verify|list|doctor <eusocia.adapters.lock>")
+        eprintln("usage: eusocia adapters pin|verify|list|doctor ...")
         return 2
     }
     let sub = os.argv(start_i)
+    if sub == "pin" {
+        var dial = ""
+        var name = ""
+        var cmd_path = ""
+        var schema_path = ""
+        var lock_path = "eusocia.adapters.lock"
+        var i = start_i + 1
+        while i < argc {
+            let arg = os.argv(i)
+            if arg == "--dialect" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dial = os.argv(i) }
+            else if arg == "--name" {
+            i = i + 1
+            if i >= argc { return 2 }
+            name = os.argv(i) }
+            else if arg == "--command" {
+            i = i + 1
+            if i >= argc { return 2 }
+            cmd_path = os.argv(i) }
+            else if arg == "--schema" {
+            i = i + 1
+            if i >= argc { return 2 }
+            schema_path = os.argv(i) }
+            else if arg == "--lockfile" || arg == "--out" {
+            i = i + 1
+            if i >= argc { return 2 }
+            lock_path = os.argv(i) }
+            i = i + 1
+        }
+        if dial.len == 0 || cmd_path.len == 0 {
+            eprintln("usage: eusocia adapters pin --dialect D --command CMD [--name N] [--schema PATH] [--out FILE]")
+            return 2
+        }
+        if fs.exists(lock_path) {
+            let en = read_file_into(lock_path, g_src[0..MAX_SOURCE])
+            if en > 0 { let _ = adapter.ParseLockfile(g_src[0..en as usize], &mut g_lockfile) }
+            else { adapter.Reset(&mut g_lockfile) }
+        } else {
+            adapter.Reset(&mut g_lockfile)
+        }
+        if !adapter.PinEntry(&mut g_lockfile, dial, name, cmd_path, schema_path) {
+            eprintln("eusocia adapters pin: failed to hash {}", cmd_path)
+            return 1
+        }
+        let wn = adapter.WriteLockfileJSON(&g_lockfile, g_out[0..g_out.len])
+        let _ = fs.write_file(lock_path, g_out[0..wn])
+        println("pinned {} ({}) -> {}", dial, cmd_path, lock_path)
+        return 0
+    }
     var lock_path = "eusocia.adapters.lock"
-    if start_i + 1 < argc {
-        lock_path = os.argv(start_i + 1)
-    }
+    if start_i + 1 < argc { lock_path = os.argv(start_i + 1) }
     let n = read_file_into(lock_path, g_src[0..MAX_SOURCE])
-    if n < 0 {
-        eprintln("eusocia adapters: cannot read {}", lock_path)
-        return 1
-    }
+    if n < 0 { eprintln("eusocia adapters: cannot read {}", lock_path); return 1 }
     if !adapter.ParseLockfile(g_src[0..n as usize], &mut g_lockfile) {
         eprintln("eusocia adapters: invalid lockfile {}", lock_path)
         return 1
@@ -567,13 +984,8 @@ func cmd_adapters(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo
         var ok_all = true
         for i in 0usize..g_lockfile.Count {
             let ok = adapter.VerifyEntry(&g_lockfile, i)
-            let name = str.from_bytes(adapter.GetBytes(&g_lockfile, g_lockfile.Entries[i].Name))
-            if ok {
-                println("ok   {}", name)
-            } else {
-                println("FAIL {}", name)
-                ok_all = false
-            }
+            let nm = str.from_bytes(adapter.GetBytes(&g_lockfile, g_lockfile.Entries[i].Name))
+            if ok { println("ok   {}", nm) } else { println("FAIL {}", nm); ok_all = false }
         }
         if ok_all { return 0 }
         return 1
@@ -605,9 +1017,7 @@ func cmd_cache(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /io/std
         else if arg == "--read-only" { ro = true }
         i = i + 1
     }
-    if sub == "serve" {
-        return cache.Serve(dir, listen, ro)
-    }
+    if sub == "serve" { return cache.Serve(dir, listen, ro) }
     if sub == "gc" {
         let _ = fs.mkdir_all(dir)
         println("cache gc complete: {}", dir)
@@ -619,36 +1029,66 @@ func cmd_cache(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /io/std
 
 func cmd_history(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
+    var sub = "list"
+    if i < argc && !str.starts_with(os.argv(i), "-") {
+        sub = os.argv(i)
+        i = i + 1
+    }
     var dir = ".eusocia/history"
-    var backend = "deltadb"
+    var format = "text"
+    var keep = 10usize
+    var arg1 = ""
+    var arg2 = ""
     while i < argc {
         let arg = os.argv(i)
         if arg == "--dir" {
             i = i + 1
             if i >= argc { return 2 }
             dir = os.argv(i) }
-        else if arg == "--backend" {
+        else if arg == "--backend" { i = i + 1; if i >= argc { return 2 } }
+        else if arg == "--format" {
             i = i + 1
             if i >= argc { return 2 }
-            backend = os.argv(i) }
+            format = os.argv(i) }
+        else if str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if arg == "--keep" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let kv = text.ParseInt(os.argv(i).as_bytes()) ?? 10i64
+            if kv >= 0 { keep = kv as usize }
+        }
+        else if str.starts_with(arg, "-") { let _ = arg }
+        else if arg1.len == 0 { arg1 = arg }
+        else { arg2 = arg }
         i = i + 1
     }
-    if backend == "corkscrew" { backend = "deltadb" }
-    if backend == "deltadb" {
-        let tbl = history.InitDeltaDBTables()
-        println("history backend=deltadb tables_ready={}", tbl >= 0)
+    if sub == "compact" {
+        let c = history.Compact(dir, keep)
+        println("compacted {} runs into rollups (keep={})", c, keep)
+        return 0
     }
+    if sub == "search" || sub == "recall" {
+        let n = history.SearchJSON(dir, arg1.as_bytes(), g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    if sub == "compare" {
+        let n = history.CompareJSON(dir, arg1.as_bytes(), arg2.as_bytes(), g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    if format == "json" {
+        let n = history.ListJSON(dir, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    let jn = history.ListJSON(dir, g_out[0..g_out.len])
+    println("history backend=deltadb bytes={}", jn)
     var rdir: [512]u8
-    var p = 0usize
-    let db = dir.as_bytes()
-    for k in 0usize..db.len { rdir[p] = db[k]; p = p + 1 }
-    let suf = b"/runs"
-    for k in 0usize..suf.len { rdir[p] = suf[k]; p = p + 1 }
+    let runs_sub = join_sub(dir, b"runs", rdir[0..512])
     var lbuf: [65536]u8
-    let n = fs.list(str.from_bytes(rdir[0..p]), lbuf[0..65536]) ?? 0usize
-    if n > 0 {
-        print_dirents(lbuf[0..n])
-    }
+    let ln = fs.list(runs_sub, lbuf[0..65536]) ?? 0usize
+    if ln > 0 { print_dirents(lbuf[0..ln]) }
     return 0
 }
 
@@ -687,9 +1127,11 @@ func cmd_sunset(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, 
     return 0
 }
 
-func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var port = "7891"
+    var dir = "."
+    var runs_override = ""
     var redact = false
     var path = ""
     while i < argc {
@@ -698,29 +1140,39 @@ func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:ro, /rand:ro, 
             i = i + 1
             if i >= argc { return 2 }
             port = os.argv(i) }
+        else if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
         else if arg == "--redact-labels" { redact = true }
         else if str.starts_with(arg, "-") { let _ = arg }
         else { path = arg }
         i = i + 1
     }
-    if path.len > 0 {
-        let _ = compile_file_with_target(path, "", true)
-    } else {
-        ir.Reset(&mut g_ir)
-    }
+    if path.len > 0 { let _ = compile_file_with_target(path, "", true) }
+    else { ir.Reset(&mut g_ir) }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
     var abuf: [128]u8
     var ap = 0usize
     let pre = b"127.0.0.1:"
     for k in 0usize..pre.len { abuf[ap] = pre[k]; ap = ap + 1 }
     let pb = port.as_bytes()
     for k in 0usize..pb.len { abuf[ap] = pb[k]; ap = ap + 1 }
-    return ui.Serve(str.from_bytes(abuf[0..ap]), &g_ir, redact)
+    return ui.Serve(str.from_bytes(abuf[0..ap]), &g_ir, path, runs_dir, redact)
 }
 
-func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /io/stdout:wo, /io/stderr:wo {
+func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var addr = "127.0.0.1:7892"
     var secret = ""
+    var dir = "."
+    var runs_override = ""
+    var path = ""
     while i < argc {
         let arg = os.argv(i)
         if arg == "--webhook-addr" {
@@ -731,15 +1183,31 @@ func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /io/stdout:wo, 
             i = i + 1
             if i >= argc { return 2 }
             secret = os.argv(i) }
+        else if arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if arg == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i) }
+        else if str.starts_with(arg, "-") { let _ = arg }
+        else { path = arg }
         i = i + 1
     }
-    return serve.Serve(addr, secret)
+    if path.len > 0 { let _ = compile_file_with_target(path, target.TargetLocal, true) }
+    else { ir.Reset(&mut g_ir) }
+    var rdbuf: [512]u8
+    let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    return serve.Serve(addr, secret, &g_ir, path, runs_dir)
 }
 
-func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var sub = "status"
-    if start_i < argc {
-        sub = os.argv(start_i)
+    var i = start_i
+    if i < argc && !str.starts_with(os.argv(i), "-") {
+        sub = os.argv(i)
+        i = i + 1
     }
     if sub == "self-check" {
         let rc = cluster.SelfCheck(g_out[0..g_out.len])
@@ -747,13 +1215,274 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/std
             eprintln("eusocia cluster self-check failed (code {})", rc)
             return 1
         }
-        println("eusocia cluster self-check ok (deltadb-v0.6.0, 6 tables, actor lifecycle verified)")
+        println("eusocia cluster self-check ok (deltadb-v0.6.0, 8 tables, TBS1 snapshot, indexes, gateway policy, QJL routing verified)")
         return 0
     }
-    var tbls: cluster.Tables
-    let _ = cluster.Init(&mut tbls)
-    let n = cluster.WriteStatusJSON(&tbls, g_out[0..g_out.len])
-    println("{}", str.from_bytes(g_out[0..n]))
-    let _ = json.SkipWs(b"", 0)
+
+    var dir = "."
+    var format = "text"
+    var tmpl = ""
+    var pool = "default"
+    var id_arg = ""
+    var src_dir = ""
+    var caps_csv = ""
+    var egress = ""
+    var cost_micros = 0i64
+    var lease_ttl = 60000i64
+    var listen = "127.0.0.1:7895"
+    var pos_args: [32]str
+    var pos_cnt = 0usize
+    var flags = true
+
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            dir = os.argv(i) }
+        else if flags && str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { return 2 }
+            format = os.argv(i) }
+        else if flags && str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
+        else if flags && arg == "--template" {
+            i = i + 1
+            if i >= argc { return 2 }
+            tmpl = os.argv(i) }
+        else if flags && arg == "--pool" {
+            i = i + 1
+            if i >= argc { return 2 }
+            pool = os.argv(i) }
+        else if flags && arg == "--id" {
+            i = i + 1
+            if i >= argc { return 2 }
+            id_arg = os.argv(i) }
+        else if flags && arg == "--from" {
+            i = i + 1
+            if i >= argc { return 2 }
+            src_dir = os.argv(i) }
+        else if flags && arg == "--capabilities" {
+            i = i + 1
+            if i >= argc { return 2 }
+            caps_csv = os.argv(i) }
+        else if flags && arg == "--egress" {
+            i = i + 1
+            if i >= argc { return 2 }
+            egress = os.argv(i) }
+        else if flags && arg == "--cost-micros" {
+            i = i + 1
+            if i >= argc { return 2 }
+            cost_micros = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        }
+        else if flags && arg == "--lease-ttl-ms" {
+            i = i + 1
+            if i >= argc { return 2 }
+            lease_ttl = text.ParseInt(os.argv(i).as_bytes()) ?? 60000i64
+        }
+        else if flags && arg == "--listen" {
+            i = i + 1
+            if i >= argc { return 2 }
+            listen = os.argv(i) }
+        else {
+            if pos_cnt < 32 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        }
+        i = i + 1
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    if sub == "serve" {
+        return cluster.ServeHTTP(cdir, listen)
+    }
+
+    var t: cluster.Tables
+    if !cluster.LoadOrInit(cdir, &mut t) {
+        eprintln("eusocia cluster: failed to open state in {}", cdir)
+        return 1
+    }
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    if sub == "status" {
+        let n = cluster.WriteStatusJSON(&t, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    if sub == "apply" {
+        if pos_cnt == 0 { eprintln("usage: eusocia cluster apply [--dir DIR] <manifest.json>"); return 2 }
+        let n = read_file_into(pos_args[0], g_src[0..MAX_SOURCE])
+        if n < 0 { eprintln("eusocia cluster apply: cannot read {}", pos_args[0]); return 1 }
+        let applied = cluster.ApplyManifestJSON(&mut t, g_src[0..n as usize], now_ms)
+        let _ = cluster.Save(cdir)
+        if format == "json" {
+            println("{\"applied\":{},\"revision\":{}}", applied, t.Revision)
+        } else {
+            println("applied {} resources (revision={})", applied, t.Revision)
+        }
+        return 0
+    }
+    if sub == "get" {
+        if pos_cnt == 0 { eprintln("usage: eusocia cluster get [--format text|json] nodes|pools|templates|gateways|actors|claims|runs|checkpoints"); return 2 }
+        var n = 0usize
+        if format == "json" { n = cluster.WriteResourceJSON(&t, pos_args[0], g_out[0..g_out.len]) }
+        else { n = cluster.WriteResourceText(&t, pos_args[0], g_out[0..g_out.len]) }
+        if n == 0 { eprintln("eusocia cluster get: unknown resource {}", pos_args[0]); return 2 }
+        print("{}", str.from_bytes(g_out[0..n]))
+        if g_out[n - 1] != 10u8 { println("") }
+        return 0
+    }
+    if sub == "snapshot" {
+        if src_dir.len == 0 { eprintln("usage: eusocia cluster snapshot [--dir DIR] --from <src-dir>"); return 2 }
+        var dig: [64]u8
+        let dn = cluster.CreateGoldenSnapshot(cdir, &mut t, src_dir, now_ms, dig[0..64])
+        if dn != 64 { eprintln("eusocia cluster snapshot: failed"); return 1 }
+        let _ = cluster.Save(cdir)
+        println("{}", str.from_bytes(dig[0..dn]))
+        return 0
+    }
+    if sub == "reconcile" {
+        var stats: cluster.ReconcileStats
+        let _ = cluster.ReconcileOnce(cdir, &mut t, now_ms, lease_ttl, &mut stats)
+        let _ = cluster.Save(cdir)
+        if format == "json" {
+            println("{\"evicted_nodes\":{},\"rescheduled_actors\":{},\"warm_spawned\":{},\"claims_bound\":{},\"idle_suspended\":{}}",
+                stats.EvictedNodes, stats.RescheduledActors, stats.WarmSpawned, stats.ClaimsBound, stats.IdleSuspended)
+        } else {
+            println("reconciled evicted={} rescheduled={} warm_spawned={} claims_bound={} idle_suspended={}",
+                stats.EvictedNodes, stats.RescheduledActors, stats.WarmSpawned, stats.ClaimsBound, stats.IdleSuspended)
+        }
+        return 0
+    }
+    if sub == "claim" {
+        if tmpl.len == 0 { eprintln("usage: eusocia cluster claim --template NAME [--pool POOL] [--id ID]"); return 2 }
+        var cid_b: [96]u8
+        var cid_n = 0usize
+        if id_arg.len > 0 {
+            let ib = id_arg.as_bytes()
+            for k in 0usize..ib.len { if cid_n < 96 { cid_b[cid_n] = ib[k]; cid_n = cid_n + 1 } }
+        } else {
+            let pre = b"claim-"
+            for k in 0usize..pre.len { cid_b[cid_n] = pre[k]; cid_n = cid_n + 1 }
+            var nb: [32]u8
+            let rb = text.FormatI64((t.Revision + 1u64) as i64, nb[0..32]) ?? b"1"
+            for k in 0usize..rb.len { cid_b[cid_n] = rb[k]; cid_n = cid_n + 1 }
+        }
+        let _ = cluster.CreateClaim(&mut t, cid_b[0..cid_n], tmpl.as_bytes(), pool.as_bytes(), now_ms)
+        var stats: cluster.ReconcileStats
+        let _ = cluster.ReconcileOnce(cdir, &mut t, now_ms, lease_ttl, &mut stats)
+        let _ = cluster.Save(cdir)
+        let crow = cluster.FindRowByKey(t.Claims, cid_b[0..cid_n])
+        var aid_b: [128]u8
+        var aid_n = 0usize
+        if crow >= 0 {
+            // Read actor_id cell via WriteResourceJSON helper fallback — use cluster table cell directly.
+            let jn = cluster.WriteResourceJSON(&t, "claims", g_out[0..g_out.len])
+            let _ = jn
+            aid_n = read_claim_actor(&t, cid_b[0..cid_n], aid_b[0..128])
+        }
+        if format == "json" {
+            println("{\"id\":\"{}\",\"actor_id\":\"{}\"}", str.from_bytes(cid_b[0..cid_n]), str.from_bytes(aid_b[0..aid_n]))
+        } else {
+            println("{} -> {}", str.from_bytes(cid_b[0..cid_n]), str.from_bytes(aid_b[0..aid_n]))
+        }
+        return 0
+    }
+    if sub == "suspend" {
+        if pos_cnt == 0 { eprintln("usage: eusocia cluster suspend [--dir DIR] <actor-id>"); return 2 }
+        var dig: [64]u8
+        let dn = cluster.SuspendActor(cdir, &mut t, pos_args[0].as_bytes(), now_ms, dig[0..64])
+        let _ = cluster.Save(cdir)
+        if dn == 0 { eprintln("eusocia cluster suspend: actor {} not found or empty workspace", pos_args[0]); return 1 }
+        println("{}", str.from_bytes(dig[0..dn]))
+        return 0
+    }
+    if sub == "resume" {
+        if pos_cnt == 0 { eprintln("usage: eusocia cluster resume [--dir DIR] <actor-id>"); return 2 }
+        if !cluster.ResumeActor(cdir, &mut t, pos_args[0].as_bytes(), now_ms) {
+            eprintln("eusocia cluster resume: failed for {}", pos_args[0])
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        println("resumed {}", pos_args[0])
+        return 0
+    }
+    if sub == "invoke" {
+        if pos_cnt < 2 { eprintln("usage: eusocia cluster invoke [--dir DIR] [--cost-micros N] [--egress HOST] <actor-id> -- <cmd> [args...]"); return 2 }
+        let aid = pos_args[0].as_bytes()
+        var argv_s: [31]str
+        var ac = 0usize
+        for k in 1usize..pos_cnt { argv_s[ac] = pos_args[k]; ac = ac + 1 }
+        var woke = false
+        var slen = 0usize
+        let rc = cluster.InvokeActor(cdir, &mut t, aid, argv_s[0..ac], cost_micros, egress.as_bytes(), now_ms, &mut woke, g_run_out[0..g_run_out.len], &mut slen)
+        let _ = cluster.Save(cdir)
+        if format == "json" {
+            var w = json.JsonInit(g_out.len)
+            json.ObjBegin(&mut w, g_out[0..g_out.len])
+            json.Key(&mut w, g_out[0..g_out.len], b"exit_code")
+            json.I64Val(&mut w, g_out[0..g_out.len], rc as i64)
+            json.Key(&mut w, g_out[0..g_out.len], b"woke")
+            json.BoolVal(&mut w, g_out[0..g_out.len], woke)
+            json.Key(&mut w, g_out[0..g_out.len], b"stdout")
+            json.StrVal(&mut w, g_out[0..g_out.len], g_run_out[0..slen])
+            json.ObjEnd(&mut w, g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else {
+            print("{}", str.from_bytes(g_run_out[0..slen]))
+        }
+        return rc
+    }
+    if sub == "route" {
+        var name_b: [128]u8
+        let nn = cluster.RouteTemplateByCapabilities(&t, caps_csv.as_bytes(), name_b[0..128])
+        if nn == 0 { eprintln("eusocia cluster route: no templates registered"); return 1 }
+        println("{}", str.from_bytes(name_b[0..nn]))
+        return 0
+    }
+    if sub == "submit" {
+        if pos_cnt == 0 { eprintln("usage: eusocia cluster submit [--dir DIR] <file.eus>"); return 2 }
+        if compile_file_with_target(pos_args[0], target.TargetLocal, true) != 0 {
+            let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+            if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+            return 1
+        }
+        let rc = cluster.SubmitProgram(cdir, &mut t, &g_ir, now_ms, g_out[0..g_out.len])
+        var p_end = 0usize
+        while p_end < g_out.len && g_out[p_end] != 0u8 { p_end = p_end + 1 }
+        println("{}", str.from_bytes(g_out[0..p_end]))
+        return rc
+    }
+
+    eprintln("eusocia cluster: unknown subcommand {}", sub)
+    return 2
+}
+
+func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> usize {
+    let jn = cluster.WriteResourceJSON(t, "claims", g_ops_tmp[0..g_ops_tmp.len])
+    let data = g_ops_tmp[0..jn]
+    if data.len < 2 || data[0] != 91u8 { return 0 }
+    var pos = json.SkipWs(data, 1)
+    while pos < data.len && data[pos] != 93u8 {
+        if data[pos] == 44u8 { pos = json.SkipWs(data, pos + 1); continue }
+        let rv = json.ReadValue(data, pos)
+        if rv.err != 0 { break }
+        let obj = data[rv.val.start..rv.val.end]
+        let idf = json.Field(obj, b"id")
+        if idf.err == 0 && idf.val.end - idf.val.start >= 2 {
+            let raw_id = obj[idf.val.start + 1..idf.val.end - 1]
+            if bytes_equal(raw_id, claim_id) {
+                let af = json.Field(obj, b"actor_id")
+                if af.err == 0 && af.val.end - af.val.start >= 2 {
+                    let raw_a = obj[af.val.start + 1..af.val.end - 1]
+                    var n = raw_a.len
+                    if n > out.len { n = out.len }
+                    for k in 0usize..n { out[k] = raw_a[k] }
+                    return n
+                }
+            }
+        }
+        pos = json.SkipWs(data, rv.val.end)
+    }
     return 0
 }

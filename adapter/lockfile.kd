@@ -130,6 +130,89 @@ func bytes_eq_ci(a: []u8, b: []u8) -> bool {
     return true
 }
 
+func bytes_eq_exact(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func FindByDialect(l: &Lockfile, dialect_name: []u8) -> i32 {
+    for i in 0usize..l.Count {
+        if bytes_eq_exact(GetBytes(l, l.Entries[i].Dialect), dialect_name) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+// PinEntry computes the SHA-256 of command_path and upserts the lockfile entry.
+func PinEntry(l: &mut Lockfile, dialect_name: str, name: str, command_path: str, schema_path: str) -> bool uses /fs:ro {
+    if dialect_name.len == 0 || command_path.len == 0 {
+        return false
+    }
+    var dig: [64]u8
+    let dn = FileSHA256Hex(command_path, dig[0..64])
+    if dn != 64 {
+        return false
+    }
+    var entry_name = name
+    if entry_name.len == 0 {
+        entry_name = dialect_name
+    }
+    let entry = LockEntry.{
+        Dialect: put_b(l, dialect_name.as_bytes()),
+        Name: put_b(l, entry_name.as_bytes()),
+        Command: put_b(l, command_path.as_bytes()),
+        SHA256: put_b(l, dig[0..64]),
+        SchemaPath: put_b(l, schema_path.as_bytes()),
+    }
+    for i in 0usize..l.Count {
+        if bytes_eq_exact(GetBytes(l, l.Entries[i].Dialect), dialect_name.as_bytes()) ||
+            bytes_eq_exact(GetBytes(l, l.Entries[i].Name), entry_name.as_bytes()) {
+            l.Entries[i] = entry
+            return true
+        }
+    }
+    if l.Count >= MAX_ENTRIES {
+        return false
+    }
+    l.Entries[l.Count] = entry
+    l.Count = l.Count + 1
+    return true
+}
+
+func WriteLockfileJSON(l: &Lockfile, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"version")
+    json.StrVal(&mut w, dst, b"eusocia.adapters.lock/v1")
+    json.Key(&mut w, dst, b"adapters")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..l.Count {
+        let e = l.Entries[i]
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"dialect")
+        json.StrVal(&mut w, dst, GetBytes(l, e.Dialect))
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, GetBytes(l, e.Name))
+        json.Key(&mut w, dst, b"command")
+        json.StrVal(&mut w, dst, GetBytes(l, e.Command))
+        json.Key(&mut w, dst, b"sha256")
+        json.StrVal(&mut w, dst, GetBytes(l, e.SHA256))
+        if e.SchemaPath.Len > 0 {
+            json.Key(&mut w, dst, b"schema_path")
+            json.StrVal(&mut w, dst, GetBytes(l, e.SchemaPath))
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
 // VerifyEntry checks that entry's binary matches its pinned SHA-256 hex digest.
 func VerifyEntry(l: &Lockfile, idx: usize) -> bool uses /fs:ro {
     let e = l.Entries[idx]

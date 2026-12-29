@@ -2,6 +2,7 @@
 pkg main
 
 import (
+    eusocia.adapter
     eusocia.units
     eusocia.diag
     eusocia.dialect
@@ -274,13 +275,68 @@ func compile_file_with_target(path: str, target_name: str, allow_sunset: bool) -
     return 1
 }
 
+func load_adapter_schemas_from_lock(lock_path: str) uses /fs:ro {
+    if !fs.exists(lock_path) { return }
+    var lbuf: [65536]u8
+    let ln = read_file_into(lock_path, lbuf[0..65536])
+    if ln <= 0 { return }
+    if !adapter.ParseLockfile(lbuf[0..ln as usize], &mut g_lockfile) { return }
+    for i in 0usize..g_lockfile.Count {
+        let sp = str.from_bytes(adapter.GetBytes(&g_lockfile, g_lockfile.Entries[i].SchemaPath))
+        if sp.len > 0 && fs.exists(sp) {
+            var sbuf: [65536]u8
+            let sn = read_file_into(sp, sbuf[0..65536])
+            if sn > 0 {
+                let _ = dialect.LoadManifestBytes(&mut g_dialects, sbuf[0..sn as usize])
+            }
+        }
+    }
+}
+
+func load_schema_file(path: str) uses /fs:ro {
+    if path.len == 0 || !fs.exists(path) { return }
+    var sbuf: [65536]u8
+    let sn = read_file_into(path, sbuf[0..65536])
+    if sn > 0 {
+        let _ = dialect.LoadManifestBytes(&mut g_dialects, sbuf[0..sn as usize])
+    }
+}
+
+func discover_lockfile_for(source_path: str, explicit_lock: str, mut out_buf: []mut u8) -> str uses /fs:ro {
+    if explicit_lock.len > 0 { return explicit_lock }
+    var slash = -1i64
+    var i = 0usize
+    while i < source_path.len {
+        if source_path[i] == 47u8 { slash = i as i64 }
+        i = i + 1
+    }
+    if slash >= 0 {
+        var p = 0usize
+        let sb = source_path.as_bytes()
+        let dir_end = (slash as usize) + 1
+        for k in 0usize..dir_end {
+            if p < out_buf.len { out_buf[p] = sb[k]; p = p + 1 }
+        }
+        let nm = b"eusocia.adapters.lock"
+        for k in 0usize..nm.len {
+            if p < out_buf.len { out_buf[p] = nm[k]; p = p + 1 }
+        }
+        let cand = str.from_bytes(out_buf[0..p])
+        if fs.exists(cand) { return cand }
+    }
+    if fs.exists("eusocia.adapters.lock") { return "eusocia.adapters.lock" }
+    return ""
+}
+
 func cmd_check(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var path = ""
     var format = "text"
     var target_name = ""
+    var lock_override = ""
     var allow_sunset = false
     var flags = true
+    dialect.Reset(&mut g_dialects)
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" {
@@ -299,9 +355,19 @@ func cmd_check(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /
             target_name = os.argv(i)
         } else if flags && str.starts_with(arg, "--target=") {
             target_name = str.slice(arg, 9, arg.len)
-        } else if flags && (arg == "--param" || arg == "--adapter-schema" || arg == "--adapter_schema") {
+        } else if flags && (arg == "--adapter-schema" || arg == "--adapter_schema") {
             i = i + 1
-        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--adapter-schema=")) {
+            if i < argc { load_schema_file(os.argv(i)) }
+        } else if flags && str.starts_with(arg, "--adapter-schema=") {
+            load_schema_file(str.slice(arg, 17, arg.len))
+        } else if flags && arg == "--lockfile" {
+            i = i + 1
+            if i < argc { lock_override = os.argv(i) }
+        } else if flags && str.starts_with(arg, "--lockfile=") {
+            lock_override = str.slice(arg, 11, arg.len)
+        } else if flags && arg == "--param" {
+            i = i + 1
+        } else if flags && str.starts_with(arg, "--param=") {
             let _ = arg
         } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
             eprintln("eusocia check: unexpected argument {}", arg)
@@ -315,6 +381,9 @@ func cmd_check(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /
         eprintln("usage: eusocia check [--allow-sunset] [--target NAME] [--format text|json] <file.eus>")
         return 2
     }
+    var lpath_buf: [512]u8
+    let lpath = discover_lockfile_for(path, lock_override, lpath_buf[0..512])
+    if lpath.len > 0 { load_adapter_schemas_from_lock(lpath) }
     let rc = compile_file_with_target(path, target_name, allow_sunset)
     if rc < 0 {
         return 1
@@ -380,8 +449,10 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
     var i = start_i
     var path = ""
     var format = "text"
+    var lock_override = ""
     var allow_sunset = false
     var flags = true
+    dialect.Reset(&mut g_dialects)
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" {
@@ -394,9 +465,19 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
             format = os.argv(i)
         } else if flags && str.starts_with(arg, "--format=") {
             format = str.slice(arg, 9, arg.len)
-        } else if flags && (arg == "--param" || arg == "--fixtures" || arg == "--adapter-schema" || arg == "--target-node" || arg == "--from-node") {
+        } else if flags && (arg == "--adapter-schema" || arg == "--adapter_schema") {
             i = i + 1
-        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--fixtures=") || str.starts_with(arg, "--adapter-schema=") || str.starts_with(arg, "--target-node=") || str.starts_with(arg, "--from-node=")) {
+            if i < argc { load_schema_file(os.argv(i)) }
+        } else if flags && str.starts_with(arg, "--adapter-schema=") {
+            load_schema_file(str.slice(arg, 17, arg.len))
+        } else if flags && arg == "--lockfile" {
+            i = i + 1
+            if i < argc { lock_override = os.argv(i) }
+        } else if flags && str.starts_with(arg, "--lockfile=") {
+            lock_override = str.slice(arg, 11, arg.len)
+        } else if flags && (arg == "--param" || arg == "--fixtures" || arg == "--target-node" || arg == "--from-node") {
+            i = i + 1
+        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--fixtures=") || str.starts_with(arg, "--target-node=") || str.starts_with(arg, "--from-node=")) {
             let _ = arg
         } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
             eprintln("eusocia explain: unexpected argument {}", arg)
@@ -410,6 +491,9 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
         eprintln("usage: eusocia explain [--allow-sunset] [--format text|json] <file.eus>")
         return 2
     }
+    var lpath_buf: [512]u8
+    let lpath = discover_lockfile_for(path, lock_override, lpath_buf[0..512])
+    if lpath.len > 0 { load_adapter_schemas_from_lock(lpath) }
     let rc = compile_file_with_target(path, "", allow_sunset)
     if rc != 0 {
         let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
@@ -439,8 +523,10 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
     var path = ""
     var target_name = target.TargetIRJSON
     var out_path = ""
+    var lock_override = ""
     var allow_sunset = false
     var flags = true
+    dialect.Reset(&mut g_dialects)
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" {
@@ -459,9 +545,19 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
             out_path = os.argv(i)
         } else if flags && str.starts_with(arg, "--output=") {
             out_path = str.slice(arg, 9, arg.len)
-        } else if flags && (arg == "--param" || arg == "--adapter-schema") {
+        } else if flags && (arg == "--adapter-schema" || arg == "--adapter_schema") {
             i = i + 1
-        } else if flags && (str.starts_with(arg, "--param=") || str.starts_with(arg, "--adapter-schema=")) {
+            if i < argc { load_schema_file(os.argv(i)) }
+        } else if flags && str.starts_with(arg, "--adapter-schema=") {
+            load_schema_file(str.slice(arg, 17, arg.len))
+        } else if flags && arg == "--lockfile" {
+            i = i + 1
+            if i < argc { lock_override = os.argv(i) }
+        } else if flags && str.starts_with(arg, "--lockfile=") {
+            lock_override = str.slice(arg, 11, arg.len)
+        } else if flags && arg == "--param" {
+            i = i + 1
+        } else if flags && str.starts_with(arg, "--param=") {
             let _ = arg
         } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
             eprintln("eusocia emit: unexpected argument {}", arg)
@@ -479,6 +575,9 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
         eprintln("eusocia emit: target local-shell cannot be emitted (use run instead)")
         return 1
     }
+    var lpath_buf: [512]u8
+    let lpath = discover_lockfile_for(path, lock_override, lpath_buf[0..512])
+    if lpath.len > 0 { load_adapter_schemas_from_lock(lpath) }
     let rc = compile_file_with_target(path, target_name, allow_sunset)
     if rc != 0 {
         let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
@@ -501,7 +600,7 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
     return 0
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     dialect.Reset(&mut g_dialects)
     let argc = os.argc()
     if argc < 2 {
@@ -532,7 +631,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro, /io/st
     if cmd == "signal" { return cmd_signal(2, argc) }
     if cmd == "pause" { return cmd_pause_or_stop(2, argc, false) }
     if cmd == "stop" || cmd == "cancel" { return cmd_pause_or_stop(2, argc, true) }
-    if cmd == "recover" { return cmd_runs(2, argc) }
+    if cmd == "recover" { return cmd_recover(2, argc) }
+    if cmd == "backfill" { return cmd_backfill(2, argc) }
+    if cmd == "cron" { return cmd_cron(2, argc) }
     if cmd == "adapters" { return cmd_adapters(2, argc) }
     if cmd == "cache" { return cmd_cache(2, argc) }
     if cmd == "history" { return cmd_history(2, argc) }

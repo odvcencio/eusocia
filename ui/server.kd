@@ -1,14 +1,21 @@
-// Pure-Kuda Eusocia Control Center UI + WebMCP JSON-RPC 2.0 server over std.http.
+// Pure-Kuda Eusocia Control Center UI + Static Assets + SSE + Live WebMCP JSON-RPC 2.0 server.
 pkg ui
 
 import (
+    eusocia.engine
     eusocia.ir
+    eusocia.journal
     std.http
     std.json
+    std.text
 )
 
 var req_buf: [65536]u8
 var resp_buf: [262144]u8
+var asset_buf: [131072]u8
+var g_ui_state: journal.RunState
+var g_ui_out: [65536]u8
+var g_draining: bool = false
 
 func bytes_eq(a: []u8, b: []u8) -> bool {
     if a.len != b.len { return false }
@@ -16,6 +23,50 @@ func bytes_eq(a: []u8, b: []u8) -> bool {
         if a[i] != b[i] { return false }
     }
     return true
+}
+
+func u_copy(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func j_str(obj: []u8, key: []u8) -> []u8 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return b"" }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func j_has_i64(obj: []u8, key: []u8, mut out: &mut i64) -> bool {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return false }
+    let raw = obj[f.val.start..f.val.end]
+    let v = text.ParseInt(raw)
+    if v.err != 0 { return false }
+    *out = v.val
+    return true
+}
+
+func count_runs(runs_dir: str) -> u64 uses /fs:ro {
+    var lbuf: [65536]u8
+    let n = fs.list(runs_dir, lbuf[0..65536]) ?? 0usize
+    var off = 0usize
+    var cnt = 0u64
+    while off + 19 <= n {
+        let reclen = (lbuf[off + 16] as usize) | ((lbuf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > n { break }
+        var end = off + 19
+        while end < off + reclen && lbuf[end] != 0u8 { end = end + 1 }
+        let nm = str.from_bytes(lbuf[off + 19..end])
+        if nm.len > 0 && nm != "." && nm != ".." { cnt = cnt + 1u64 }
+        off = off + reclen
+    }
+    return cnt
 }
 
 func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
@@ -44,23 +95,105 @@ func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     return w.pos
 }
 
-func handle_mcp(conn: i32, body: []u8, p: &ir.Program, plan_hash: []u8, redact_labels: bool) uses /net:rw {
-    var method = b""
-    let mf = json.Field(body, b"method")
-    if mf.err == 0 {
-        let raw = body[mf.val.start..mf.val.end]
-        if raw.len >= 2 && raw[0] == 34u8 { method = raw[1..raw.len - 1] }
-    }
-    var tool_name = b""
+func send_rpc_err(conn: i32, code: i64, msg: []u8) uses /net:rw {
+    var w = json.JsonInit(resp_buf.len)
+    json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"jsonrpc")
+    json.StrVal(&mut w, resp_buf[0..resp_buf.len], b"2.0")
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"id")
+    json.U64Val(&mut w, resp_buf[0..resp_buf.len], 1u64)
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"error")
+    json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"code")
+    json.I64Val(&mut w, resp_buf[0..resp_buf.len], code)
+    json.Key(&mut w, resp_buf[0..resp_buf.len], b"message")
+    json.StrVal(&mut w, resp_buf[0..resp_buf.len], msg)
+    json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+    json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+    let _ = http.SendJSON(conn, 200, b"", resp_buf[0..w.pos])
+}
+
+func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_dir: str, plan_hash: []u8, redact_labels: bool) uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro {
+    let method = j_str(body, b"method")
+    var params_slice = b"{}"
     let pf = json.Field(body, b"params")
-    if pf.err == 0 {
-        let pslice = body[pf.val.start..pf.val.end]
-        let nf = json.Field(pslice, b"name")
-        if nf.err == 0 {
-            let raw = pslice[nf.val.start..nf.val.end]
-            if raw.len >= 2 && raw[0] == 34u8 { tool_name = raw[1..raw.len - 1] }
+    if pf.err == 0 { params_slice = body[pf.val.start..pf.val.end] }
+    let tool_name = j_str(params_slice, b"name")
+    var args_slice = b"{}"
+    let af = json.Field(params_slice, b"arguments")
+    if af.err == 0 { args_slice = params_slice[af.val.start..af.val.end] }
+
+    if bytes_eq(method, b"tools/list") {
+        let mn = write_manifest(resp_buf[0..resp_buf.len], "/mcp")
+        let _ = http.SendJSON(conn, 200, b"", resp_buf[0..mn])
+        return
+    }
+
+    // Check mutating revision conflict early for run-scoped mutators.
+    if bytes_eq(method, b"tools/call") && (
+        bytes_eq(tool_name, b"approve") || bytes_eq(tool_name, b"reject") ||
+        bytes_eq(tool_name, b"signal") || bytes_eq(tool_name, b"resume") ||
+        bytes_eq(tool_name, b"cancel") || bytes_eq(tool_name, b"get_run")
+    ) {
+        let rid = str.from_bytes(j_str(args_slice, b"run_id"))
+        if rid.len == 0 || !journal.LoadState(runs_dir, rid, &mut g_ui_state) {
+            send_rpc_err(conn, -32004, b"run not found")
+            return
+        }
+        var exp_rev = 0i64
+        if !bytes_eq(tool_name, b"get_run") && j_has_i64(args_slice, b"expected_revision", &mut exp_rev) {
+            if exp_rev != (g_ui_state.Revision as i64) {
+                send_rpc_err(conn, -32009, b"revision conflict")
+                return
+            }
         }
     }
+
+    if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"start") {
+        if g_draining {
+            send_rpc_err(conn, -32010, b"environment is draining")
+            return
+        }
+        var rid_b: [64]u8
+        let rid_n = journal.NewRunID(rid_b[0..64])
+        var src_b = source_path.as_bytes()
+        if src_b.len == 0 { src_b = b"workflow.eus" }
+        journal.InitState(&mut g_ui_state, rid_b[0..rid_n], ir.GetBytes(p, p.Metadata.Name), src_b, plan_hash)
+        var opts = engine.RunOptions.{ RunsDir: runs_dir, WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: false }
+        let _ = engine.ExecutePlan(p, &mut g_ui_state, &opts, g_ui_out[0..g_ui_out.len])
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"drain") {
+        g_draining = true
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"enable") {
+        g_draining = false
+    } else if bytes_eq(method, b"tools/call") && (bytes_eq(tool_name, b"approve") || bytes_eq(tool_name, b"reject")) {
+        var tnode = j_str(args_slice, b"node_id")
+        if tnode.len == 0 { tnode = g_ui_state.WaitingNode[0..g_ui_state.WaitingNodeLen] }
+        let ni = journal.FindOrAddNode(&mut g_ui_state, tnode)
+        g_ui_state.Nodes[ni].HasDecision = true
+        let is_app = bytes_eq(tool_name, b"approve")
+        g_ui_state.Nodes[ni].Approved = is_app
+        var dec_b = b"reject"
+        if is_app { dec_b = b"approve" }
+        let _ = journal.RecordEvent(runs_dir, &mut g_ui_state, "approval_decided", tnode, dec_b, j_str(args_slice, b"reason"))
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"signal") {
+        let sname = j_str(args_slice, b"signal")
+        let spay = j_str(args_slice, b"payload")
+        if g_ui_state.SignalCount < 64 && sname.len > 0 {
+            let si = g_ui_state.SignalCount
+            g_ui_state.SignalLens[si] = u_copy(g_ui_state.Signals[si][0..64], sname)
+            g_ui_state.SignalPayloadLens[si] = u_copy(g_ui_state.SignalPayloads[si][0..256], spay)
+            g_ui_state.SignalCount = si + 1
+        }
+        let _ = journal.RecordEvent(runs_dir, &mut g_ui_state, "signal_received", sname, b"ok", spay)
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"resume") {
+        var opts = engine.RunOptions.{ RunsDir: runs_dir, WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: true }
+        let _ = engine.ExecutePlan(p, &mut g_ui_state, &opts, g_ui_out[0..g_ui_out.len])
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"cancel") {
+        g_ui_state.CancelRequested = true
+        g_ui_state.StatusLen = u_copy(g_ui_state.Status[0..32], b"canceled")
+        let _ = journal.RecordEvent(runs_dir, &mut g_ui_state, "run_canceled", b"", b"canceled", j_str(args_slice, b"reason"))
+    }
+
     var w = json.JsonInit(resp_buf.len)
     json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
     json.Key(&mut w, resp_buf[0..resp_buf.len], b"jsonrpc")
@@ -69,6 +202,7 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, plan_hash: []u8, redact_l
     json.U64Val(&mut w, resp_buf[0..resp_buf.len], 1u64)
     json.Key(&mut w, resp_buf[0..resp_buf.len], b"result")
     json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+
     if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"list_environments") {
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"environments")
         json.ArrBegin(&mut w, resp_buf[0..resp_buf.len])
@@ -77,6 +211,10 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, plan_hash: []u8, redact_l
         json.StrVal(&mut w, resp_buf[0..resp_buf.len], b"local")
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"plan")
         json.StrVal(&mut w, resp_buf[0..resp_buf.len], plan_hash)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"draining")
+        json.BoolVal(&mut w, resp_buf[0..resp_buf.len], g_draining)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"run_count")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], count_runs(runs_dir))
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"labels_hidden")
         json.BoolVal(&mut w, resp_buf[0..resp_buf.len], redact_labels)
         json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
@@ -90,16 +228,109 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, plan_hash: []u8, redact_l
         json.U64Val(&mut w, resp_buf[0..resp_buf.len], p.NodeCount as u64)
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"labels_hidden")
         json.BoolVal(&mut w, resp_buf[0..resp_buf.len], redact_labels)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"nodes")
+        json.ArrBegin(&mut w, resp_buf[0..resp_buf.len])
+        for i in 0usize..p.NodeCount {
+            let nd = p.Nodes[i]
+            json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"id")
+            json.StrVal(&mut w, resp_buf[0..resp_buf.len], ir.GetBytes(p, nd.ID))
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"kind")
+            json.StrVal(&mut w, resp_buf[0..resp_buf.len], ir.GetBytes(p, nd.KindName))
+            if !redact_labels && nd.Label.Len > 0 {
+                json.Key(&mut w, resp_buf[0..resp_buf.len], b"label")
+                json.StrVal(&mut w, resp_buf[0..resp_buf.len], ir.GetBytes(p, nd.Label))
+            }
+            json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+        }
+        json.ArrEnd(&mut w, resp_buf[0..resp_buf.len])
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"inspect_step") {
+        let sid = j_str(args_slice, b"step_id")
+        let idx = ir.FindNodeByID(p, sid)
+        if idx == ir.NONE_IDX {
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"found")
+            json.BoolVal(&mut w, resp_buf[0..resp_buf.len], false)
+        } else {
+            let nd = p.Nodes[idx as usize]
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"found")
+            json.BoolVal(&mut w, resp_buf[0..resp_buf.len], true)
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"id")
+            json.StrVal(&mut w, resp_buf[0..resp_buf.len], ir.GetBytes(p, nd.ID))
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"kind")
+            json.StrVal(&mut w, resp_buf[0..resp_buf.len], ir.GetBytes(p, nd.KindName))
+        }
+    } else if bytes_eq(method, b"tools/call") && (bytes_eq(tool_name, b"drain") || bytes_eq(tool_name, b"enable")) {
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"draining")
+        json.BoolVal(&mut w, resp_buf[0..resp_buf.len], g_draining)
+    } else if bytes_eq(method, b"tools/call") && (
+        bytes_eq(tool_name, b"get_run") || bytes_eq(tool_name, b"start") ||
+        bytes_eq(tool_name, b"approve") || bytes_eq(tool_name, b"reject") ||
+        bytes_eq(tool_name, b"signal") || bytes_eq(tool_name, b"resume") ||
+        bytes_eq(tool_name, b"cancel")
+    ) {
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"run_id")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], g_ui_state.RunID[0..g_ui_state.RunIDLen])
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"status")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], g_ui_state.Status[0..g_ui_state.StatusLen])
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"revision")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], g_ui_state.Revision)
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"total_cost_micros")
+        json.I64Val(&mut w, resp_buf[0..resp_buf.len], g_ui_state.TotalCostMicros)
+        if g_ui_state.WaitingNodeLen > 0 {
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"waiting_node_id")
+            json.StrVal(&mut w, resp_buf[0..resp_buf.len], g_ui_state.WaitingNode[0..g_ui_state.WaitingNodeLen])
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"wait_kind")
+            json.StrVal(&mut w, resp_buf[0..resp_buf.len], g_ui_state.WaitKind[0..g_ui_state.WaitKindLen])
+        }
     } else {
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"ok")
         json.BoolVal(&mut w, resp_buf[0..resp_buf.len], true)
     }
+
     json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
     json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
     let _ = http.SendJSON(conn, 200, b"", resp_buf[0..w.pos])
 }
 
-func Serve(listen_addr: str, p: &ir.Program, redact_labels: bool) -> i32 uses /net:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func serve_static_asset(conn: i32, ps: str) -> bool uses /fs:ro, /net:rw {
+    var rel = ""
+    if str.starts_with(ps, "/static/") {
+        rel = str.slice(ps, 8, ps.len)
+    } else if ps == "/app.js" || ps == "/app.css" || ps == "/mark.svg" ||
+        ps == "/Inter-500.woff2" || ps == "/Inter-700.woff2" || ps == "/jetbrains-mono-latin.woff2" {
+        rel = str.slice(ps, 1, ps.len)
+    } else {
+        return false
+    }
+    var pbuf: [256]u8
+    var pp = u_copy(pbuf[0..256], b"ui/static/")
+    pp = pp + u_copy(pbuf[pp..256], rel.as_bytes())
+    let fpath = str.from_bytes(pbuf[0..pp])
+    let fd = fs.open_ro(fpath) ?? -1i32
+    if fd < 0 { return false }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz == 0u64 || sz > (asset_buf.len as u64) {
+        fs.close(fd)
+        return false
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, asset_buf[off..n]) ?? 0usize
+        if got == 0 { break }
+        off = off + got
+    }
+    fs.close(fd)
+    var ct = b"application/octet-stream"
+    if str.ends_with(rel, ".js") { ct = b"application/javascript; charset=utf-8" }
+    else if str.ends_with(rel, ".css") { ct = b"text/css; charset=utf-8" }
+    else if str.ends_with(rel, ".svg") { ct = b"image/svg+xml" }
+    else if str.ends_with(rel, ".woff2") { ct = b"font/woff2" }
+    let _ = http.SendBytes(conn, 200, ct, b"", asset_buf[0..off])
+    return true
+}
+
+func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, redact_labels: bool) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
         eprintln("eusocia ui: bind failed on {}", listen_addr)
@@ -125,11 +356,29 @@ func Serve(listen_addr: str, p: &ir.Program, redact_labels: bool) -> i32 uses /n
             let mn = write_manifest(resp_buf[0..resp_buf.len], "/mcp")
             let _ = http.SendJSON(conn, 200, b"", resp_buf[0..mn])
         } else if ps == "/mcp" && req.method == http.Method.Post {
-            handle_mcp(conn, req.body, p, phash[0..phlen], redact_labels)
+            handle_mcp(conn, req.body, p, source_path, runs_dir, phash[0..phlen], redact_labels)
+        } else if ps == "/events" {
+            var w = json.JsonInit(4096)
+            let ev_pre = b"event: snapshot\ndata: "
+            var ev_buf: [4096]u8
+            var ep = u_copy(ev_buf[0..4096], ev_pre)
+            json.ObjBegin(&mut w, ev_buf[ep..4096])
+            json.Key(&mut w, ev_buf[ep..4096], b"draining")
+            json.BoolVal(&mut w, ev_buf[ep..4096], g_draining)
+            json.Key(&mut w, ev_buf[ep..4096], b"run_count")
+            json.U64Val(&mut w, ev_buf[ep..4096], count_runs(runs_dir))
+            json.Key(&mut w, ev_buf[ep..4096], b"plan")
+            json.StrVal(&mut w, ev_buf[ep..4096], phash[0..phlen])
+            json.ObjEnd(&mut w, ev_buf[ep..4096])
+            ep = ep + w.pos
+            ep = ep + u_copy(ev_buf[ep..4096], b"\n\n")
+            let _ = http.SendBytes(conn, 200, b"text/event-stream; charset=utf-8", b"Cache-Control: no-cache\r\n", ev_buf[0..ep])
         } else if ps == "/healthz" {
             let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+        } else if serve_static_asset(conn, ps) {
+            let _ = ps
         } else {
-            let html = b"<!doctype html><html><head><title>Eusocia Control Center</title></head><body><h1>Eusocia Control Center (Pure Kuda)</h1><p>WebMCP endpoint: <code>/mcp</code> &middot; Manifest: <a href=\"/webmcp.json\">/webmcp.json</a></p></body></html>"
+            let html = b"<!doctype html><html><head><title>Eusocia Control Center</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><h1>Eusocia Control Center (Pure Kuda)</h1><p>WebMCP endpoint: <code>/mcp</code> &middot; Manifest: <a href=\"/webmcp.json\">/webmcp.json</a> &middot; Events: <a href=\"/events\">/events</a></p><script src=\"/static/app.js\"></script></body></html>"
             let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", b"", html)
         }
         net.close(conn)

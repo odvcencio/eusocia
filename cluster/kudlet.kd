@@ -1,0 +1,412 @@
+// Local node agent (kudlet): content-addressed EUSB1 workspace bundles,
+// golden snapshot materialization, idle checkpoint/eviction, and secret-scrubbed
+// actor execution guarded by Gateway egress and micro-USD budgets.
+pkg cluster
+
+import (
+    std.crypto
+)
+
+var g_bundle_buf: [2097152]u8
+var g_file_buf: [524288]u8
+var g_dir_buf: [65536]u8
+var g_exec_out: [65536]u8
+var g_env_entries: [16][256]u8
+var g_ws_buf: [512]u8
+var g_actor_env_buf: [192]u8
+var g_home_env_buf: [544]u8
+
+func put_u16le(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 255u16) as u8
+    dst[off + 1] = ((v >> 8) & 255u16) as u8
+}
+
+func get_u16le(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8)
+}
+
+func put_u32le(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 255u32) as u8
+    dst[off + 1] = ((v >> 8) & 255u32) as u8
+    dst[off + 2] = ((v >> 16) & 255u32) as u8
+    dst[off + 3] = ((v >> 24) & 255u32) as u8
+}
+
+func get_u32le(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) |
+        ((src[off + 1] as u32) << 8) |
+        ((src[off + 2] as u32) << 16) |
+        ((src[off + 3] as u32) << 24)
+}
+
+func sha256_hex(data: []u8, mut out: []mut u8) -> usize {
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut d)
+    let hex = b"0123456789abcdef"
+    if out.len < 64 { return 0 }
+    for i in 0usize..32 {
+        let b = d.bytes[i]
+        out[i * 2] = hex[(b >> 4) as usize]
+        out[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 64
+}
+
+func actor_workspace_path(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"actors/")
+    p = p + c_copy(dst[p..dst.len], actor_id)
+    p = p + c_copy(dst[p..dst.len], b"/workspace")
+    return str.from_bytes(dst[0..p])
+}
+
+func checkpoint_file_path(cluster_dir: str, digest: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"checkpoints/")
+    p = p + c_copy(dst[p..dst.len], digest)
+    p = p + c_copy(dst[p..dst.len], b".bundle")
+    return str.from_bytes(dst[0..p])
+}
+
+func EnsureActorWorkspace(cluster_dir: str, actor_id: []u8, mut ws_out: []mut u8) -> str uses /fs:rw {
+    let ws = actor_workspace_path(cluster_dir, actor_id, ws_out)
+    let _ = fs.mkdir_all(ws)
+    return ws
+}
+
+func read_file_bytes(path: str, mut dst: []mut u8) -> i64 uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return -1 }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz > (dst.len as u64) {
+        fs.close(fd)
+        return -2
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, dst[off..n]) ?? 0usize
+        if got == 0 {
+            fs.close(fd)
+            return -1
+        }
+        off = off + got
+    }
+    fs.close(fd)
+    return n as i64
+}
+
+func str_less(a: []u8, b: []u8) -> bool {
+    var n = a.len
+    if b.len < n { n = b.len }
+    for i in 0usize..n {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+    }
+    return a.len < b.len
+}
+
+func pack_dir_to_bundle(src_dir: str) -> usize uses /fs:ro {
+    let raw_n = fs.list(src_dir, g_dir_buf[0..65536]) ?? 0usize
+    var names: [128][128]u8
+    var name_lens: [128]usize
+    var count = 0usize
+
+    var off = 0usize
+    while off + 19 <= raw_n && count < 128 {
+        let reclen = get_u16le(g_dir_buf[0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n { break }
+        let dtype = g_dir_buf[off + 18]
+        var end = off + 19
+        while end < off + reclen && g_dir_buf[end] != 0u8 { end = end + 1 }
+        let nm = g_dir_buf[off + 19..end]
+        // Include regular files (DT_REG=8) or unknown (DT_UNKNOWN=0), skipping . and ..
+        if nm.len > 0 && !c_eq(nm, b".") && !c_eq(nm, b"..") && (dtype == 8u8 || dtype == 0u8) {
+            name_lens[count] = c_copy(names[count][0..128], nm)
+            count = count + 1
+        }
+        off = off + reclen
+    }
+
+    // Insertion sort filenames for deterministic content-addressed SHA-256.
+    for i in 1usize..count {
+        var key_b: [128]u8
+        let key_len = c_copy(key_b[0..128], names[i][0..name_lens[i]])
+        var j = i
+        while j > 0 && str_less(key_b[0..key_len], names[j - 1][0..name_lens[j - 1]]) {
+            name_lens[j] = c_copy(names[j][0..128], names[j - 1][0..name_lens[j - 1]])
+            j = j - 1
+        }
+        name_lens[j] = c_copy(names[j][0..128], key_b[0..key_len])
+    }
+
+    // Header: "EUSB1\0" + u16le file_count
+    g_bundle_buf[0] = 69u8 // E
+    g_bundle_buf[1] = 85u8 // U
+    g_bundle_buf[2] = 83u8 // S
+    g_bundle_buf[3] = 66u8 // B
+    g_bundle_buf[4] = 49u8 // 1
+    g_bundle_buf[5] = 0u8
+    var pos = 8usize
+    var packed = 0u16
+    for i in 0usize..count {
+        let nm = names[i][0..name_lens[i]]
+        var fp: [512]u8
+        let full = c_join(src_dir, str.from_bytes(nm), fp[0..512])
+        let fn_len = read_file_bytes(full, g_file_buf[0..524288])
+        if fn_len < 0 { continue }
+        let fl = fn_len as usize
+        if pos + 2 + nm.len + 4 + fl > g_bundle_buf.len { break }
+        put_u16le(g_bundle_buf[0..g_bundle_buf.len], pos, nm.len as u16)
+        pos = pos + 2
+        pos = pos + c_copy(g_bundle_buf[pos..g_bundle_buf.len], nm)
+        put_u32le(g_bundle_buf[0..g_bundle_buf.len], pos, fl as u32)
+        pos = pos + 4
+        pos = pos + c_copy(g_bundle_buf[pos..g_bundle_buf.len], g_file_buf[0..fl])
+        packed = packed + 1u16
+    }
+    put_u16le(g_bundle_buf[0..8], 6, packed)
+    return pos
+}
+
+func save_bundle_from_dir(cluster_dir: str, t: &mut Tables, src_dir: str, actor_id: []u8, kind: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw {
+    var ck_dir_buf: [512]u8
+    let ck_dir = c_join(cluster_dir, "checkpoints", ck_dir_buf[0..512])
+    let _ = fs.mkdir_all(ck_dir)
+    let blen = pack_dir_to_bundle(src_dir)
+    if blen < 8 { return 0 }
+    var dig: [64]u8
+    let dn = sha256_hex(g_bundle_buf[0..blen], dig[0..64])
+    if dn != 64 { return 0 }
+    var fp: [512]u8
+    let out_path = checkpoint_file_path(cluster_dir, dig[0..64], fp[0..512])
+    let wrote = fs.write_file(out_path, g_bundle_buf[0..blen]) ?? 0usize
+    if wrote != blen { return 0 }
+    let _ = RecordCheckpoint(t, dig[0..64], actor_id, kind, blen as i64, now_ms)
+    return c_copy(digest_out, dig[0..64])
+}
+
+func CreateGoldenSnapshot(cluster_dir: str, t: &mut Tables, src_dir: str, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw {
+    return save_bundle_from_dir(cluster_dir, t, src_dir, b"golden", b"golden", now_ms, digest_out)
+}
+
+func CheckpointActorWorkspace(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw {
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+    return save_bundle_from_dir(cluster_dir, t, ws, actor_id, b"delta", now_ms, digest_out)
+}
+
+func RestoreWorkspaceBundle(cluster_dir: str, actor_id: []u8, digest: []u8) -> bool uses /fs:rw {
+    if digest.len == 0 {
+        let _ = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+        return true
+    }
+    var bp: [512]u8
+    let bpath = checkpoint_file_path(cluster_dir, digest, bp[0..512])
+    let blen_i = read_file_bytes(bpath, g_bundle_buf[0..g_bundle_buf.len])
+    if blen_i < 8 { return false }
+    let blen = blen_i as usize
+    if g_bundle_buf[0] != 69u8 || g_bundle_buf[1] != 85u8 || g_bundle_buf[2] != 83u8 ||
+        g_bundle_buf[3] != 66u8 || g_bundle_buf[4] != 49u8 || g_bundle_buf[5] != 0u8 {
+        return false
+    }
+    let fcount = get_u16le(g_bundle_buf[0..blen], 6) as usize
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+    var pos = 8usize
+    for _i in 0usize..fcount {
+        if pos + 2 > blen { return false }
+        let nlen = get_u16le(g_bundle_buf[0..blen], pos) as usize
+        pos = pos + 2
+        if pos + nlen + 4 > blen { return false }
+        let nm = g_bundle_buf[pos..pos + nlen]
+        pos = pos + nlen
+        let flen = get_u32le(g_bundle_buf[0..blen], pos) as usize
+        pos = pos + 4
+        if pos + flen > blen { return false }
+        var fp: [512]u8
+        let target_path = c_join(ws, str.from_bytes(nm), fp[0..512])
+        let wrote = fs.write_file(target_path, g_bundle_buf[pos..pos + flen]) ?? 0usize
+        if wrote != flen { return false }
+        pos = pos + flen
+    }
+    return true
+}
+
+func EvictActorWorkspace(cluster_dir: str, actor_id: []u8) uses /fs:rw {
+    let ws = actor_workspace_path(cluster_dir, actor_id, g_ws_buf[0..512])
+    let raw_n = fs.list(ws, g_dir_buf[0..65536]) ?? 0usize
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = get_u16le(g_dir_buf[0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n { break }
+        let dtype = g_dir_buf[off + 18]
+        var end = off + 19
+        while end < off + reclen && g_dir_buf[end] != 0u8 { end = end + 1 }
+        let nm = g_dir_buf[off + 19..end]
+        if nm.len > 0 && !c_eq(nm, b".") && !c_eq(nm, b"..") && (dtype == 8u8 || dtype == 0u8) {
+            var fp: [512]u8
+            let fpath = c_join(ws, str.from_bytes(nm), fp[0..512])
+            fs.unlink(fpath)
+        }
+        off = off + reclen
+    }
+}
+
+// --- Gateway Policy (Default-Deny Egress + Exact Micro-USD Budgets) ---
+
+func HostAllowedByGateway(allowlist_csv: []u8, host: []u8) -> bool {
+    if host.len == 0 { return true }
+    if allowlist_csv.len == 0 { return false }
+    var start = 0usize
+    while start < allowlist_csv.len {
+        while start < allowlist_csv.len && (allowlist_csv[start] == 32u8 || allowlist_csv[start] == 44u8) {
+            start = start + 1
+        }
+        var end = start
+        while end < allowlist_csv.len && allowlist_csv[end] != 44u8 && allowlist_csv[end] != 32u8 {
+            end = end + 1
+        }
+        if end > start {
+            let pat = allowlist_csv[start..end]
+            if c_eq(pat, b"*") || c_eq(pat, host) {
+                return true
+            }
+            if pat.len > 2 && pat[0] == 42u8 && pat[1] == 46u8 {
+                let suf = pat[1..pat.len] // ".suffix"
+                if host.len > suf.len {
+                    let off = host.len - suf.len
+                    if c_eq(host[off..host.len], suf) {
+                        return true
+                    }
+                }
+            }
+        }
+        start = end + 1
+    }
+    return false
+}
+
+func ExecInActor(
+    cluster_dir: str,
+    t: &mut Tables,
+    actor_id: []u8,
+    argv: []str,
+    cost_micros: i64,
+    egress_host: []u8,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+    *out_len = 0
+    if argv.len == 0 { return 1 }
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow < 0 {
+        let msg = b"actor not found"
+        *out_len = c_copy(out_buf, msg)
+        return 1
+    }
+
+    // Resolve template -> gateway policy.
+    var tname: [128]u8
+    let tlen = deltadb_get(t.Actors, arow, 1, tname[0..128])
+    var gw_name: [128]u8
+    var gw_len = 0usize
+    if tlen > 0 {
+        let trow = FindRowByKey(t.Templates, tname[0..tlen])
+        if trow >= 0 {
+            gw_len = deltadb_get(t.Templates, trow, 3, gw_name[0..128])
+        }
+    }
+
+    var secrets_csv: [512]u8
+    var secrets_len = 0usize
+    if gw_len > 0 {
+        let grow = FindRowByKey(t.Gateways, gw_name[0..gw_len])
+        if grow >= 0 {
+            var allow_buf: [1024]u8
+            let alen = deltadb_get(t.Gateways, grow, 1, allow_buf[0..1024])
+            if egress_host.len > 0 && !HostAllowedByGateway(allow_buf[0..alen], egress_host) {
+                let msg = b"EUS5102: gateway egress denied"
+                *out_len = c_copy(out_buf, msg)
+                return 51
+            }
+            secrets_len = deltadb_get(t.Gateways, grow, 2, secrets_csv[0..512])
+            let budget = GetCellInt(grow, 3)
+            let spent = GetCellInt(grow, 4)
+            if budget > 0 && spent + cost_micros > budget {
+                let msg = b"EUS5101: gateway budget exceeded"
+                *out_len = c_copy(out_buf, msg)
+                return 52
+            }
+            if cost_micros > 0 {
+                let new_spent = spent + cost_micros
+                var nb: [32]u8
+                let _ = UpsertGateway(
+                    t,
+                    gw_name[0..gw_len],
+                    allow_buf[0..alen],
+                    secrets_csv[0..secrets_len],
+                    budget,
+                    new_spent,
+                )
+                let _ = nb
+            }
+        }
+    }
+
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+
+    // Build scrubbed /usr/bin/env argv with only gateway-granted secrets.
+    // Options (-i, -C <ws>) must precede NAME=VALUE assignments for GNU env.
+    var wrap: [64]str
+    var wn = 0usize
+    wrap[wn] = "-i"; wn = wn + 1
+    wrap[wn] = "-C"; wn = wn + 1
+    wrap[wn] = ws; wn = wn + 1
+    wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
+    var hp = c_copy(g_home_env_buf[0..544], b"HOME=")
+    hp = hp + c_copy(g_home_env_buf[hp..544], ws.as_bytes())
+    wrap[wn] = str.from_bytes(g_home_env_buf[0..hp]); wn = wn + 1
+    var ap = c_copy(g_actor_env_buf[0..192], b"EUSOCIA_ACTOR_ID=")
+    ap = ap + c_copy(g_actor_env_buf[ap..192], actor_id)
+    wrap[wn] = str.from_bytes(g_actor_env_buf[0..ap]); wn = wn + 1
+
+    // Inject only explicitly granted secrets from host env.
+    var s_idx = 0usize
+    var sc = 0usize
+    while sc < secrets_len && s_idx < 16 && wn < 40 {
+        while sc < secrets_len && (secrets_csv[sc] == 32u8 || secrets_csv[sc] == 44u8) { sc = sc + 1 }
+        var se = sc
+        while se < secrets_len && secrets_csv[se] != 44u8 && secrets_csv[se] != 32u8 { se = se + 1 }
+        if se > sc {
+            let sname = str.from_bytes(secrets_csv[sc..se])
+            let sval = os.env(sname) ?? ""
+            if sval.len > 0 {
+                var ep = c_copy(g_env_entries[s_idx][0..256], secrets_csv[sc..se])
+                if ep < 256 { g_env_entries[s_idx][ep] = 61u8; ep = ep + 1 }
+                ep = ep + c_copy(g_env_entries[s_idx][ep..256], sval.as_bytes())
+                wrap[wn] = str.from_bytes(g_env_entries[s_idx][0..ep])
+                wn = wn + 1
+                s_idx = s_idx + 1
+            }
+        }
+        sc = se + 1
+    }
+
+    for i in 0usize..argv.len {
+        if wn < 64 {
+            wrap[wn] = argv[i]
+            wn = wn + 1
+        }
+    }
+
+    var n = 0usize
+    let rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_exec_out[0..g_exec_out.len], &mut n, 60000) ?? -1i32
+    *out_len = c_copy(out_buf, g_exec_out[0..n])
+    return rc
+}
+
+func deltadb_get(tid: i32, row: i32, cid: i32, mut dst: []mut u8) -> usize {
+    let _ = tid
+    return tbl_get_cell_wrap(row, cid, dst)
+}

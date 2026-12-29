@@ -17,7 +17,27 @@ dist/eusocia init
 dist/eusocia check pipeline.eus
 dist/eusocia explain pipeline.eus
 dist/eusocia run --format json pipeline.eus
+
+# Durable ops, adapters & persistent DeltaDB history
+dist/eusocia adapters pin --dialect demo --command ./demo-adapter --schema demo.adapter.schema.json
+dist/eusocia recover --resume
+dist/eusocia backfill --param day --range 1..3 --dry-run pipeline.eus
+dist/eusocia cron install --every 1h --name my-job pipeline.eus
+dist/eusocia history list --format json
+dist/eusocia history search ok
+dist/eusocia history compact --keep 10
+
+# Persistent DeltaDB Kubernetes / Agent-Substrate orchestrator
 dist/eusocia cluster self-check
+dist/eusocia cluster apply manifest.json
+dist/eusocia cluster snapshot --from ./seed-workspace
+dist/eusocia cluster reconcile
+dist/eusocia cluster claim --template kuda-coder --pool coders
+dist/eusocia cluster invoke <actor-id> -- /bin/sh -c 'echo hello'
+dist/eusocia cluster suspend <actor-id>
+dist/eusocia cluster route --capabilities kuda,linux,sql
+dist/eusocia cluster submit pipeline.eus
+dist/eusocia cluster serve --listen 127.0.0.1:7895
 ```
 
 `init` creates [pipeline.eus](examples/pipeline.eus) in the current directory and refuses to overwrite a file. The example runs `echo` from your path. On Windows, use a shell environment with an `echo` executable or change `argv` to a command on your path.
@@ -67,7 +87,7 @@ pipeline "orders" {
 }
 ```
 
-Run `go run ./cmd/eusocia run examples/partitions.eus` from the repository root.
+Run `./dist/eusocia run examples/partitions.eus` from the repository root.
 
 `after [prepare, validate]` is equivalent to `after prepare, validate`.
 

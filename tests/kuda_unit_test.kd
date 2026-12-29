@@ -2,6 +2,7 @@
 pkg main
 
 import (
+    eusocia.adapter
     eusocia.cluster
     eusocia.compile
     eusocia.dataset
@@ -97,11 +98,29 @@ func test_deltadb_history_and_cluster() -> i32 {
     if htbl < 0 { return 501 }
     if history.DeltaDBRecordRun(htbl, 1, b"run-1", b"ci", b"abc", b"ok", b"500") < 0 { return 502 }
     var out: [512]u8
-    if cluster.SelfCheck(out[0..512]) != 0 { return 503 }
+    let crc = cluster.SelfCheck(out[0..512])
+    if crc != 0 { return 500 + crc }
     return 0
 }
 
-func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+func test_adapter_pin_roundtrip() -> i32 {
+    var l: adapter.Lockfile
+    adapter.Reset(&mut l)
+    var buf: [4096]u8
+    if !adapter.PinEntry(&mut l, "demo", "demo-adp", "kuda.toml", "") {
+        return 601
+    }
+    if adapter.FindByDialect(&l, b"demo") != 0 { return 602 }
+    if !adapter.VerifyEntry(&l, 0) { return 603 }
+    let wn = adapter.WriteLockfileJSON(&l, buf[0..4096])
+    if wn == 0 { return 604 }
+    var l2: adapter.Lockfile
+    if !adapter.ParseLockfile(buf[0..wn], &mut l2) { return 605 }
+    if l2.Count != 1 || !adapter.VerifyEntry(&l2, 0) { return 606 }
+    return 0
+}
+
+func main() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
     rc = test_compile_and_hash()
@@ -110,6 +129,8 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
     if rc != 0 { eprintln("FAIL test_dataset code={}", rc); return rc }
     rc = test_deltadb_history_and_cluster()
     if rc != 0 { eprintln("FAIL test_deltadb_history_and_cluster code={}", rc); return rc }
+    rc = test_adapter_pin_roundtrip()
+    if rc != 0 { eprintln("FAIL test_adapter_pin_roundtrip code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

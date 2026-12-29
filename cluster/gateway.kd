@@ -1,0 +1,429 @@
+// L7 Wake-on-Request Router, .eus DAG Submitter, and HTTP Control Plane API.
+pkg cluster
+
+import (
+    deltadb.storage
+    eusocia.ir
+    std.http
+    std.json
+)
+
+var g_http_req: [65536]u8
+var g_http_resp: [262144]u8
+var g_gw_out: [65536]u8
+
+// InvokeActor routes a call to an actor. If the actor is suspended, it transparently
+// restores the actor's content-addressed workspace bundle onto a Ready node slot
+// (wake-on-request) before running argv under Gateway egress/budget policies.
+func InvokeActor(
+    cluster_dir: str,
+    t: &mut Tables,
+    actor_id: []u8,
+    argv: []str,
+    cost_micros: i64,
+    egress_host: []u8,
+    now_ms: i64,
+    mut woke_out: &mut bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+    *woke_out = false
+    *out_len = 0
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow < 0 {
+        let msg = b"actor not found"
+        *out_len = c_copy(out_buf, msg)
+        return -1
+    }
+    var st_b: [32]u8
+    let st_n = storage.TblGetCell(arow, 3, st_b[0..32])
+    if c_eq(st_b[0..st_n], b"suspended") || c_eq(st_b[0..st_n], b"cold") {
+        var node_id_b: [128]u8
+        let nrow = find_ready_node(t, node_id_b[0..128])
+        if nrow < 0 {
+            let msg = b"no ready node capacity"
+            *out_len = c_copy(out_buf, msg)
+            return -2
+        }
+        let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+        var ckpt_b: [64]u8
+        let ckpt_n = storage.TblGetCell(arow, 5, ckpt_b[0..64])
+        if !RestoreWorkspaceBundle(cluster_dir, actor_id, ckpt_b[0..ckpt_n]) {
+            let msg = b"failed to restore checkpoint bundle"
+            *out_len = c_copy(out_buf, msg)
+            return -3
+        }
+        let _ = storage.TblSetCell(arow, 3, b"active")
+        let _ = storage.TblSetCell(arow, 4, node_id_b[0..node_id_n])
+        node_adjust_used(t, node_id_b[0..node_id_n], 1)
+        *woke_out = true
+    }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(arow, 6, fmt_i64(now_ms, nb[0..32]))
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
+    return ExecInActor(cluster_dir, t, actor_id, argv, cost_micros, egress_host, out_buf, out_len)
+}
+
+func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw {
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow < 0 { return 0 }
+    var node_b: [128]u8
+    let node_n = storage.TblGetCell(arow, 4, node_b[0..128])
+    let dn = CheckpointActorWorkspace(cluster_dir, t, actor_id, now_ms, digest_out)
+    EvictActorWorkspace(cluster_dir, actor_id)
+    if dn > 0 {
+        let _ = storage.TblSetCell(arow, 5, digest_out[0..dn])
+    }
+    var st_b: [32]u8
+    let st_n = storage.TblGetCell(arow, 3, st_b[0..32])
+    let _ = storage.TblSetCell(arow, 3, b"suspended")
+    let _ = storage.TblSetCell(arow, 4, b"")
+    var nb: [32]u8
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
+    if node_n > 0 && !c_eq(st_b[0..st_n], b"suspended") {
+        node_adjust_used(t, node_b[0..node_n], -1)
+    }
+    return dn
+}
+
+func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> bool uses /fs:rw {
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow < 0 { return false }
+    var st_b: [32]u8
+    let st_n = storage.TblGetCell(arow, 3, st_b[0..32])
+    if c_eq(st_b[0..st_n], b"active") { return true }
+    var node_id_b: [128]u8
+    let nrow = find_ready_node(t, node_id_b[0..128])
+    if nrow < 0 { return false }
+    let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+    var ckpt_b: [64]u8
+    let ckpt_n = storage.TblGetCell(arow, 5, ckpt_b[0..64])
+    if !RestoreWorkspaceBundle(cluster_dir, actor_id, ckpt_b[0..ckpt_n]) {
+        return false
+    }
+    let _ = storage.TblSetCell(arow, 3, b"active")
+    let _ = storage.TblSetCell(arow, 4, node_id_b[0..node_id_n])
+    var nb: [32]u8
+    let _ = storage.TblSetCell(arow, 6, fmt_i64(now_ms, nb[0..32]))
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
+    node_adjust_used(t, node_id_b[0..node_id_n], 1)
+    return true
+}
+
+func ir_node_attr(p: &ir.Program, n: &ir.Node, name: str) -> u32 {
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, name) {
+            return a.ExprIdx
+        }
+    }
+    return ir.NONE_IDX
+}
+
+func ir_expr_str(p: &ir.Program, ei: u32) -> str {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount { return "" }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+        let v = p.Values[ex.LitIdx as usize]
+        if v.Kind == ir.ValueKind.String || v.Kind == ir.ValueKind.Command || v.Kind == ir.ValueKind.Path {
+            return ir.GetStr(p, v.Text)
+        }
+    }
+    return ""
+}
+
+// SubmitProgram lowers an ir.Program into DeltaDB resources (Gateway, WorkerPool,
+// ActorTemplate, WorkflowRun, SandboxClaim) and executes its DAG steps inside a
+// claimed sandbox actor.
+func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+    var pipe_b: [128]u8
+    var pipe_n = c_copy(pipe_b[0..128], ir.GetBytes(p, p.Metadata.Name))
+    if pipe_n == 0 { pipe_n = c_copy(pipe_b[0..128], b"pipeline") }
+
+    var phash: [64]u8
+    let phlen = ir.SemanticHash(p, phash[0..64])
+
+    var budget = 0i64
+    if p.RootRegion != ir.NONE_IDX && (p.RootRegion as usize) < p.RegionCount {
+        let rr = p.Regions[p.RootRegion as usize]
+        if rr.Controls.HasBudget {
+            budget = rr.Controls.BudgetMicros
+        }
+    }
+
+    var gw_id_b: [160]u8
+    var gp = c_copy(gw_id_b[0..160], b"gw-")
+    gp = gp + c_copy(gw_id_b[gp..160], pipe_b[0..pipe_n])
+    var tmpl_id_b: [160]u8
+    var tp = c_copy(tmpl_id_b[0..160], b"tmpl-")
+    tp = tp + c_copy(tmpl_id_b[tp..160], pipe_b[0..pipe_n])
+
+    var run_id_b: [64]u8
+    var rp = c_copy(run_id_b[0..64], b"crun-")
+    var nb: [32]u8
+    rp = rp + c_copy(run_id_b[rp..64], fmt_u64((clock.mono_ns() ^ (now_ms as u64)) & 0xffffffffu64, nb[0..32]))
+
+    var claim_id_b: [96]u8
+    var cp = c_copy(claim_id_b[0..96], b"claim-")
+    cp = cp + c_copy(claim_id_b[cp..96], run_id_b[0..rp])
+
+    let _ = UpsertGateway(t, gw_id_b[0..gp], b"*", b"", budget, 0)
+    let _ = UpsertPool(t, b"pool-default", b"local", 1, 16, b"Ready")
+    let _ = UpsertTemplate(t, tmpl_id_b[0..tp], b"local", b"", gw_id_b[0..gp], b"pool-default", 60000, b"", b"local,sh")
+    let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe_b[0..pipe_n], phash[0..phlen], b"running", 0)
+    let _ = CreateClaim(t, claim_id_b[0..cp], tmpl_id_b[0..tp], b"pool-default", now_ms)
+
+    var stats: ReconcileStats
+    let _ = ReconcileOnce(cluster_dir, t, now_ms, 60000, &mut stats)
+
+    let crow = FindRowByKey(t.Claims, claim_id_b[0..cp])
+    var actor_id_b: [128]u8
+    var actor_id_n = 0usize
+    if crow >= 0 {
+        actor_id_n = storage.TblGetCell(crow, 3, actor_id_b[0..128])
+    }
+    if actor_id_n == 0 {
+        let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe_b[0..pipe_n], phash[0..phlen], b"domain_failed", 0)
+        let _ = Save(cluster_dir)
+        return 1
+    }
+
+    // Execute DAG nodes in dependency order inside the claimed actor.
+    var done: [256]bool
+    for i in 0usize..256 { done[i] = false }
+    var failed = false
+    var total_cost = 0i64
+    var agg_out_len = 0usize
+    var agg_out: [8192]u8
+
+    var progress = true
+    while progress && !failed {
+        progress = false
+        for i in 0usize..p.NodeCount {
+            if i >= 256 || done[i] { continue }
+            let n = p.Nodes[i]
+            var ready = true
+            for ei in 0usize..p.EdgeCount {
+                let e = p.Edges[ei]
+                if e.Kind == ir.EdgeKind.Mention { continue }
+                if ir.StrEq(p, e.To.Node, n.ID) {
+                    let fidx = ir.FindNodeByID(p, ir.GetBytes(p, e.From.Node))
+                    if fidx != ir.NONE_IDX && (fidx as usize) < 256 && !done[fidx as usize] {
+                        ready = false
+                    }
+                }
+            }
+            if !ready { continue }
+            let argv_ex = ir_node_attr(p, &n, "argv")
+            let cmd_ex = ir_node_attr(p, &n, "command")
+            let cost_ex = ir_node_attr(p, &n, "cost")
+            var step_cost = 0i64
+            if cost_ex != ir.NONE_IDX {
+                let cex = p.Exprs[cost_ex as usize]
+                if cex.Kind == ir.ExprKind.Literal && cex.LitIdx != ir.NONE_IDX {
+                    let cv = p.Values[cex.LitIdx as usize]
+                    if cv.Kind == ir.ValueKind.Money {
+                        step_cost = cv.MoneyMicros
+                    }
+                }
+            }
+            var woke = false
+            var slen = 0usize
+            var rc = 0i32
+            if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
+                let lex = p.Exprs[argv_ex as usize]
+                var args: [32]str
+                var ac = 0usize
+                for j in 0u32..lex.ArgCount {
+                    if ac < 32 {
+                        args[ac] = ir_expr_str(p, p.ExprArgs[(lex.ArgStart + j) as usize])
+                        ac = ac + 1
+                    }
+                }
+                rc = InvokeActor(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], step_cost, b"", now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+            } else if cmd_ex != ir.NONE_IDX {
+                var sargs: [3]str
+                sargs[0] = "/bin/sh"
+                sargs[1] = "-c"
+                sargs[2] = ir_expr_str(p, cmd_ex)
+                rc = InvokeActor(cluster_dir, t, actor_id_b[0..actor_id_n], sargs[0..3], step_cost, b"", now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+            }
+            agg_out_len = agg_out_len + c_copy(agg_out[agg_out_len..8192], g_gw_out[0..slen])
+            if rc != 0 {
+                failed = true
+                break
+            }
+            total_cost = total_cost + step_cost
+            done[i] = true
+            progress = true
+        }
+    }
+
+    var final_status = b"ok"
+    if failed { final_status = b"domain_failed" }
+    let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe_b[0..pipe_n], phash[0..phlen], final_status, total_cost)
+    let _ = Save(cluster_dir)
+
+    var w = json.JsonInit(out_json.len)
+    json.ObjBegin(&mut w, out_json)
+    json.Key(&mut w, out_json, b"run_id")
+    json.StrVal(&mut w, out_json, run_id_b[0..rp])
+    json.Key(&mut w, out_json, b"actor_id")
+    json.StrVal(&mut w, out_json, actor_id_b[0..actor_id_n])
+    json.Key(&mut w, out_json, b"claim_id")
+    json.StrVal(&mut w, out_json, claim_id_b[0..cp])
+    json.Key(&mut w, out_json, b"status")
+    json.StrVal(&mut w, out_json, final_status)
+    json.Key(&mut w, out_json, b"cost_micros")
+    json.I64Val(&mut w, out_json, total_cost)
+    json.Key(&mut w, out_json, b"stdout")
+    json.StrVal(&mut w, out_json, agg_out[0..agg_out_len])
+    json.ObjEnd(&mut w, out_json)
+    if w.pos < out_json.len { out_json[w.pos] = 0u8 }
+    if failed { return 1 }
+    return 0
+}
+
+func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let ln = http.Bind(listen_addr)
+    if ln.err != 0 {
+        eprintln("eusocia cluster serve: bind failed on {}", listen_addr)
+        return 1
+    }
+    let listener = ln.val
+    var t: Tables
+    if !LoadOrInit(cluster_dir, &mut t) {
+        eprintln("eusocia cluster serve: failed to load cluster state from {}", cluster_dir)
+        return 1
+    }
+    println("eusocia cluster control plane: http://{}", listen_addr)
+    while true {
+        let conn = net.accept(listener.fd) ?? -1i32
+        if conn < 0 { continue }
+        let req_opt = http.ReadRequest(conn, g_http_req[0..g_http_req.len], 5000)
+        if req_opt.is_none() {
+            net.close(conn)
+            continue
+        }
+        let req = req_opt.unwrap_or(http.Request.{})
+        let ps = str.from_bytes(http.StripQuery(req.target))
+        let now_ms = (clock.wall_ns() / 1000000u64) as i64
+        let _ = LoadOrInit(cluster_dir, &mut t)
+
+        if ps == "/healthz" {
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\"}")
+        } else if ps == "/api/v1/status" {
+            let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+        } else if str.starts_with(ps, "/api/v1/") && req.method == http.Method.Get {
+            let kind = str.slice(ps, 8, ps.len)
+            let n = WriteResourceJSON(&t, kind, g_http_resp[0..g_http_resp.len])
+            if n > 0 {
+                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+            } else {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"unknown resource\"}")
+            }
+        } else if ps == "/api/v1/apply" && req.method == http.Method.Post {
+            let applied = ApplyManifestJSON(&mut t, req.body, now_ms)
+            let _ = Save(cluster_dir)
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"applied")
+            json.I64Val(&mut w, g_http_resp[0..g_http_resp.len], applied as i64)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"revision")
+            json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], t.Revision)
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/reconcile" && req.method == http.Method.Post {
+            var stats: ReconcileStats
+            let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
+            let _ = Save(cluster_dir)
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"evicted_nodes")
+            json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], stats.EvictedNodes as u64)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"warm_spawned")
+            json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], stats.WarmSpawned as u64)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"claims_bound")
+            json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], stats.ClaimsBound as u64)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"idle_suspended")
+            json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], stats.IdleSuspended as u64)
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/claims" && req.method == http.Method.Post {
+            var cid_b: [96]u8
+            var cid_n = c_copy(cid_b[0..96], j_str(req.body, b"id"))
+            if cid_n == 0 {
+                var nb: [32]u8
+                cid_n = c_copy(cid_b[0..96], b"claim-")
+                cid_n = cid_n + c_copy(cid_b[cid_n..96], fmt_u64(t.Revision + 1u64, nb[0..32]))
+            }
+            let tmpl = j_str(req.body, b"template")
+            var pool = j_str(req.body, b"pool")
+            if pool.len == 0 { pool = b"default" }
+            let _ = CreateClaim(&mut t, cid_b[0..cid_n], tmpl, pool, now_ms)
+            var stats: ReconcileStats
+            let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
+            let _ = Save(cluster_dir)
+            let crow = FindRowByKey(t.Claims, cid_b[0..cid_n])
+            var aid_b: [128]u8
+            var aid_n = 0usize
+            if crow >= 0 {
+                aid_n = storage.TblGetCell(crow, 3, aid_b[0..128])
+            }
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"id")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], cid_b[0..cid_n])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"actor_id")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], aid_b[0..aid_n])
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/actors/suspend" && req.method == http.Method.Post {
+            let aid = j_str(req.body, b"actor_id")
+            var dig: [64]u8
+            let dn = SuspendActor(cluster_dir, &mut t, aid, now_ms, dig[0..64])
+            let _ = Save(cluster_dir)
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], dn > 0)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"checkpoint")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], dig[0..dn])
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/actors/invoke" && req.method == http.Method.Post {
+            let aid = j_str(req.body, b"actor_id")
+            let cmd = str.from_bytes(j_str(req.body, b"command"))
+            let cost = j_i64(req.body, b"cost_micros", 0i64)
+            let egress = j_str(req.body, b"egress_host")
+            var sargs: [3]str
+            sargs[0] = "/bin/sh"
+            sargs[1] = "-c"
+            sargs[2] = cmd
+            var woke = false
+            var slen = 0usize
+            let rc = InvokeActor(cluster_dir, &mut t, aid, sargs[0..3], cost, egress, now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+            let _ = Save(cluster_dir)
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], rc == 0)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"exit_code")
+            json.I64Val(&mut w, g_http_resp[0..g_http_resp.len], rc as i64)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"woke")
+            json.BoolVal(&mut w, g_http_resp[0..g_http_resp.len], woke)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stdout")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_gw_out[0..slen])
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else {
+            let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+        }
+        net.close(conn)
+    }
+    return 0
+}

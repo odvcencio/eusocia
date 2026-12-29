@@ -24,6 +24,7 @@ struct NodeState {
     ExitCode: i32,
     CostMicros: i64,
     Attempts: u32,
+    Started: bool,
     Done: bool,
     WaitKind: [32]u8,
     WaitKindLen: usize,
@@ -123,6 +124,7 @@ func FindOrAddNode(s: &mut RunState, node_id: []u8) -> usize {
     s.Nodes[idx].ExitCode = 0
     s.Nodes[idx].CostMicros = 0
     s.Nodes[idx].Attempts = 0
+    s.Nodes[idx].Started = false
     s.Nodes[idx].Done = false
     s.Nodes[idx].WaitKindLen = 0
     s.Nodes[idx].WaitMsgLen = 0
@@ -450,10 +452,56 @@ func LoadState(runs_dir: str, run_id: str, s: &mut RunState) -> bool uses /fs:ro
             pos = json.SkipWs(data, vspan.end)
         }
     }
+    // Replay journal.jsonl to detect interrupted nodes (node_started without node_completed).
+    var jbuf: [600]u8
+    let jpath = join_path(dir, "journal.jsonl", jbuf[0..600])
+    let jfd = fs.open_ro(jpath) ?? -1i32
+    if jfd >= 0 {
+        let jsz = fs.fsize(jfd) ?? 0u64
+        if jsz > 0u64 && jsz <= (g_state_buf.len as u64) {
+            let jn = jsz as usize
+            var joff = 0usize
+            while joff < jn {
+                let jgot = fs.pread(jfd, joff as u64, g_state_buf[joff..jn]) ?? 0usize
+                if jgot == 0 { break }
+                joff = joff + jgot
+            }
+            var lpos = 0usize
+            while lpos < joff {
+                var lend = lpos
+                while lend < joff && g_state_buf[lend] != 10u8 { lend = lend + 1 }
+                let line = g_state_buf[lpos..lend]
+                if line.len > 2 && line[0] == 123u8 {
+                    let evk = json_field_str(line, b"kind")
+                    let evn = json_field_str(line, b"node_id")
+                    if evn.len > 0 {
+                        if bytes_eq(evk, b"node_started") {
+                            let ni = FindOrAddNode(s, evn)
+                            s.Nodes[ni].Started = true
+                        } else if bytes_eq(evk, b"node_completed") {
+                            let ni = FindOrAddNode(s, evn)
+                            s.Nodes[ni].Started = false
+                        }
+                    }
+                }
+                lpos = lend + 1
+            }
+        }
+        fs.close(jfd)
+    }
     return true
 }
 
 func RecordEvent(runs_dir: str, s: &mut RunState, kind: str, node_id: []u8, status: []u8, msg: []u8) -> bool uses /fs:rw, /clock:ro {
+    if node_id.len > 0 {
+        if kind == "node_started" {
+            let ni = FindOrAddNode(s, node_id)
+            s.Nodes[ni].Started = true
+        } else if kind == "node_completed" {
+            let ni = FindOrAddNode(s, node_id)
+            s.Nodes[ni].Started = false
+        }
+    }
     s.Seq = s.Seq + 1u64
     s.Revision = s.Revision + 1u64
     var tbuf: [64]u8
@@ -542,4 +590,31 @@ func ReleaseClaim(runs_dir: str, run_id: str) uses /fs:rw {
     var pbuf: [600]u8
     let cpath = join_path(dir, "claim.json", pbuf[0..600])
     fs.unlink(cpath)
+}
+
+func IsClaimLive(runs_dir: str, run_id: str) -> bool uses /fs:ro {
+    var dbuf: [512]u8
+    let dir = join_path(runs_dir, run_id, dbuf[0..512])
+    var pbuf: [600]u8
+    let cpath = join_path(dir, "claim.json", pbuf[0..600])
+    if !fs.exists(cpath) { return false }
+    let fd = fs.open_ro(cpath) ?? -1i32
+    if fd < 0 { return false }
+    var rbuf: [128]u8
+    let n = fs.pread(fd, 0u64, rbuf[0..128]) ?? 0usize
+    fs.close(fd)
+    let pf = json.Field(rbuf[0..n], b"pid")
+    if pf.err != 0 { return false }
+    let pv = json.ScanI64(rbuf[0..n], pf.val.start)
+    if pv.is_none() { return false }
+    let pid = pv.unwrap_or(json.JsonI64.{ val: 0, end: 0 }).val
+    if pid <= 0 { return false }
+    var ppath: [64]u8
+    var pp = copy_fixed(ppath[0..64], b"/proc/")
+    var tmp: [24]u8
+    var vn = 0usize
+    var v = pid as u64
+    while v > 0u64 { tmp[vn] = 48u8 + ((v % 10u64) as u8); v = v / 10u64; vn = vn + 1 }
+    while vn > 0 { vn = vn - 1; ppath[pp] = tmp[vn]; pp = pp + 1 }
+    return fs.exists(str.from_bytes(ppath[0..pp]))
 }

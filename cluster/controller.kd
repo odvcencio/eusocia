@@ -1,0 +1,281 @@
+// Level-triggered Kubernetes-style Reconciliation Controller over DeltaDB.
+// Manages node lease expiry, zero-cost idle actor checkpoint+eviction,
+// warm-pool sizing from golden snapshots, and indexed SandboxClaim binding.
+pkg cluster
+
+import (
+    deltadb.storage
+)
+
+var g_ctrl_rows: [256]u32
+var g_ctrl_rows2: [256]u32
+var g_ctrl_rows3: [256]u32
+
+struct ReconcileStats {
+    EvictedNodes: u32,
+    RescheduledActors: u32,
+    WarmSpawned: u32,
+    ClaimsBound: u32,
+    IdleSuspended: u32,
+}
+
+func tbl_get_cell_wrap(row: i32, cid: i32, mut dst: []mut u8) -> usize {
+    return storage.TblGetCell(row, cid, dst)
+}
+
+func find_ready_node(t: &Tables, mut out_id: []mut u8) -> i32 {
+    let n = storage.TblSelectEq(t.Nodes, 6, b"Ready", g_ctrl_rows3[0..256])
+    for i in 0u32..n {
+        let row = g_ctrl_rows3[i as usize] as i32
+        let cap_v = GetCellInt(row, 2)
+        let used_v = GetCellInt(row, 3)
+        if used_v < cap_v {
+            let _ = storage.TblGetCell(row, 0, out_id)
+            return row
+        }
+    }
+    return -1
+}
+
+func node_adjust_used(t: &mut Tables, node_id: []u8, delta: i64) {
+    if node_id.len == 0 { return }
+    let nrow = FindRowByKey(t.Nodes, node_id)
+    if nrow < 0 { return }
+    var used = GetCellInt(nrow, 3) + delta
+    if used < 0 { used = 0 }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(nrow, 3, fmt_i64(used, nb[0..32]))
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(nrow, 7, fmt_u64(rev, nb[0..32]))
+}
+
+func build_actor_id(prefix: []u8, label: []u8, rev: u64, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, prefix)
+    if label.len > 0 {
+        p = p + c_copy(dst[p..dst.len], label)
+        if p < dst.len { dst[p] = 45u8; p = p + 1 }
+    }
+    var nb: [32]u8
+    let rb = fmt_u64(rev, nb[0..32])
+    p = p + c_copy(dst[p..dst.len], rb)
+    return p
+}
+
+func ReconcileOnce(cluster_dir: str, t: &mut Tables, now_ms: i64, lease_ttl_ms: i64, stats: &mut ReconcileStats) -> bool uses /fs:rw {
+    if !t.Ready { return false }
+    stats.EvictedNodes = 0
+    stats.RescheduledActors = 0
+    stats.WarmSpawned = 0
+    stats.ClaimsBound = 0
+    stats.IdleSuspended = 0
+
+    // 0. Bootstrap default local node if none registered.
+    if storage.TblRowCount(t.Nodes) == 0u32 {
+        let _ = UpsertNode(t, b"local-0", b"127.0.0.1", 16, 0, b"local", now_ms, b"Ready")
+    }
+
+    // 1. Expired node lease detection & actor eviction.
+    let ncnt = storage.TblScan(t.Nodes, g_ctrl_rows[0..256])
+    for i in 0usize..ncnt {
+        let nrow = g_ctrl_rows[i] as i32
+        var st_b: [32]u8
+        let st_n = storage.TblGetCell(nrow, 6, st_b[0..32])
+        if c_eq(st_b[0..st_n], b"Ready") && lease_ttl_ms > 0 {
+            let hb = GetCellInt(nrow, 5)
+            if now_ms > hb && now_ms - hb > lease_ttl_ms {
+                var nid_b: [128]u8
+                let nid_n = storage.TblGetCell(nrow, 0, nid_b[0..128])
+                var nb: [32]u8
+                let _ = storage.TblSetCell(nrow, 6, b"NotReady")
+                let _ = storage.TblSetCell(nrow, 3, b"0")
+                let rev = next_rev(t)
+                let _ = storage.TblSetCell(nrow, 7, fmt_u64(rev, nb[0..32]))
+                stats.EvictedNodes = stats.EvictedNodes + 1u32
+
+                let acnt = storage.TblSelectEq(t.Actors, 4, nid_b[0..nid_n], g_ctrl_rows2[0..256])
+                for j in 0u32..acnt {
+                    let arow = g_ctrl_rows2[j as usize] as i32
+                    var ast_b: [32]u8
+                    let ast_n = storage.TblGetCell(arow, 3, ast_b[0..32])
+                    if c_eq(ast_b[0..ast_n], b"active") {
+                        let _ = storage.TblSetCell(arow, 3, b"suspended")
+                        let _ = storage.TblSetCell(arow, 4, b"")
+                        let arev = next_rev(t)
+                        let _ = storage.TblSetCell(arow, 7, fmt_u64(arev, nb[0..32]))
+                        stats.RescheduledActors = stats.RescheduledActors + 1u32
+                    } else if c_eq(ast_b[0..ast_n], b"warm") {
+                        let _ = storage.TblSetCell(arow, 3, b"terminated")
+                        let _ = storage.TblSetCell(arow, 4, b"")
+                        let arev = next_rev(t)
+                        let _ = storage.TblSetCell(arow, 7, fmt_u64(arev, nb[0..32]))
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Zero-cost idle reclaimer: checkpoint + evict active actors past idle_timeout_ms.
+    let active_n = storage.TblSelectEq(t.Actors, 3, b"active", g_ctrl_rows[0..256])
+    for i in 0u32..active_n {
+        let arow = g_ctrl_rows[i as usize] as i32
+        var tmpl_b: [128]u8
+        let tmpl_n = storage.TblGetCell(arow, 1, tmpl_b[0..128])
+        if tmpl_n == 0 { continue }
+        let trow = FindRowByKey(t.Templates, tmpl_b[0..tmpl_n])
+        if trow < 0 { continue }
+        let idle_to = GetCellInt(trow, 5)
+        let last_act = GetCellInt(arow, 6)
+        if idle_to > 0 && now_ms > last_act && (now_ms - last_act) >= idle_to {
+            var aid_b: [128]u8
+            let aid_n = storage.TblGetCell(arow, 0, aid_b[0..128])
+            var node_b: [128]u8
+            let node_n = storage.TblGetCell(arow, 4, node_b[0..128])
+            var dig_b: [64]u8
+            let dig_n = CheckpointActorWorkspace(cluster_dir, t, aid_b[0..aid_n], now_ms, dig_b[0..64])
+            EvictActorWorkspace(cluster_dir, aid_b[0..aid_n])
+            if dig_n > 0 {
+                let _ = storage.TblSetCell(arow, 5, dig_b[0..dig_n])
+            }
+            let _ = storage.TblSetCell(arow, 3, b"suspended")
+            let _ = storage.TblSetCell(arow, 4, b"")
+            var nb: [32]u8
+            let rev = next_rev(t)
+            let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
+            if node_n > 0 {
+                node_adjust_used(t, node_b[0..node_n], -1)
+            }
+            stats.IdleSuspended = stats.IdleSuspended + 1u32
+        }
+    }
+
+    // 3. Warm-pool maintainer: pre-boot actors from golden snapshots up to warm_target.
+    let pcnt = storage.TblScan(t.WorkerPools, g_ctrl_rows[0..256])
+    for i in 0usize..pcnt {
+        let prow = g_ctrl_rows[i] as i32
+        var pname_b: [128]u8
+        let pname_n = storage.TblGetCell(prow, 0, pname_b[0..128])
+        let warm_target = GetCellInt(prow, 2)
+        let max_c = GetCellInt(prow, 3)
+        if warm_target <= 0 { continue }
+
+        let pool_actors = storage.TblSelectEq(t.Actors, 2, pname_b[0..pname_n], g_ctrl_rows2[0..256])
+        var warm_cnt = 0i64
+        var live_cnt = 0i64
+        for j in 0u32..pool_actors {
+            var ast_b: [32]u8
+            let ast_n = storage.TblGetCell(g_ctrl_rows2[j as usize] as i32, 3, ast_b[0..32])
+            if c_eq(ast_b[0..ast_n], b"warm") {
+                warm_cnt = warm_cnt + 1
+                live_cnt = live_cnt + 1
+            } else if c_eq(ast_b[0..ast_n], b"active") || c_eq(ast_b[0..ast_n], b"cold") {
+                live_cnt = live_cnt + 1
+            }
+        }
+
+        // Find a template targeting this pool (via idx_tmpls_pool).
+        let tcnt = storage.TblSelectEq(t.Templates, 4, pname_b[0..pname_n], g_ctrl_rows2[0..256])
+        var tmpl_name_b: [128]u8
+        var tmpl_name_n = 0usize
+        var golden_b: [64]u8
+        var golden_n = 0usize
+        if tcnt > 0 {
+            let trow = g_ctrl_rows2[0] as i32
+            tmpl_name_n = storage.TblGetCell(trow, 0, tmpl_name_b[0..128])
+            golden_n = storage.TblGetCell(trow, 6, golden_b[0..64])
+        }
+
+        while warm_cnt < warm_target {
+            if max_c > 0 && live_cnt >= max_c { break }
+            var node_id_b: [128]u8
+            let nrow = find_ready_node(t, node_id_b[0..128])
+            if nrow < 0 { break }
+            let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+            var aid_b: [128]u8
+            let aid_n = build_actor_id(b"actor-", pname_b[0..pname_n], t.Revision + 1u64, aid_b[0..128])
+            let _ = RestoreWorkspaceBundle(cluster_dir, aid_b[0..aid_n], golden_b[0..golden_n])
+            let _ = UpsertActor(
+                t,
+                aid_b[0..aid_n],
+                tmpl_name_b[0..tmpl_name_n],
+                pname_b[0..pname_n],
+                b"warm",
+                node_id_b[0..node_id_n],
+                golden_b[0..golden_n],
+                now_ms,
+            )
+            node_adjust_used(t, node_id_b[0..node_id_n], 1)
+            warm_cnt = warm_cnt + 1
+            live_cnt = live_cnt + 1
+            stats.WarmSpawned = stats.WarmSpawned + 1u32
+        }
+    }
+
+    // 4. O(1) Indexed SandboxClaim binder (uses idx_claims_phase & idx_actors_state).
+    let pending_n = storage.TblSelectEq(t.Claims, 4, b"pending", g_ctrl_rows[0..256])
+    for i in 0u32..pending_n {
+        let crow = g_ctrl_rows[i as usize] as i32
+        var ctmpl_b: [128]u8
+        let ctmpl_n = storage.TblGetCell(crow, 1, ctmpl_b[0..128])
+        var cpool_b: [128]u8
+        let cpool_n = storage.TblGetCell(crow, 2, cpool_b[0..128])
+
+        // Try warm actor checkout first.
+        var bound_actor_b: [128]u8
+        var bound_actor_n = 0usize
+        let warm_n = storage.TblSelectEq(t.Actors, 3, b"warm", g_ctrl_rows2[0..256])
+        for j in 0u32..warm_n {
+            let arow = g_ctrl_rows2[j as usize] as i32
+            var at_b: [128]u8
+            let at_n = storage.TblGetCell(arow, 1, at_b[0..128])
+            var ap_b: [128]u8
+            let ap_n = storage.TblGetCell(arow, 2, ap_b[0..128])
+            if (ctmpl_n > 0 && c_eq(at_b[0..at_n], ctmpl_b[0..ctmpl_n])) ||
+                (cpool_n > 0 && c_eq(ap_b[0..ap_n], cpool_b[0..cpool_n])) {
+                bound_actor_n = storage.TblGetCell(arow, 0, bound_actor_b[0..128])
+                var nb: [32]u8
+                let _ = storage.TblSetCell(arow, 1, ctmpl_b[0..ctmpl_n])
+                let _ = storage.TblSetCell(arow, 3, b"active")
+                let _ = storage.TblSetCell(arow, 6, fmt_i64(now_ms, nb[0..32]))
+                let rev = next_rev(t)
+                let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
+                break
+            }
+        }
+
+        // Cold fallback if warm pool is empty.
+        if bound_actor_n == 0 {
+            var node_id_b: [128]u8
+            let nrow = find_ready_node(t, node_id_b[0..128])
+            if nrow < 0 { continue }
+            let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+            var golden_b: [64]u8
+            var golden_n = 0usize
+            let trow = FindRowByKey(t.Templates, ctmpl_b[0..ctmpl_n])
+            if trow >= 0 {
+                golden_n = storage.TblGetCell(trow, 6, golden_b[0..64])
+            }
+            bound_actor_n = build_actor_id(b"actor-cold-", cpool_b[0..cpool_n], t.Revision + 1u64, bound_actor_b[0..128])
+            let _ = RestoreWorkspaceBundle(cluster_dir, bound_actor_b[0..bound_actor_n], golden_b[0..golden_n])
+            let _ = UpsertActor(
+                t,
+                bound_actor_b[0..bound_actor_n],
+                ctmpl_b[0..ctmpl_n],
+                cpool_b[0..cpool_n],
+                b"active",
+                node_id_b[0..node_id_n],
+                golden_b[0..golden_n],
+                now_ms,
+            )
+            node_adjust_used(t, node_id_b[0..node_id_n], 1)
+        }
+
+        var nb: [32]u8
+        let _ = storage.TblSetCell(crow, 3, bound_actor_b[0..bound_actor_n])
+        let _ = storage.TblSetCell(crow, 4, b"bound")
+        let rev = next_rev(t)
+        let _ = storage.TblSetCell(crow, 6, fmt_u64(rev, nb[0..32]))
+        stats.ClaimsBound = stats.ClaimsBound + 1u32
+    }
+
+    return true
+}
