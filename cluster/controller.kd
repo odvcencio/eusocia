@@ -23,6 +23,8 @@ func tbl_get_cell_wrap(row: i32, cid: i32, mut dst: []mut u8) -> usize {
     return storage.TblGetCell(row, cid, dst)
 }
 
+var g_rr_cursor: usize = 0
+
 func find_ready_node(t: &Tables, mut out_id: []mut u8) -> i32 {
     let n = storage.TblSelectEq(t.Nodes, 6, b"Ready", g_ctrl_rows3[0..256])
     for i in 0u32..n {
@@ -30,6 +32,26 @@ func find_ready_node(t: &Tables, mut out_id: []mut u8) -> i32 {
         let cap_v = GetCellInt(row, 2)
         let used_v = GetCellInt(row, 3)
         if used_v < cap_v {
+            let _ = storage.TblGetCell(row, 0, out_id)
+            return row
+        }
+    }
+    return -1
+}
+
+// find_ready_node_rr selects a Ready node with free capacity round-robin so
+// parallel race/wave fan-out spreads across all local and remote worker nodes.
+func find_ready_node_rr(t: &Tables, mut out_id: []mut u8) -> i32 {
+    let n = storage.TblSelectEq(t.Nodes, 6, b"Ready", g_ctrl_rows3[0..256])
+    if n == 0u32 { return -1 }
+    let start = g_rr_cursor % (n as usize)
+    for k in 0u32..n {
+        let idx = (start + (k as usize)) % (n as usize)
+        let row = g_ctrl_rows3[idx] as i32
+        let cap_v = GetCellInt(row, 2)
+        let used_v = GetCellInt(row, 3)
+        if used_v < cap_v {
+            g_rr_cursor = (idx + 1usize) % (n as usize)
             let _ = storage.TblGetCell(row, 0, out_id)
             return row
         }
@@ -61,7 +83,7 @@ func build_actor_id(prefix: []u8, label: []u8, rev: u64, mut dst: []mut u8) -> u
     return p
 }
 
-func ReconcileOnce(cluster_dir: str, t: &mut Tables, now_ms: i64, lease_ttl_ms: i64, stats: &mut ReconcileStats) -> bool uses /fs:rw {
+func ReconcileOnce(cluster_dir: str, t: &mut Tables, now_ms: i64, lease_ttl_ms: i64, stats: &mut ReconcileStats) -> bool uses /fs:rw, /proc:exec {
     if !t.Ready { return false }
     stats.EvictedNodes = 0
     stats.RescheduledActors = 0

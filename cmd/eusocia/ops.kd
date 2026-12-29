@@ -92,13 +92,15 @@ func cmd_guide(start_i: usize, argc: usize) -> i32 uses /io/stdout:wo, /io/stder
     return 2
 }
 
-func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var path = ""
     var dir = "."
     var runs_override = ""
     var hist_override = ""
     var lock_override = ""
+    var cluster_addr = ""
+    var cluster_token = ""
     var format = "text"
     var allow_sunset = false
     var opts = engine.RunOptions.{ RunsDir: "", WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: false }
@@ -109,6 +111,16 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:r
         let arg = os.argv(i)
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--allow-sunset" { allow_sunset = true }
+        else if flags && arg == "--cluster" {
+            i = i + 1
+            if i >= argc { return 2 }
+            cluster_addr = os.argv(i) }
+        else if flags && str.starts_with(arg, "--cluster=") { cluster_addr = str.slice(arg, 10, arg.len) }
+        else if flags && arg == "--cluster-token" {
+            i = i + 1
+            if i >= argc { return 2 }
+            cluster_token = os.argv(i) }
+        else if flags && str.starts_with(arg, "--cluster-token=") { cluster_token = str.slice(arg, 16, arg.len) }
         else if flags && arg == "--dir" {
             i = i + 1
             if i >= argc { return 2 }
@@ -202,6 +214,106 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:r
     journal.InitState(&mut g_run_state, rid_buf[0..rid_len], ir.GetBytes(&g_ir, g_ir.Metadata.Name), path.as_bytes(), hbuf[0..hlen])
 
     let t0 = clock.mono_ns()
+    if cluster_addr.len > 0 {
+        let slen = read_file_into(path, g_src[0..MAX_SOURCE])
+        if slen < 0 {
+            eprintln("eusocia run --cluster: cannot read {}", path)
+            return 1
+        }
+        let _ = journal.RecordEvent(opts.RunsDir, &mut g_run_state, "run_started", b"", b"running", b"")
+        var http_st = 0i32
+        let rn = cluster.HttpCall(
+            cluster_addr,
+            b"POST",
+            b"/api/v1/runs/submit",
+            cluster_token.as_bytes(),
+            b"text/plain",
+            g_src[0..slen as usize],
+            g_run_out[0..g_run_out.len],
+            &mut http_st,
+        )
+        let dur_ms = ((clock.mono_ns() - t0) / 1000000u64) as i64
+        if http_st != 200 || rn == 0 {
+            eprintln("eusocia run --cluster: remote submit failed (http {})", http_st)
+            return 1
+        }
+        let resp = g_run_out[0..rn]
+        var st_b = b"ok"
+        let st_f = json.Field(resp, b"status")
+        if st_f.err == 0 && st_f.val.end - st_f.val.start >= 2 {
+            st_b = resp[st_f.val.start + 1..st_f.val.end - 1]
+        }
+        var cost_v = 0i64
+        let cf = json.Field(resp, b"cost_micros")
+        if cf.err == 0 {
+            cost_v = text.ParseInt(resp[cf.val.start..cf.val.end]) ?? 0i64
+        }
+        g_run_state.TotalCostMicros = cost_v
+        var sl = st_b.len
+        if sl > 32 { sl = 32 }
+        for k in 0usize..sl { g_run_state.Status[k] = st_b[k] }
+        g_run_state.StatusLen = sl
+
+        // Populate node outputs from cluster JSON response.
+        let nof = json.Field(resp, b"node_outputs")
+        if nof.err == 0 && resp[nof.val.start] == 123u8 {
+            let nobj = resp[nof.val.start..nof.val.end]
+            for ni in 0usize..g_ir.NodeCount {
+                let nid = ir.GetBytes(&g_ir, g_ir.Nodes[ni].ID)
+                let nf = json.Field(nobj, nid)
+                if nf.err == 0 && nf.val.end - nf.val.start >= 2 {
+                    let idx = journal.FindOrAddNode(&mut g_run_state, nid)
+                    g_run_state.Nodes[idx].Done = true
+                    let ok_b = b"ok"
+                    for k in 0usize..ok_b.len { g_run_state.Nodes[idx].Status[k] = ok_b[k] }
+                    g_run_state.Nodes[idx].StatusLen = ok_b.len
+                    let raw_o = nobj[nf.val.start + 1..nf.val.end - 1]
+                    var op = 0usize
+                    var oi = 0usize
+                    while oi < raw_o.len && op < 4096 {
+                        if raw_o[oi] == 92u8 && oi + 1 < raw_o.len {
+                            let nx = raw_o[oi + 1]
+                            if nx == 110u8 { g_run_state.Nodes[idx].Stdout[op] = 10u8 }
+                            else if nx == 114u8 { g_run_state.Nodes[idx].Stdout[op] = 13u8 }
+                            else if nx == 116u8 { g_run_state.Nodes[idx].Stdout[op] = 9u8 }
+                            else { g_run_state.Nodes[idx].Stdout[op] = nx }
+                            op = op + 1
+                            oi = oi + 2
+                        } else {
+                            g_run_state.Nodes[idx].Stdout[op] = raw_o[oi]
+                            op = op + 1
+                            oi = oi + 1
+                        }
+                    }
+                    g_run_state.Nodes[idx].StdoutLen = op
+                    let _ = journal.RecordEvent(opts.RunsDir, &mut g_run_state, "node_completed", nid, b"ok", b"")
+                }
+            }
+        }
+        let _ = journal.RecordEvent(opts.RunsDir, &mut g_run_state, "run_completed", b"", st_b, b"kudanetes")
+        let _ = history.RecordRunJSON(
+            hist_dir,
+            str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]),
+            str.from_bytes(g_run_state.PipelineID[0..g_run_state.PipelineIDLen]),
+            str.from_bytes(hbuf[0..hlen]),
+            str.from_bytes(st_b),
+            cost_v,
+            dur_ms,
+        )
+        if format == "json" {
+            let rn2 = engine.WriteReceiptJSONWithTarget(&g_run_state, b"kudanetes", g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..rn2]))
+        } else {
+            println("Run {} (kudanetes): {}", str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]), str.from_bytes(st_b))
+            let sf = json.Field(resp, b"stdout")
+            if sf.err == 0 && sf.val.end - sf.val.start >= 2 {
+                println("{}", str.from_bytes(resp[sf.val.start + 1..sf.val.end - 1]))
+            }
+        }
+        if bytes_equal(st_b, b"ok") { return 0 }
+        return 1
+    }
+
     let rc = engine.ExecutePlan(&g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
     let dur_ms = ((clock.mono_ns() - t0) / 1000000u64) as i64
     let _ = history.RecordRunJSON(

@@ -78,7 +78,7 @@ func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> 
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <version|doctor|self-check|status|server|agent|apply|get|events|snapshot|reconcile|claim|fork|exec|call|suspend|resume|route> [options]")
+        eprintln("usage: kudanetes <version|doctor|self-check|status|server|agent|apply|get|events|snapshot|images|reconcile|claim|fork|exec|call|suspend|resume|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -251,14 +251,39 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         return 0
     }
     if sub == "apply" {
-        if pos_cnt == 0 { eprintln("usage: kudanetes apply [-f] <manifest.json>"); return 2 }
-        let n = read_all(pos_args[0], g_doc[0..MAX_DOC])
-        if n < 0 { eprintln("kudanetes apply: cannot read {}", pos_args[0]); return 1 }
-        let applied = cluster.ApplyManifestJSON(&mut t, g_doc[0..n as usize], now_ms)
+        if pos_cnt == 0 { eprintln("usage: kudanetes apply [-f] <manifest.json|yaml|k8d|dir>"); return 2 }
+        let target_p = pos_args[0]
+        var applied = 0i32
+        var mbuf: [512]u8
+        let test_dir_check = join_dir(target_p, b".", mbuf[0..512])
+        if str.ends_with(target_p, "/") || (fs.exists(test_dir_check) && !str.ends_with(target_p, ".json") && !str.ends_with(target_p, ".yaml") && !str.ends_with(target_p, ".yml") && !str.ends_with(target_p, ".k8d")) {
+            applied = cluster.SyncManifestsDir(cdir, target_p, &mut t, now_ms) as i32
+        } else {
+            let n = read_all(target_p, g_doc[0..MAX_DOC])
+            if n < 0 { eprintln("kudanetes apply: cannot read {}", target_p); return 1 }
+            applied = cluster.ApplyAnyManifestBytes(&mut t, g_doc[0..n as usize], now_ms)
+        }
         let _ = cluster.Save(cdir)
         if format == "json" { println("{\"applied\":{},\"revision\":{}}", applied, t.Revision) }
         else { println("applied {} resources (revision={})", applied, t.Revision) }
         return 0
+    }
+    if sub == "images" {
+        if pos_cnt == 0 || pos_args[0] == "list" {
+            let n = cluster.ListCachedImagesJSON(cdir, g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..n]))
+            return 0
+        }
+        if pos_args[0] == "pull" {
+            if pos_cnt < 2 { eprintln("usage: kudanetes images pull <tar:path|dir:path|oci://reg/repo:tag>"); return 2 }
+            var rf_b: [512]u8
+            let rn = cluster.ResolveTemplateRootfs(cdir, pos_args[1].as_bytes(), rf_b[0..512])
+            if rn == 0 { eprintln("kudanetes images pull: failed for {}", pos_args[1]); return 1 }
+            println("{}", str.from_bytes(rf_b[0..rn]))
+            return 0
+        }
+        eprintln("usage: kudanetes images <list|pull> [ref]")
+        return 2
     }
     if sub == "get" {
         if pos_cnt == 0 { eprintln("usage: kudanetes get [-o json|text] nodes|pools|templates|gateways|services|actors|claims|runs|checkpoints"); return 2 }
@@ -280,15 +305,18 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         return 0
     }
     if sub == "reconcile" {
+        var mdir_b: [512]u8
+        let mdir = join_dir(cdir, b"manifests", mdir_b[0..512])
+        let synced = cluster.SyncManifestsDir(cdir, mdir, &mut t, now_ms)
         var stats: cluster.ReconcileStats
         let _ = cluster.ReconcileOnce(cdir, &mut t, now_ms, lease_ttl, &mut stats)
         let _ = cluster.Save(cdir)
         if format == "json" {
-            println("{\"evicted_nodes\":{},\"rescheduled_actors\":{},\"warm_spawned\":{},\"claims_bound\":{},\"idle_suspended\":{}}",
-                stats.EvictedNodes, stats.RescheduledActors, stats.WarmSpawned, stats.ClaimsBound, stats.IdleSuspended)
+            println("{\"manifests_applied\":{},\"evicted_nodes\":{},\"rescheduled_actors\":{},\"warm_spawned\":{},\"claims_bound\":{},\"idle_suspended\":{}}",
+                synced, stats.EvictedNodes, stats.RescheduledActors, stats.WarmSpawned, stats.ClaimsBound, stats.IdleSuspended)
         } else {
-            println("reconciled evicted={} rescheduled={} warm_spawned={} claims_bound={} idle_suspended={}",
-                stats.EvictedNodes, stats.RescheduledActors, stats.WarmSpawned, stats.ClaimsBound, stats.IdleSuspended)
+            println("reconciled manifests={} evicted={} rescheduled={} warm_spawned={} claims_bound={} idle_suspended={}",
+                synced, stats.EvictedNodes, stats.RescheduledActors, stats.WarmSpawned, stats.ClaimsBound, stats.IdleSuspended)
         }
         return 0
     }

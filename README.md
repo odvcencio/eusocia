@@ -27,16 +27,24 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d, 259 KB pure-Kuda agent-native k3s alternative)
+# Standalone Kudanetes (k8d, pure-Kuda agent-native k3s alternative)
 dist/kudanetes doctor
 dist/kudanetes self-check
-dist/kudanetes apply -f manifest.json
+dist/kudanetes apply -f manifest.yaml          # JSON, YAML, .k8d, or manifests/ dir
+dist/kudanetes images pull tar:./rootfs.tar    # dir:, tar:, cell:, or oci://
 dist/kudanetes claim --template oci-coder --pool oci-pool
 dist/kudanetes exec <actor-id> -- /bin/sh -c 'echo pid=$$ && ip link'
-dist/kudanetes fork <actor-id> --id branch-1
+dist/kudanetes fork <actor-id> --id branch-1   # CoW fuse-overlayfs when available
 dist/kudanetes call coder-svc -- /bin/sh -c 'echo hello'
 dist/kudanetes server --listen 127.0.0.1:6443 --token SECRET --peer 127.0.0.1:6444
 dist/kudanetes agent --server 127.0.0.1:6443 --listen 127.0.0.1:7896 --node-id worker-1 --isolation oci --token SECRET
+
+# Distributed parallel execution & pure-Kuda pr-bot
+dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
+./examples/pr-bot/demo.sh clean                # runs pure-Kuda dist/prbot (zero Go)
+
+# Multi-arch static release packaging (linux/amd64 + linux/arm64 + SHA256SUMS)
+./scripts/package-release.sh
 
 # Also accessible via eusocia cluster
 dist/eusocia cluster self-check

@@ -14,11 +14,28 @@ var g_oci_cfg: [32768]u8
 var g_oci_status_buf: [8192]u8
 var g_oci_path1: [512]u8
 var g_oci_path2: [512]u8
+var g_oci_path3: [640]u8
 var g_oci_ws_abs: [640]u8
+var g_oci_rf_abs: [640]u8
 var g_oci_cid: [128]u8
+var g_oci_cid2: [144]u8
 var g_oci_host: [128]u8
 var g_oci_cmd_join: [8192]u8
 var g_oci_out: [65536]u8
+
+func bytes_has_sub(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 { return true }
+    if hay.len < needle.len { return false }
+    let lim = hay.len - needle.len + 1
+    for i in 0usize..lim {
+        var ok = true
+        for j in 0usize..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
 
 func find_cells_bin() -> str uses /fs:ro {
     if fs.exists("/home/draco/.local/bin/cells") { return "/home/draco/.local/bin/cells" }
@@ -34,6 +51,7 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro {
     let has_unshare = fs.exists("/usr/bin/unshare")
     let has_kvm = fs.exists("/dev/kvm")
     let has_cgroup = fs.exists("/sys/fs/cgroup/cgroup.controllers")
+    let has_overlay = fs.exists("/usr/bin/fuse-overlayfs") && fs.exists("/usr/bin/fusermount3")
     var def_iso = b"local"
     if has_crun { def_iso = b"oci" }
     else if has_unshare { def_iso = b"namespace" }
@@ -52,6 +70,8 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro {
     json.BoolVal(&mut w, dst, has_crun || has_unshare)
     json.Key(&mut w, dst, b"cgroup_v2")
     json.BoolVal(&mut w, dst, has_cgroup)
+    json.Key(&mut w, dst, b"fuse_overlayfs")
+    json.BoolVal(&mut w, dst, has_overlay)
     json.Key(&mut w, dst, b"kvm")
     json.BoolVal(&mut w, dst, has_kvm)
     json.Key(&mut w, dst, b"default_isolation")
@@ -110,20 +130,38 @@ func abs_path_for_mount(p: str, mut dst: []mut u8) -> []u8 {
     return dst[0..pos]
 }
 
-func add_ro_bind_mount(mut w: &mut json.JsonBuf, mut dst: []mut u8, path: []u8) {
+func add_ro_bind_src_dst(mut w: &mut json.JsonBuf, mut dst: []mut u8, src: []u8, dest: []u8) {
     json.ObjBegin(w, dst)
     json.Key(w, dst, b"destination")
-    json.StrVal(w, dst, path)
+    json.StrVal(w, dst, dest)
     json.Key(w, dst, b"type")
     json.StrVal(w, dst, b"bind")
     json.Key(w, dst, b"source")
-    json.StrVal(w, dst, path)
+    json.StrVal(w, dst, src)
     json.Key(w, dst, b"options")
     json.ArrBegin(w, dst)
     json.StrVal(w, dst, b"rbind")
     json.StrVal(w, dst, b"ro")
     json.ArrEnd(w, dst)
     json.ObjEnd(w, dst)
+}
+
+func add_ro_bind_mount(mut w: &mut json.JsonBuf, mut dst: []mut u8, path: []u8) {
+    add_ro_bind_src_dst(w, dst, path, path)
+}
+
+func add_rootfs_dir_mount(mut w: &mut json.JsonBuf, mut dst: []mut u8, custom_rf_abs: []u8, sub: []u8) uses /fs:ro {
+    if custom_rf_abs.len > 0 {
+        var sp = c_copy(g_oci_path3[0..640], custom_rf_abs)
+        sp = sp + c_copy(g_oci_path3[sp..640], sub)
+        if fs.exists(str.from_bytes(g_oci_path3[0..sp])) {
+            add_ro_bind_src_dst(w, dst, g_oci_path3[0..sp], sub)
+            return
+        }
+    }
+    if fs.exists(str.from_bytes(sub)) {
+        add_ro_bind_mount(w, dst, sub)
+    }
 }
 
 func add_ns_entry(mut w: &mut json.JsonBuf, mut dst: []mut u8, ns_name: []u8) {
@@ -152,24 +190,24 @@ func sanitize_cid(actor_id: []u8, seq: u64, mut dst: []mut u8) -> usize {
     return p
 }
 
-// exec_via_crun_oci runs argv inside a rootless OCI 1.0.2 container via /usr/bin/crun
-// with zero containerd daemon and zero per-pod Go shim overhead.
-func exec_via_crun_oci(
+// PrepareCrunBundle creates an OCI 1.0.2 rootless bundle with optional custom
+// rootfs mounts, cgroup v2 linux.resources limits, and kernel airgap namespace.
+func PrepareCrunBundle(
     cluster_dir: str,
     actor_id: []u8,
     ws: str,
+    custom_rootfs: []u8,
     argv: []str,
     env_extras: []str,
     airgap: bool,
-    mut out_buf: []mut u8,
-    mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
-    *out_len = 0
-    if !fs.exists("/usr/bin/crun") {
-        let msg = b"EUS5201: /usr/bin/crun not found for oci isolation"
-        *out_len = c_copy(out_buf, msg)
-        return 127
-    }
+    mut oci_dir_out: []mut u8,
+    mut oci_dir_len: &mut usize,
+    mut cid_out: []mut u8,
+    mut cid_len: &mut usize,
+) -> bool uses /fs:rw, /clock:ro {
+    *oci_dir_len = 0
+    *cid_len = 0
+    if !fs.exists("/usr/bin/crun") { return false }
     var gid = 1000u64
     let uid = current_uid(&mut gid)
 
@@ -189,6 +227,10 @@ func exec_via_crun_oci(
     }
 
     let ws_abs = abs_path_for_mount(ws, g_oci_ws_abs[0..640])
+    var rf_abs = b""[0..0]
+    if custom_rootfs.len > 0 {
+        rf_abs = abs_path_for_mount(str.from_bytes(custom_rootfs), g_oci_rf_abs[0..640])
+    }
     var hp = c_copy(g_oci_host[0..128], b"k8d-")
     hp = hp + c_copy(g_oci_host[hp..128], actor_id)
 
@@ -238,7 +280,7 @@ func exec_via_crun_oci(
     json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
 
-    // Mounts: proc, dev tmpfs, tmp tmpfs, host system binaries ro, workspace rw.
+    // Mounts: proc, dev tmpfs, tmp tmpfs, rootfs/host system dirs ro, workspace rw.
     json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"mounts")
     json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
 
@@ -282,12 +324,16 @@ func exec_via_crun_oci(
     json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
 
-    add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/bin")
-    add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/usr")
-    add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/lib")
-    if fs.exists("/lib64") { add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/lib64") }
-    if fs.exists("/sbin") { add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/sbin") }
-    if !airgap && fs.exists("/etc") { add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/etc") }
+    add_rootfs_dir_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], rf_abs, b"/bin")
+    add_rootfs_dir_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], rf_abs, b"/usr")
+    add_rootfs_dir_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], rf_abs, b"/lib")
+    add_rootfs_dir_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], rf_abs, b"/lib64")
+    add_rootfs_dir_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], rf_abs, b"/sbin")
+    if rf_abs.len > 0 {
+        add_rootfs_dir_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], rf_abs, b"/etc")
+    } else if !airgap && fs.exists("/etc") {
+        add_ro_bind_mount(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/etc")
+    }
 
     // Bind actor workspace rw into /work.
     json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
@@ -332,6 +378,29 @@ func exec_via_crun_oci(
     json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
 
+    if fs.exists("/sys/fs/cgroup/cgroup.controllers") {
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"resources")
+        json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"pids")
+        json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"limit")
+        json.I64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 256i64)
+        json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"memory")
+        json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"limit")
+        json.I64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 536870912i64)
+        json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"cpu")
+        json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"quota")
+        json.I64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 200000i64)
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"period")
+        json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 100000u64)
+        json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    }
+
     json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"namespaces")
     json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"user")
@@ -348,20 +417,60 @@ func exec_via_crun_oci(
 
     let cfg_path = c_join(oci_dir, "config.json", g_oci_path2[0..512])
     let wrote = fs.write_file(cfg_path, g_oci_cfg[0..w.pos]) ?? 0usize
-    if wrote != w.pos {
+    if wrote != w.pos { return false }
+
+    *oci_dir_len = c_copy(oci_dir_out, oci_dir.as_bytes())
+    *cid_len = sanitize_cid(actor_id, (clock.mono_ns() ^ (os.pid() as u64)) & 0xffffffffu64, cid_out)
+    return true
+}
+
+// exec_via_crun_oci runs argv inside a rootless OCI 1.0.2 container via /usr/bin/crun
+// with zero containerd daemon, zero per-pod Go shim overhead, and cgroup v2 limits.
+func exec_via_crun_oci(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    custom_rootfs: []u8,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    *out_len = 0
+    if !fs.exists("/usr/bin/crun") {
+        let msg = b"EUS5201: /usr/bin/crun not found for oci isolation"
+        *out_len = c_copy(out_buf, msg)
+        return 127
+    }
+    var od_buf: [512]u8
+    var od_n = 0usize
+    var cid_n = 0usize
+    if !PrepareCrunBundle(cluster_dir, actor_id, ws, custom_rootfs, argv, env_extras, airgap, od_buf[0..512], &mut od_n, g_oci_cid[0..128], &mut cid_n) {
         let msg = b"failed to write oci config.json"
         *out_len = c_copy(out_buf, msg)
         return 1
     }
-
-    let cid_n = sanitize_cid(actor_id, (clock.mono_ns() ^ (os.pid() as u64)) & 0xffffffffu64, g_oci_cid[0..128])
+    let oci_dir = str.from_bytes(od_buf[0..od_n])
     var args: [4]str
     args[0] = "run"
     args[1] = "-b"
     args[2] = oci_dir
     args[3] = str.from_bytes(g_oci_cid[0..cid_n])
     var n = 0usize
-    let rc = proc.run("/usr/bin/crun", args[0..4], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    var rc = proc.run("/usr/bin/crun", args[0..4], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    if rc != 0 && bytes_has_sub(g_oci_out[0..n], b"cgroup") {
+        var cp = c_copy(g_oci_cid2[0..144], g_oci_cid[0..cid_n])
+        cp = cp + c_copy(g_oci_cid2[cp..144], b"-ncg")
+        var fb_args: [5]str
+        fb_args[0] = "--cgroup-manager=disabled"
+        fb_args[1] = "run"
+        fb_args[2] = "-b"
+        fb_args[3] = oci_dir
+        fb_args[4] = str.from_bytes(g_oci_cid2[0..cp])
+        n = 0usize
+        rc = proc.run("/usr/bin/crun", fb_args[0..5], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    }
     *out_len = c_copy(out_buf, g_oci_out[0..n])
     return rc
 }
@@ -378,7 +487,7 @@ func exec_via_cells(
 ) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
     let bin = find_cells_bin()
     if bin.len == 0 {
-        return exec_via_crun_oci(cluster_dir, actor_id, ws, argv, env_extras, airgap, out_buf, out_len)
+        return exec_via_crun_oci(cluster_dir, actor_id, ws, b"", argv, env_extras, airgap, out_buf, out_len)
     }
     var cp = 0usize
     for i in 0usize..argv.len {

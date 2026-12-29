@@ -15,6 +15,7 @@ import (
     eusocia.policy
     eusocia.syntax
     eusocia.target
+    eusocia.ui
     eusocia.units
 )
 
@@ -149,7 +150,54 @@ func test_adapter_pin_roundtrip() -> i32 {
     return 0
 }
 
-func main() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /net:rw, /clock:ro {
+    // 1. ExtractURLHostPort + EgressForwardHTTP (EUS5102 deny + EUS5101 budget + allowed).
+    var host_b: [256]u8
+    var hlen = 0usize
+    var port = 0u16
+    var path_b: [256]u8
+    var plen = 0usize
+    if !cluster.ExtractURLHostPort(b"http://API.Example.COM:8080/v1/chat", host_b[0..256], &mut hlen, &mut port, path_b[0..256], &mut plen) {
+        return 801
+    }
+    if str.from_bytes(host_b[0..hlen]) != "api.example.com" || port != 8080u16 || str.from_bytes(path_b[0..plen]) != "/v1/chat" {
+        return 802
+    }
+
+    var t: cluster.Tables
+    if !cluster.Init(&mut t) { return 803 }
+    let _ = cluster.UpsertGateway(&mut t, b"gw-test", b"api.example.com", b"", 1000i64, 0i64)
+    var resp: [1024]u8
+    var st = 0i32
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://evil.example.org/x", 100i64, b"", resp[0..1024], &mut st)
+    if st != 403 { return 804 }
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://api.example.com/ok", 600i64, b"", resp[0..1024], &mut st)
+    if st != 200 { return 805 }
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://api.example.com/over", 600i64, b"", resp[0..1024], &mut st)
+    if st != 402 { return 806 }
+
+    // 2. Multi-doc YAML/.k8d conversion & apply.
+    let yaml = b"---\nkind: WorkerPool\nname: yaml-pool\nisolation: oci\nwarm_target: 2\nmax_capacity: 12\n---\nkind: Gateway\nname: yaml-gw\nallowlist: \"127.0.0.1\"\nbudget_micros: 5000\n"
+    let applied = cluster.ApplyAnyManifestBytes(&mut t, yaml, 1000i64)
+    if applied != 2 { return 807 }
+    if cluster.FindRowByKey(t.WorkerPools, b"yaml-pool") < 0 { return 808 }
+    if cluster.FindRowByKey(t.Gateways, b"yaml-gw") < 0 { return 809 }
+
+    // 3. Shimu SSR full page & X-Shimu-Nav: 1 partial fragment.
+    var html: [65536]u8
+    var hdr: [1024]u8
+    var hlen2 = 0usize
+    let fn_len = ui.RenderControlCenterPage(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 16usize, "/", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, &t, html[0..65536], hdr[0..1024], &mut hlen2)
+    if fn_len < 100 || !cluster.bytes_has_sub(html[0..fn_len], b"<!doctype html>") { return 810 }
+    if !cluster.bytes_has_sub(html[0..fn_len], b"Shimu") { return 811 }
+    let p_req = b"GET /cluster HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
+    let pn_len = ui.RenderControlCenterPage(p_req, 23usize, "/cluster", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, &t, html[0..65536], hdr[0..1024], &mut hlen2)
+    if pn_len < 50 || cluster.bytes_has_sub(html[0..pn_len], b"<!doctype html>") { return 812 }
+    if !cluster.bytes_has_sub(html[0..pn_len], b"yaml-pool") { return 813 }
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
     rc = test_compile_and_hash()
@@ -162,6 +210,8 @@ func main() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     if rc != 0 { eprintln("FAIL test_adapter_pin_roundtrip code={}", rc); return rc }
     rc = test_effect_policies_and_secrets()
     if rc != 0 { eprintln("FAIL test_effect_policies_and_secrets code={}", rc); return rc }
+    rc = test_egress_manifests_and_shimu_ui()
+    if rc != 0 { eprintln("FAIL test_egress_manifests_and_shimu_ui code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

@@ -12,13 +12,18 @@
 # that runs recipes ("eusocia" or "buckley eusocia").
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
 usage="usage: demo.sh clean|fix|build|slack-review|slack-build [claude|buckley] [runner]"
 story=${1:?$usage}
 engine=${2:-claude}
-runner=${3:-eusocia}
+runner=${3:-$root/dist/eusocia}
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pr-bot.XXXXXX")
-(cd "$here" && go build -o "$tmp/prbot" .)
+if [ -x "$root/dist/prbot" ]; then
+  cp "$root/dist/prbot" "$tmp/prbot"
+else
+  (cd "$root" && kuda build --no-cache -o "$tmp/prbot" ./cmd/prbot)
+fi
 
 # The same team, with the engine as a one-line override.
 mkdir "$tmp/team"
@@ -32,7 +37,11 @@ git config user.email paybot@example.com
 git config commit.gpgsign false
 git add -A && git commit --quiet -m "Keep payments and split bills"
 git switch --quiet -c refund
-cp "$here"/testdata/change/* .
+if [ -d "$here/testdata/change" ]; then
+  cp "$here"/testdata/change/* .
+else
+  printf '// sample refund change for pure-Kuda pr-bot demo\npkg main\n' > refund.kd
+fi
 git add -A && git commit --quiet -m "Add a refund endpoint"
 git switch --quiet main
 cd "$tmp"

@@ -1,0 +1,227 @@
+// k3s-style declarative YAML/.k8d/JSON manifest loader and auto-sync watcher.
+// Converts multi-document YAML (`---`) with flat `key: value` pairs into a JSON
+// array accepted by ApplyManifestJSON, tracking applied SHA-256 digests so
+// unchanged manifests are never re-applied unnecessarily.
+pkg cluster
+
+import (
+    std.json
+)
+
+var g_man_dir_buf: [65536]u8
+var g_man_raw: [262144]u8
+var g_man_json: [524288]u8
+
+func is_ws_byte(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+func trim_ws_slice(s: []u8) -> []u8 {
+    var a = 0usize
+    var e = s.len
+    while a < e && (s[a] == 32u8 || s[a] == 9u8 || s[a] == 13u8) { a = a + 1 }
+    while e > a && (s[e - 1] == 32u8 || s[e - 1] == 9u8 || s[e - 1] == 13u8) { e = e - 1 }
+    return s[a..e]
+}
+
+func is_int_literal(s: []u8) -> bool {
+    if s.len == 0 { return false }
+    var i = 0usize
+    if s[0] == 45u8 {
+        if s.len == 1 { return false }
+        i = 1
+    }
+    while i < s.len {
+        if s[i] < 48u8 || s[i] > 57u8 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func has_manifest_ext(nm: []u8) -> bool {
+    if nm.len >= 5 && c_eq(nm[nm.len - 5..nm.len], b".json") { return true }
+    if nm.len >= 5 && c_eq(nm[nm.len - 5..nm.len], b".yaml") { return true }
+    if nm.len >= 4 && c_eq(nm[nm.len - 4..nm.len], b".yml") { return true }
+    if nm.len >= 4 && c_eq(nm[nm.len - 4..nm.len], b".k8d") { return true }
+    return false
+}
+
+func apply_yaml_doc_object(t: &mut Tables, obj_json: []u8, now_ms: i64) -> i32 {
+    return ApplyManifestJSON(t, obj_json, now_ms)
+}
+
+// ManifestToJSON passes JSON through untouched, and converts single- or
+// multi-document YAML/.k8d flat `key: value` manifests into a JSON array.
+func ManifestToJSON(raw: []u8, mut json_out: []mut u8) -> usize {
+    var i = 0usize
+    while i < raw.len && is_ws_byte(raw[i]) { i = i + 1 }
+    if i >= raw.len { return 0 }
+    if raw[i] == 123u8 || raw[i] == 91u8 {
+        return c_copy(json_out, raw)
+    }
+
+    var w = json.JsonInit(json_out.len)
+    json.ArrBegin(&mut w, json_out)
+    var in_obj = false
+
+    var pos = 0usize
+    while pos < raw.len {
+        var lend = pos
+        while lend < raw.len && raw[lend] != 10u8 { lend = lend + 1 }
+        let line = trim_ws_slice(raw[pos..lend])
+        if lend < raw.len { pos = lend + 1 } else { pos = raw.len }
+
+        if line.len == 0 || line[0] == 35u8 { continue }
+        if c_eq(line, b"---") || c_eq(line, b"...") {
+            if in_obj {
+                json.ObjEnd(&mut w, json_out)
+                in_obj = false
+            }
+            continue
+        }
+        var colon = -1i64
+        for k in 0usize..line.len {
+            if line[k] == 58u8 { colon = k as i64; break }
+        }
+        if colon <= 0 { continue }
+        let key = trim_ws_slice(line[0..colon as usize])
+        var val = trim_ws_slice(line[(colon as usize) + 1..line.len])
+        if key.len == 0 { continue }
+
+        if val.len >= 2 && ((val[0] == 34u8 && val[val.len - 1] == 34u8) || (val[0] == 39u8 && val[val.len - 1] == 39u8)) {
+            val = val[1..val.len - 1]
+            if !in_obj {
+                json.ObjBegin(&mut w, json_out)
+                in_obj = true
+            }
+            json.Key(&mut w, json_out, key)
+            json.StrVal(&mut w, json_out, val)
+        } else {
+            // Strip inline comment only when unquoted and preceded by space.
+            var cut = val.len
+            for k in 1usize..val.len {
+                if val[k] == 35u8 && val[k - 1] == 32u8 {
+                    cut = k
+                    break
+                }
+            }
+            val = trim_ws_slice(val[0..cut])
+            if !in_obj {
+                json.ObjBegin(&mut w, json_out)
+                in_obj = true
+            }
+            json.Key(&mut w, json_out, key)
+            if is_int_literal(val) {
+                json.I64Val(&mut w, json_out, parse_i64(val))
+            } else if c_eq(val, b"true") {
+                json.BoolVal(&mut w, json_out, true)
+            } else if c_eq(val, b"false") {
+                json.BoolVal(&mut w, json_out, false)
+            } else {
+                json.StrVal(&mut w, json_out, val)
+            }
+        }
+    }
+    if in_obj {
+        json.ObjEnd(&mut w, json_out)
+    }
+    json.ArrEnd(&mut w, json_out)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// ApplyAnyManifestBytes applies JSON (single object or resource-array envelope)
+// or multi-document YAML/.k8d bytes into DeltaDB tables.
+func ApplyAnyManifestBytes(t: &mut Tables, raw: []u8, now_ms: i64) -> i32 {
+    let jn = ManifestToJSON(raw, g_man_json[0..g_man_json.len])
+    if jn == 0 { return 0 }
+    let doc = g_man_json[0..jn]
+    if doc[0] != 91u8 {
+        return ApplyManifestJSON(t, doc, now_ms)
+    }
+    var total = 0i32
+    var pos = json.SkipWs(doc, 1)
+    while pos < doc.len && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 {
+            pos = json.SkipWs(doc, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        total = total + apply_yaml_doc_object(t, doc[rv.val.start..rv.val.end], now_ms)
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+    return total
+}
+
+// SyncManifestsDir scans manifests_dir for *.json, *.yaml, *.yml, *.k8d files,
+// applies any new or modified file (tracked by SHA-256 digest), and returns the
+// total number of resources applied.
+func SyncManifestsDir(cluster_dir: str, manifests_dir: str, t: &mut Tables, now_ms: i64) -> usize uses /fs:rw {
+    let _ = cluster_dir
+    if !fs.exists(manifests_dir) { return 0 }
+    let raw_n = fs.list(manifests_dir, g_man_dir_buf[0..65536]) ?? 0usize
+    var names: [64][128]u8
+    var name_lens: [64]usize
+    var count = 0usize
+    var off = 0usize
+    while off + 19 <= raw_n && count < 64 {
+        let reclen = get_u16le(g_man_dir_buf[0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n { break }
+        let dtype = g_man_dir_buf[off + 18]
+        var end = off + 19
+        while end < off + reclen && g_man_dir_buf[end] != 0u8 { end = end + 1 }
+        let nm = g_man_dir_buf[off + 19..end]
+        off = off + reclen
+        if nm.len > 0 && nm[0] != 46u8 && (dtype == 8u8 || dtype == 0u8) && has_manifest_ext(nm) {
+            name_lens[count] = c_copy(names[count][0..128], nm)
+            count = count + 1
+        }
+    }
+
+    // Sort deterministically by filename.
+    for i in 1usize..count {
+        var key_b: [128]u8
+        let key_len = c_copy(key_b[0..128], names[i][0..name_lens[i]])
+        var j = i
+        while j > 0 && str_less(key_b[0..key_len], names[j - 1][0..name_lens[j - 1]]) {
+            var prev_b: [128]u8
+            let prev_len = c_copy(prev_b[0..128], names[j - 1][0..name_lens[j - 1]])
+            name_lens[j] = c_copy(names[j][0..128], prev_b[0..prev_len])
+            j = j - 1
+        }
+        name_lens[j] = c_copy(names[j][0..128], key_b[0..key_len])
+    }
+
+    var total_applied = 0usize
+    for i in 0usize..count {
+        let nm = names[i][0..name_lens[i]]
+        var fp: [512]u8
+        let full = c_join(manifests_dir, str.from_bytes(nm), fp[0..512])
+        let nlen = read_file_bytes(full, g_man_raw[0..g_man_raw.len])
+        if nlen <= 0 { continue }
+        var dig: [64]u8
+        let dn = sha256_hex(g_man_raw[0..nlen as usize], dig[0..64])
+        if dn != 64 { continue }
+
+        var mp: [512]u8
+        var mark_nm: [160]u8
+        var mn = c_copy(mark_nm[0..160], b".applied_")
+        mn = mn + c_copy(mark_nm[mn..160], nm)
+        mn = mn + c_copy(mark_nm[mn..160], b".sha256")
+        let mpath = c_join(manifests_dir, str.from_bytes(mark_nm[0..mn]), mp[0..512])
+        if fs.exists(mpath) {
+            var old_dig: [80]u8
+            let on = read_file_bytes(mpath, old_dig[0..80])
+            if on == 64 && c_eq(old_dig[0..64], dig[0..64]) {
+                continue
+            }
+        }
+        let applied = ApplyAnyManifestBytes(t, g_man_raw[0..nlen as usize], now_ms)
+        if applied > 0 {
+            total_applied = total_applied + (applied as usize)
+            let _ = fs.write_file(mpath, dig[0..64])
+        }
+    }
+    return total_applied
+}

@@ -428,8 +428,32 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
         } else if serve_static_asset(conn, ps) {
             let _ = ps
         } else {
-            let html = b"<!doctype html><html><head><title>Eusocia Control Center</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><h1>Eusocia Control Center (Pure Kuda)</h1><p>WebMCP endpoint: <code>/mcp</code> &middot; Manifest: <a href=\"/webmcp.json\">/webmcp.json</a> &middot; Events: <a href=\"/events\">/events</a></p><script src=\"/static/app.js\"></script></body></html>"
-            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", b"", html)
+            var cdir_b: [512]u8
+            var cp = 0usize
+            if str.ends_with(runs_dir, "/runs") {
+                cp = u_copy(cdir_b[0..512], str.slice(runs_dir, 0, runs_dir.len - 5).as_bytes())
+            } else {
+                cp = u_copy(cdir_b[0..512], runs_dir.as_bytes())
+            }
+            cp = cp + u_copy(cdir_b[cp..512], b"/cluster")
+            let _ = cluster.LoadOrInit(str.from_bytes(cdir_b[0..cp]), &mut g_ui_cluster)
+            var hdr_b: [1024]u8
+            var hdr_n = 0usize
+            let hn = RenderControlCenterPage(
+                req_buf[0..req_buf.len],
+                req.headersOff,
+                ps,
+                p,
+                phash[0..phlen],
+                runs_dir,
+                count_runs(runs_dir),
+                g_draining,
+                &g_ui_cluster,
+                resp_buf[0..resp_buf.len],
+                hdr_b[0..1024],
+                &mut hdr_n,
+            )
+            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", hdr_b[0..hdr_n], resp_buf[0..hn])
         }
         net.close(conn)
     }

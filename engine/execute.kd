@@ -39,6 +39,17 @@ var g_node_env_cnt: usize = 0
 var g_node_env_lens: [16]usize
 var g_proc_dir_buf: [65536]u8
 var g_proc_env_buf: [65536]u8
+var g_eng_timer_fd: i32 = -1
+var g_race_out_buf: [16384]u8
+
+func eng_wait_ms(ms: u32) uses /net:rw {
+    if g_eng_timer_fd < 0 {
+        let fd = net.listen("127.0.0.1:0") ?? -1i32
+        if fd < 0 { return }
+        g_eng_timer_fd = fd
+    }
+    let _ = net.accept_timeout(g_eng_timer_fd, ms)
+}
 
 struct RunOptions {
     RunsDir: str,
@@ -849,32 +860,240 @@ func run_region_loop(p: &ir.Program, r: &ir.Region, st: &mut journal.RunState, o
     return 0
 }
 
-func run_region_race(p: &ir.Program, r: &ir.Region, st: &mut journal.RunState, opts: &RunOptions) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
-    var won = false
+func run_region_race(p: &ir.Program, r: &ir.Region, st: &mut journal.RunState, opts: &RunOptions) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    var bidxs: [16]usize
+    var bcnt = 0usize
     for i in 0usize..p.NodeCount {
-        if !ir.StrEq(p, p.Nodes[i].RegionID, r.ID) { continue }
-        let nid = ir.GetBytes(p, p.Nodes[i].ID)
-        if won {
-            let ni = journal.FindOrAddNode(st, nid)
-            st.Nodes[ni].Done = true
-            st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"skipped")
-            let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"skipped", b"race_lost")
-            continue
-        }
-        let rc = exec_single_node(p, &p.Nodes[i], st, opts, b"", b"", 0, 0, 0)
-        if rc == 0 {
-            won = true
-            let _ = journal.RecordEvent(opts.RunsDir, st, "race_won", nid, b"ok", b"")
+        if ir.StrEq(p, p.Nodes[i].RegionID, r.ID) && bcnt < 16 {
+            bidxs[bcnt] = i
+            bcnt = bcnt + 1
         }
     }
-    if won { return 0 }
+    if bcnt == 0 { return 0 }
+    if bcnt == 1 {
+        let nid = ir.GetBytes(p, p.Nodes[bidxs[0]].ID)
+        let rc = exec_single_node(p, &p.Nodes[bidxs[0]], st, opts, b"", b"", 0, 0, 0)
+        if rc == 0 {
+            let _ = journal.RecordEvent(opts.RunsDir, st, "race_won", nid, b"ok", b"")
+            return 0
+        }
+        return 1
+    }
+
+    // Parallel local race: launch all branches concurrently and kill losers on first exit 0.
+    var rdir_b: [512]u8
+    var rp = copy_b(rdir_b[0..512], opts.RunsDir.as_bytes())
+    if rp > 0 && rdir_b[rp - 1] != 47u8 && rp < 512 { rdir_b[rp] = 47u8; rp = rp + 1 }
+    rp = rp + copy_b(rdir_b[rp..512], st.RunID[0..st.RunIDLen])
+    rp = rp + copy_b(rdir_b[rp..512], b"/race")
+    let race_dir = str.from_bytes(rdir_b[0..rp])
+    let _ = fs.mkdir_all(race_dir)
+
+    var rc_paths: [16][600]u8
+    var rc_lens: [16]usize
+    var out_paths: [16][600]u8
+    var out_lens: [16]usize
+    var pid_paths: [16][600]u8
+    var pid_lens: [16]usize
+    var done: [16]bool
+    var step_costs: [16]i64
+
+    for b in 0usize..bcnt {
+        let n = p.Nodes[bidxs[b]]
+        let nid = ir.GetBytes(p, n.ID)
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_started", nid, b"running", b"")
+        step_costs[b] = 0
+        let cost_ex = find_attr(p, &n, "cost")
+        if cost_ex != ir.NONE_IDX {
+            let cex = p.Exprs[cost_ex as usize]
+            if cex.Kind == ir.ExprKind.Literal && cex.LitIdx != ir.NONE_IDX {
+                let cv = p.Values[cex.LitIdx as usize]
+                if cv.Kind == ir.ValueKind.Money { step_costs[b] = cv.MoneyMicros }
+            }
+        }
+        var nb: [24]u8
+        let bn = fmt_usize(b, nb[0..24])
+        var pp = copy_b(rc_paths[b][0..600], race_dir.as_bytes())
+        pp = pp + copy_b(rc_paths[b][pp..600], b"/b")
+        pp = pp + copy_b(rc_paths[b][pp..600], nb[0..bn])
+        var lp = copy_b(out_paths[b][0..600], rc_paths[b][0..pp])
+        var qp = copy_b(pid_paths[b][0..600], rc_paths[b][0..pp])
+        pp = pp + copy_b(rc_paths[b][pp..600], b".rc")
+        lp = lp + copy_b(out_paths[b][lp..600], b".out")
+        qp = qp + copy_b(pid_paths[b][qp..600], b".pid")
+        rc_lens[b] = pp
+        out_lens[b] = lp
+        pid_lens[b] = qp
+        fs.unlink(str.from_bytes(rc_paths[b][0..pp]))
+        fs.unlink(str.from_bytes(out_paths[b][0..lp]))
+        fs.unlink(str.from_bytes(pid_paths[b][0..qp]))
+
+        var launch: [48]str
+        var lc = 0usize
+        launch[lc] = "-c"; lc = lc + 1
+        launch[lc] = "ws=\"$1\"; out=\"$2\"; rc=\"$3\"; pidf=\"$4\"; shift 4; (cd \"$ws\" && \"$@\" >\"$out\" 2>&1; printf \"%d\" $? >\"$rc.tmp\" && mv \"$rc.tmp\" \"$rc\") </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$pidf\""; lc = lc + 1
+        launch[lc] = "_"; lc = lc + 1
+        var wd = opts.WorkDir
+        if wd.len == 0 { wd = "." }
+        launch[lc] = wd; lc = lc + 1
+        launch[lc] = str.from_bytes(out_paths[b][0..lp]); lc = lc + 1
+        launch[lc] = str.from_bytes(rc_paths[b][0..pp]); lc = lc + 1
+        launch[lc] = str.from_bytes(pid_paths[b][0..qp]); lc = lc + 1
+
+        let argv_ex = find_attr(p, &n, "argv")
+        let cmd_ex = find_attr(p, &n, "command")
+        if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
+            let lex = p.Exprs[argv_ex as usize]
+            for j in 0u32..lex.ArgCount {
+                if lc < 48 {
+                    launch[lc] = resolve_expr_str(p, st, opts, p.ExprArgs[(lex.ArgStart + j) as usize], b"", b"", 0, 0, 0)
+                    lc = lc + 1
+                }
+            }
+        } else if cmd_ex != ir.NONE_IDX {
+            launch[lc] = "/bin/sh"; lc = lc + 1
+            launch[lc] = "-c"; lc = lc + 1
+            launch[lc] = resolve_expr_str(p, st, opts, cmd_ex, b"", b"", 0, 0, 0); lc = lc + 1
+        }
+        var on = 0usize
+        let lrc = proc.run("/bin/sh", launch[0..lc], b"", g_cmd_out[0..4096], &mut on, 5000) ?? -1i32
+        done[b] = lrc != 0
+    }
+
+    var winner = -1i32
+    var attempts = 0usize
+    while winner < 0 && attempts < 2400 {
+        var any_alive = false
+        for b in 0usize..bcnt {
+            if done[b] { continue }
+            any_alive = true
+            let rcp = str.from_bytes(rc_paths[b][0..rc_lens[b]])
+            if !fs.exists(rcp) { continue }
+            var rb: [32]u8
+            let fd = fs.open_ro(rcp) ?? -1i32
+            var rlen = 0usize
+            if fd >= 0 {
+                rlen = fs.pread(fd, 0u64, rb[0..32]) ?? 0usize
+                fs.close(fd)
+            }
+            var ec = 1i32
+            if rlen > 0 {
+                var acc = 0i32
+                var neg = false
+                var ri = 0usize
+                if rb[0] == 45u8 { neg = true; ri = 1 }
+                while ri < rlen && rb[ri] >= 48u8 && rb[ri] <= 57u8 {
+                    acc = acc * 10 + ((rb[ri] - 48u8) as i32)
+                    ri = ri + 1
+                }
+                if neg { acc = -acc }
+                ec = acc
+            }
+            done[b] = true
+            if ec == 0 && winner < 0 {
+                winner = b as i32
+                let ofd = fs.open_ro(str.from_bytes(out_paths[b][0..out_lens[b]])) ?? -1i32
+                var olen = 0usize
+                if ofd >= 0 {
+                    olen = fs.pread(ofd, 0u64, g_race_out_buf[0..g_race_out_buf.len]) ?? 0usize
+                    fs.close(ofd)
+                }
+                let nid = ir.GetBytes(p, p.Nodes[bidxs[b]].ID)
+                let ni = journal.FindOrAddNode(st, nid)
+                st.Nodes[ni].Done = true
+                st.Nodes[ni].Started = false
+                st.Nodes[ni].ExitCode = 0
+                st.Nodes[ni].CostMicros = step_costs[b]
+                st.TotalCostMicros = st.TotalCostMicros + step_costs[b]
+                st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_race_out_buf[0..olen])
+                st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
+                let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
+                let _ = journal.RecordEvent(opts.RunsDir, st, "race_won", nid, b"ok", b"")
+                break
+            }
+        }
+        if winner >= 0 || !any_alive { break }
+        eng_wait_ms(15u32)
+        attempts = attempts + 1
+    }
+
+    // Kill every losing branch immediately and mark skipped (race_lost).
+    for b in 0usize..bcnt {
+        if winner >= 0 && (b as i32) == winner { continue }
+        let ppath = str.from_bytes(pid_paths[b][0..pid_lens[b]])
+        if fs.exists(ppath) && !done[b] {
+            var pb: [32]u8
+            let pfd = fs.open_ro(ppath) ?? -1i32
+            var plen = 0usize
+            if pfd >= 0 {
+                plen = fs.pread(pfd, 0u64, pb[0..32]) ?? 0usize
+                fs.close(pfd)
+            }
+            if plen > 0 {
+                var ka: [4]str
+                ka[0] = "-c"
+                ka[1] = "kill -9 \"$1\" 2>/dev/null; pkill -9 -P \"$1\" 2>/dev/null; true"
+                ka[2] = "_"
+                ka[3] = str.from_bytes(pb[0..plen])
+                var on = 0usize
+                let _ = proc.run("/bin/sh", ka[0..4], b"", g_cmd_out[0..4096], &mut on, 3000) ?? -1i32
+            }
+        }
+        let nid = ir.GetBytes(p, p.Nodes[bidxs[b]].ID)
+        let ni = journal.FindOrAddNode(st, nid)
+        st.Nodes[ni].Done = true
+        st.Nodes[ni].Started = false
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"skipped")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"skipped", b"race_lost")
+    }
+
+    if winner >= 0 { return 0 }
     return 1
+}
+
+func find_special_region_by_id(p: &ir.Program, id: []u8) -> i32 {
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if (r.Kind == ir.RegionKind.Loop || r.Kind == ir.RegionKind.Race) && bytes_eq(ir.GetBytes(p, r.ID), id) {
+            return ri as i32
+        }
+    }
+    return -1
+}
+
+func special_region_deps_ready(p: &ir.Program, st: &journal.RunState, r: &ir.Region, mut dep_failed: &mut bool) -> bool {
+    for ei in 0usize..p.EdgeCount {
+        let e = p.Edges[ei]
+        if e.Kind == ir.EdgeKind.Mention { continue }
+        var targets_region = ir.StrEq(p, e.To.Node, r.ID)
+        if !targets_region {
+            let tidx = ir.FindNodeByID(p, ir.GetBytes(p, e.To.Node))
+            if tidx != ir.NONE_IDX && ir.StrEq(p, p.Nodes[tidx as usize].RegionID, r.ID) {
+                targets_region = true
+            }
+        }
+        if !targets_region { continue }
+        let fid = ir.GetBytes(p, e.From.Node)
+        let fidx = ir.FindNodeByID(p, fid)
+        // Skip edges originating inside the same region.
+        if ir.StrEq(p, e.From.Node, r.ID) { continue }
+        if fidx != ir.NONE_IDX && ir.StrEq(p, p.Nodes[fidx as usize].RegionID, r.ID) { continue }
+        if fidx != ir.NONE_IDX || find_special_region_by_id(p, fid) >= 0 {
+            if !node_done(st, fid) {
+                return false
+            }
+            if !node_ok(st, fid) {
+                *dep_failed = true
+            }
+        }
+    }
+    return true
 }
 
 // ExecutePlan runs ir.Program durably against st, honoring dependencies, adapters,
 // secrets scrubbing, budgets, retries/fallback, on_interrupt, loop, race, CSV partitions,
 // static list scatter/matrix, approvals, signals, and exclusive claim locking.
-func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, mut stdout_buf: []mut u8) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, mut stdout_buf: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     let run_id = str.from_bytes(st.RunID[0..st.RunIDLen])
     if !journal.AcquireClaim(opts.RunsDir, run_id) {
         return 3 // already claimed
@@ -892,18 +1111,12 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
     var handled_special = false
     var final_rc = 0i32
 
-    // 1. Special regions: loop, race, CSV group_by, static list for_each/scatter.
+    // 1. Collection-backed regions: CSV group_by and static list for_each/scatter.
+    //    Loop and Race regions are scheduled topologically in step 2 so outer
+    //    pipeline dependencies (e.g. intake -> prepare -> loop -> publish) run in order.
     for ri in 0usize..p.RegionCount {
         let r = p.Regions[ri]
-        if r.Kind == ir.RegionKind.Loop {
-            handled_special = true
-            final_rc = run_region_loop(p, &r, st, opts, stdout_buf)
-            if final_rc != 0 { break }
-        } else if r.Kind == ir.RegionKind.Race {
-            handled_special = true
-            final_rc = run_region_race(p, &r, st, opts)
-            if final_rc != 0 { break }
-        } else if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
+        if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
             let cex = p.Exprs[r.CollectionIdx as usize]
             if cex.Kind == ir.ExprKind.List {
                 handled_special = true
@@ -973,14 +1186,57 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
         }
     }
 
-    // 2. General DAG execution for any remaining nodes.
+    // 2. General DAG execution for remaining nodes and topological Loop/Race regions.
     if !handled_special {
+        var reg_done: [64]bool
+        for ri in 0usize..64 { reg_done[ri] = false }
         var progress = true
         while progress {
             progress = false
             var all_done = true
+            for ri in 0usize..p.RegionCount {
+                if ri >= 64 || reg_done[ri] { continue }
+                let r = p.Regions[ri]
+                if r.Kind != ir.RegionKind.Loop && r.Kind != ir.RegionKind.Race { continue }
+                all_done = false
+                var r_dep_failed = false
+                let r_ready = special_region_deps_ready(p, st, &r, &mut r_dep_failed)
+                if r_dep_failed {
+                    final_rc = 1
+                    progress = false
+                    break
+                }
+                if !r_ready { continue }
+                var rrc = 0i32
+                if r.Kind == ir.RegionKind.Loop {
+                    rrc = run_region_loop(p, &r, st, opts, stdout_buf)
+                } else {
+                    rrc = run_region_race(p, &r, st, opts)
+                }
+                reg_done[ri] = true
+                let rni = journal.FindOrAddNode(st, ir.GetBytes(p, r.ID))
+                st.Nodes[rni].Done = true
+                st.Nodes[rni].Started = false
+                if rrc == 0 {
+                    st.Nodes[rni].StatusLen = copy_b(st.Nodes[rni].Status[0..32], b"ok")
+                } else {
+                    st.Nodes[rni].StatusLen = copy_b(st.Nodes[rni].Status[0..32], b"domain_failed")
+                }
+                if rrc == 2 {
+                    journal.ReleaseClaim(opts.RunsDir, run_id)
+                    return 2
+                }
+                if rrc != 0 {
+                    final_rc = 1
+                    progress = false
+                    break
+                }
+                progress = true
+            }
+            if final_rc != 0 { break }
             for i in 0usize..p.NodeCount {
                 let n = p.Nodes[i]
+                if find_special_region_by_id(p, ir.GetBytes(p, n.RegionID)) >= 0 { continue }
                 let nid = ir.GetBytes(p, n.ID)
                 if node_done(st, nid) { continue }
                 all_done = false
@@ -991,7 +1247,7 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
                     if e.Kind == ir.EdgeKind.Mention { continue }
                     if ir.StrEq(p, e.To.Node, n.ID) {
                         let fid = ir.GetBytes(p, e.From.Node)
-                        if ir.FindNodeByID(p, fid) != ir.NONE_IDX {
+                        if ir.FindNodeByID(p, fid) != ir.NONE_IDX || find_special_region_by_id(p, fid) >= 0 {
                             if !node_done(st, fid) {
                                 deps_ready = false
                             } else if !node_ok(st, fid) {
@@ -1033,13 +1289,13 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
     return final_rc
 }
 
-func WriteReceiptJSON(st: &journal.RunState, mut dst: []mut u8) -> usize {
+func WriteReceiptJSONWithTarget(st: &journal.RunState, target_id: []u8, mut dst: []mut u8) -> usize {
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"run_id")
     json.StrVal(&mut w, dst, st.RunID[0..st.RunIDLen])
     json.Key(&mut w, dst, b"target_id")
-    json.StrVal(&mut w, dst, b"local-shell")
+    json.StrVal(&mut w, dst, target_id)
     json.Key(&mut w, dst, b"plan_hash")
     json.StrVal(&mut w, dst, st.PlanHash[0..st.PlanHashLen])
     let status = st.Status[0..st.StatusLen]
@@ -1077,4 +1333,8 @@ func WriteReceiptJSON(st: &journal.RunState, mut dst: []mut u8) -> usize {
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
+}
+
+func WriteReceiptJSON(st: &journal.RunState, mut dst: []mut u8) -> usize {
+    return WriteReceiptJSONWithTarget(st, b"local-shell", dst)
 }

@@ -3,7 +3,12 @@ pkg cluster
 
 import (
     deltadb.storage
+    eusocia.compile
+    eusocia.diag
+    eusocia.dialect
     eusocia.ir
+    eusocia.syntax
+    eusocia.target
     std.http
     std.json
     std.text
@@ -12,6 +17,13 @@ import (
 var g_http_req: [65536]u8
 var g_http_resp: [262144]u8
 var g_gw_out: [65536]u8
+var g_srv_ast: syntax.AstSlab
+var g_srv_ir: ir.Program
+var g_srv_diags: diag.DiagSlab
+var g_srv_dialects: dialect.Registry
+var g_srv_node_out: [64][4096]u8
+var g_srv_node_out_lens: [64]usize
+var g_srv_man_dir: [512]u8
 
 // InvokeActor routes a call to an actor. If the actor is suspended, it transparently
 // restores the actor's content-addressed workspace bundle onto a Ready node slot
@@ -71,7 +83,7 @@ func InvokeActor(
     return ExecInActor(cluster_dir, t, actor_id, argv, cost_micros, egress_host, out_buf, out_len)
 }
 
-func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw, /net:rw, /clock:ro {
+func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     let arow = FindRowByKey(t.Actors, actor_id)
     if arow < 0 { return 0 }
     var node_b: [128]u8
@@ -116,7 +128,7 @@ func ForkActor(
     child_id: []u8,
     now_ms: i64,
     mut ckpt_out: []mut u8,
-) -> i32 uses /fs:rw, /net:rw, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     let prow = FindRowByKey(t.Actors, parent_id)
     if prow < 0 { return -1 }
     var tmpl_b: [128]u8
@@ -246,7 +258,7 @@ func CallService(
     return InvokeActor(cluster_dir, t, target_b[0..target_n], argv, cost_micros, egress_host, now_ms, woke_out, out_buf, out_len)
 }
 
-func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> bool uses /fs:rw {
+func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> bool uses /fs:rw, /proc:exec {
     let arow = FindRowByKey(t.Actors, actor_id)
     if arow < 0 { return false }
     var st_b: [32]u8
@@ -349,17 +361,45 @@ func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64
         return 1
     }
 
-    // Execute DAG nodes in dependency order inside the claimed actor.
+    // Execute race regions concurrently and DAG waves in parallel across forked actors.
     var done: [256]bool
     for i in 0usize..256 { done[i] = false }
+    for i in 0usize..64 { g_srv_node_out_lens[i] = 0 }
     var failed = false
     var total_cost = 0i64
     var agg_out_len = 0usize
     var agg_out: [8192]u8
+    var winner_node_b: [128]u8
+    var winner_node_n = 0usize
+
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if r.Kind == ir.RegionKind.Race {
+            var win_idx = -1i32
+            var rlen = 0usize
+            let rc = ExecuteClusterRace(cluster_dir, t, actor_id_b[0..actor_id_n], p, &r, now_ms, &mut win_idx, g_gw_out[0..g_gw_out.len], &mut rlen, &mut total_cost)
+            for ni in 0usize..p.NodeCount {
+                if ni < 256 && ir.StrEq(p, p.Nodes[ni].RegionID, r.ID) {
+                    done[ni] = true
+                }
+            }
+            if rc != 0 || win_idx < 0 {
+                failed = true
+                break
+            }
+            winner_node_n = c_copy(winner_node_b[0..128], ir.GetBytes(p, p.Nodes[win_idx as usize].ID))
+            if (win_idx as usize) < 64 {
+                g_srv_node_out_lens[win_idx as usize] = c_copy(g_srv_node_out[win_idx as usize][0..4096], g_gw_out[0..rlen])
+            }
+            agg_out_len = agg_out_len + c_copy(agg_out[agg_out_len..8192], g_gw_out[0..rlen])
+        }
+    }
 
     var progress = true
     while progress && !failed {
         progress = false
+        var ready_idxs: [16]usize
+        var rcnt = 0usize
         for i in 0usize..p.NodeCount {
             if i >= 256 || done[i] { continue }
             let n = p.Nodes[i]
@@ -374,50 +414,77 @@ func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64
                     }
                 }
             }
-            if !ready { continue }
-            let argv_ex = ir_node_attr(p, &n, "argv")
-            let cmd_ex = ir_node_attr(p, &n, "command")
-            let cost_ex = ir_node_attr(p, &n, "cost")
-            var step_cost = 0i64
-            if cost_ex != ir.NONE_IDX {
-                let cex = p.Exprs[cost_ex as usize]
-                if cex.Kind == ir.ExprKind.Literal && cex.LitIdx != ir.NONE_IDX {
-                    let cv = p.Values[cex.LitIdx as usize]
-                    if cv.Kind == ir.ValueKind.Money {
-                        step_cost = cv.MoneyMicros
-                    }
-                }
+            if ready && rcnt < 16 {
+                ready_idxs[rcnt] = i
+                rcnt = rcnt + 1
             }
-            var woke = false
-            var slen = 0usize
-            var rc = 0i32
-            if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
-                let lex = p.Exprs[argv_ex as usize]
-                var args: [32]str
-                var ac = 0usize
-                for j in 0u32..lex.ArgCount {
-                    if ac < 32 {
-                        args[ac] = ir_expr_str(p, p.ExprArgs[(lex.ArgStart + j) as usize])
-                        ac = ac + 1
-                    }
-                }
-                rc = InvokeActor(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], step_cost, b"", now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
-            } else if cmd_ex != ir.NONE_IDX {
-                var sargs: [3]str
-                sargs[0] = "/bin/sh"
-                sargs[1] = "-c"
-                sargs[2] = ir_expr_str(p, cmd_ex)
-                rc = InvokeActor(cluster_dir, t, actor_id_b[0..actor_id_n], sargs[0..3], step_cost, b"", now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
-            }
-            agg_out_len = agg_out_len + c_copy(agg_out[agg_out_len..8192], g_gw_out[0..slen])
-            if rc != 0 {
-                failed = true
-                break
-            }
-            total_cost = total_cost + step_cost
-            done[i] = true
-            progress = true
         }
+        if rcnt == 0 { break }
+        if rcnt >= 2 {
+            var olens: [16]usize
+            for k in 0usize..16 { olens[k] = 0 }
+            let wrc = ExecuteClusterWave(cluster_dir, t, actor_id_b[0..actor_id_n], p, ready_idxs[0..rcnt], now_ms, olens[0..16], &mut total_cost)
+            for b in 0usize..rcnt {
+                let ni = ready_idxs[b]
+                done[ni] = true
+                let bl = olens[b]
+                if ni < 64 {
+                    g_srv_node_out_lens[ni] = c_copy(g_srv_node_out[ni][0..4096], g_par_branch_out[b][0..bl])
+                }
+                agg_out_len = agg_out_len + c_copy(agg_out[agg_out_len..8192], g_par_branch_out[b][0..bl])
+            }
+            if wrc != 0 { failed = true; break }
+            progress = true
+            continue
+        }
+
+        let i = ready_idxs[0]
+        let n = p.Nodes[i]
+        let argv_ex = ir_node_attr(p, &n, "argv")
+        let cmd_ex = ir_node_attr(p, &n, "command")
+        let cost_ex = ir_node_attr(p, &n, "cost")
+        var step_cost = 0i64
+        if cost_ex != ir.NONE_IDX {
+            let cex = p.Exprs[cost_ex as usize]
+            if cex.Kind == ir.ExprKind.Literal && cex.LitIdx != ir.NONE_IDX {
+                let cv = p.Values[cex.LitIdx as usize]
+                if cv.Kind == ir.ValueKind.Money {
+                    step_cost = cv.MoneyMicros
+                }
+            }
+        }
+        var woke = false
+        var slen = 0usize
+        var rc = 0i32
+        if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
+            let lex = p.Exprs[argv_ex as usize]
+            var args: [32]str
+            var ac = 0usize
+            for j in 0u32..lex.ArgCount {
+                if ac < 32 {
+                    args[ac] = ir_expr_str(p, p.ExprArgs[(lex.ArgStart + j) as usize])
+                    ac = ac + 1
+                }
+            }
+            rc = InvokeActor(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], step_cost, b"", now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+        } else if cmd_ex != ir.NONE_IDX {
+            var sargs: [3]str
+            sargs[0] = "/bin/sh"
+            sargs[1] = "-c"
+            sargs[2] = ir_expr_str(p, cmd_ex)
+            rc = InvokeActor(cluster_dir, t, actor_id_b[0..actor_id_n], sargs[0..3], step_cost, b"", now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+        }
+        if i < 64 {
+            g_srv_node_out_lens[i] = c_copy(g_srv_node_out[i][0..4096], g_gw_out[0..slen])
+        }
+        agg_out_len = agg_out_len + c_copy(agg_out[agg_out_len..8192], g_gw_out[0..slen])
+        if rc != 0 {
+            failed = true
+            break
+        }
+        total_cost = total_cost + step_cost
+        done[i] = true
+        progress = true
     }
 
     var final_status = b"ok"
@@ -437,8 +504,21 @@ func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64
     json.StrVal(&mut w, out_json, final_status)
     json.Key(&mut w, out_json, b"cost_micros")
     json.I64Val(&mut w, out_json, total_cost)
+    if winner_node_n > 0 {
+        json.Key(&mut w, out_json, b"winner_node")
+        json.StrVal(&mut w, out_json, winner_node_b[0..winner_node_n])
+    }
     json.Key(&mut w, out_json, b"stdout")
     json.StrVal(&mut w, out_json, agg_out[0..agg_out_len])
+    json.Key(&mut w, out_json, b"node_outputs")
+    json.ObjBegin(&mut w, out_json)
+    for ni in 0usize..p.NodeCount {
+        if ni < 64 && g_srv_node_out_lens[ni] > 0 {
+            json.Key(&mut w, out_json, ir.GetBytes(p, p.Nodes[ni].ID))
+            json.StrVal(&mut w, out_json, g_srv_node_out[ni][0..g_srv_node_out_lens[ni]])
+        }
+    }
+    json.ObjEnd(&mut w, out_json)
     json.ObjEnd(&mut w, out_json)
     if w.pos < out_json.len { out_json[w.pos] = 0u8 }
     if failed { return 1 }
@@ -446,6 +526,21 @@ func SubmitProgram(cluster_dir: str, t: &mut Tables, p: &ir.Program, now_ms: i64
 }
 
 var g_srv_req: [2162688]u8
+
+func render_k8d_standalone_ui(t: &Tables, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, b"<!doctype html><html><head><meta charset='utf-8'><title>Kudanetes (k8d)</title><style>body{font:15px/1.5 ui-monospace,monospace;background:#0e1525;color:#e6edf7;margin:0;padding:2rem}h1{margin:0 0 .5rem;color:#7cc4ff}pre{background:#152038;border:1px solid #263554;border-radius:8px;padding:1rem;overflow:auto}.muted{color:#8fa4c8}</style></head><body><h1>Kudanetes (k8d) Control Plane</h1><p class='muted'>Pure Kuda 0.16.0 &middot; deltadb v0.6.0 &middot; Zero Go / Zero CGO</p><h2>Cluster Status</h2><pre>")
+    p = p + WriteStatusJSON(t, dst[p..dst.len])
+    p = p + c_copy(dst[p..dst.len], b"</pre><h2>Nodes</h2><pre>")
+    p = p + WriteResourceJSON(t, "nodes", dst[p..dst.len])
+    p = p + c_copy(dst[p..dst.len], b"</pre><h2>Actors</h2><pre>")
+    p = p + WriteResourceJSON(t, "actors", dst[p..dst.len])
+    p = p + c_copy(dst[p..dst.len], b"</pre><h2>Gateways</h2><pre>")
+    p = p + WriteResourceJSON(t, "gateways", dst[p..dst.len])
+    p = p + c_copy(dst[p..dst.len], b"</pre><h2>Recent Watch Events</h2><pre>")
+    p = p + WriteEventsJSON(0u64, dst[p..dst.len])
+    p = p + c_copy(dst[p..dst.len], b"</pre></body></html>")
+    return p
+}
 
 func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
@@ -458,6 +553,12 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
     if !LoadOrInit(cluster_dir, &mut t) {
         eprintln("eusocia cluster serve: failed to load cluster state from {}", cluster_dir)
         return 1
+    }
+    // k3s-style auto-apply manifests from <cluster_dir>/manifests on startup.
+    let man_dir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
+    let boot_ms = (clock.wall_ns() / 1000000u64) as i64
+    if SyncManifestsDir(cluster_dir, man_dir, &mut t, boot_ms) > 0 {
+        let _ = Save(cluster_dir)
     }
     println("kudanetes control plane: http://{}", listen_addr)
     while true {
@@ -497,7 +598,10 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
 
         let _ = LoadOrInit(cluster_dir, &mut t)
 
-        if ps == "/api/v1/status" {
+        if ps == "/ui" || ps == "/" {
+            let n = render_k8d_standalone_ui(&t, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", b"", g_http_resp[0..n])
+        } else if ps == "/api/v1/status" {
             let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
         } else if ps == "/api/v1/events" && req.method == http.Method.Get {
@@ -559,7 +663,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             let _ = http.SendJSON(conn, 200, b"", b"{\"registered\":true}")
         } else if ps == "/api/v1/apply" && req.method == http.Method.Post {
-            let applied = ApplyManifestJSON(&mut t, req.body, now_ms)
+            let applied = ApplyAnyManifestBytes(&mut t, req.body, now_ms)
             let _ = Save(cluster_dir)
             let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
@@ -570,13 +674,60 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], t.Revision)
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/egress/forward" && req.method == http.Method.Post {
+            var gw = query_param(req.target, b"gateway")
+            if gw.len == 0 { gw = j_str(req.body, b"gateway") }
+            var url_raw = query_param(req.target, b"url")
+            var url_dec: [1024]u8
+            var url = url_raw
+            if url_raw.len > 0 {
+                let un = URLDecodeCopy(url_raw, url_dec[0..1024])
+                url = url_dec[0..un]
+            } else {
+                url = j_str(req.body, b"url")
+            }
+            var method = query_param(req.target, b"method")
+            if method.len == 0 { method = j_str(req.body, b"method") }
+            var cost = 0i64
+            let cost_q = query_param(req.target, b"cost_micros")
+            if cost_q.len > 0 { cost = parse_i64(cost_q) }
+            else { cost = j_i64(req.body, b"cost_micros", 0i64) }
+            var fwd_body = req.body
+            let bf = json.Field(req.body, b"body")
+            if bf.err == 0 { fwd_body = j_str(req.body, b"body") }
+            var out_st = 200i32
+            let rn = EgressForwardHTTP(&mut t, gw, method, url, cost, fwd_body, g_http_resp[0..g_http_resp.len], &mut out_st)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
+            let _ = http.SendJSON(conn, out_st, b"", g_http_resp[0..rn])
+        } else if ps == "/api/v1/runs/submit" && req.method == http.Method.Post {
+            dialect.Reset(&mut g_srv_dialects)
+            let opts = compile.CompileOptions.{
+                AllowSunset: true,
+                TargetName: "",
+                HasTarget: false,
+                Caps: target.CapabilitiesFor("eusocia-ir-json"),
+            }
+            if !compile.CompileSource("submitted.eus", req.body, &mut g_srv_ast, &mut g_srv_ir, &g_srv_dialects, opts, &mut g_srv_diags) {
+                let dn = diag.FormatAllText(&g_srv_diags, g_http_resp[0..g_http_resp.len])
+                let _ = http.SendBytes(conn, 400, b"text/plain; charset=utf-8", b"", g_http_resp[0..dn])
+            } else {
+                let _ = SubmitProgram(cluster_dir, &mut t, &g_srv_ir, now_ms, g_http_resp[0..g_http_resp.len])
+                let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
+                let plen = cstr_len(g_http_resp[0..g_http_resp.len])
+                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..plen])
+            }
         } else if ps == "/api/v1/reconcile" && req.method == http.Method.Post {
+            let man_dir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
+            let synced = SyncManifestsDir(cluster_dir, man_dir, &mut t, now_ms)
             var stats: ReconcileStats
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
             let _ = Save(cluster_dir)
             let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"manifests_applied")
+            json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], synced as u64)
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"evicted_nodes")
             json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], stats.EvictedNodes as u64)
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"warm_spawned")

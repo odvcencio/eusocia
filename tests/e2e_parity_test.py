@@ -4,14 +4,26 @@ import argparse
 import glob
 import hashlib
 import hmac
+import http.server
 import json
 import os
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
+import urllib.parse
 import urllib.request
+
+
+def unmount_all_overlays(root_dir):
+    if not os.path.exists("/usr/bin/fusermount3"):
+        return
+    for r, _dirs, files in os.walk(root_dir):
+        if ".ovl_mounted" in files:
+            subprocess.run(["/usr/bin/fusermount3", "-u", "-z", os.path.join(r, "workspace")], capture_output=True)
 
 
 def run_cmd(cmd, check=False):
@@ -21,7 +33,21 @@ def run_cmd(cmd, check=False):
     return r
 
 
+_PORT_CURSOR = 19000 + (os.getpid() % 8000)
+
+
 def free_port():
+    global _PORT_CURSOR
+    while _PORT_CURSOR < 31000:
+        cand = _PORT_CURSOR
+        _PORT_CURSOR += 1
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", cand))
+                return cand
+            except OSError:
+                continue
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
@@ -56,6 +82,16 @@ def main():
     run_cmd([b, "guide", "adapters"], check=True)
 
     with tempfile.TemporaryDirectory() as tmp:
+        try:
+            _run_e2e_in_tmp(tmp, b, oracle)
+        finally:
+            unmount_all_overlays(tmp)
+
+    print("ALL E2E & PARITY TESTS PASSED")
+
+
+def _run_e2e_in_tmp(tmp, b, oracle):
+    if True:
         init_path = os.path.join(tmp, "starter.eus")
         run_cmd([b, "init", init_path], check=True)
         assert run_cmd([b, "init", init_path]).returncode != 0
@@ -362,6 +398,12 @@ def main():
             assert "modelContext" in js_asset, "expected real static app.js"
             sse_data = wait_http(f"http://127.0.0.1:{ui_port}/events")
             assert "event: snapshot" in sse_data, sse_data
+            # Shimu SSR full page & partial nav fragment
+            shimu_full = wait_http(f"http://127.0.0.1:{ui_port}/")
+            assert "<!doctype html>" in shimu_full and "Shimu" in shimu_full, shimu_full[:200]
+            part_req = urllib.request.Request(f"http://127.0.0.1:{ui_port}/cluster", headers={"X-Shimu-Nav": "1"})
+            shimu_part = urllib.request.urlopen(part_req, timeout=3.0).read().decode()
+            assert "<!doctype html>" not in shimu_part and "Cluster Topology" in shimu_part, shimu_part[:200]
 
             def mcp_call(tool, arguments=None):
                 req = urllib.request.Request(
@@ -570,6 +612,68 @@ def main():
                 # Confirm Raft ballot-term safety endpoint rejects same-term log entries
                 v_bad = k8d_post(p_fol, "/api/v1/raft/vote", {"term": 10, "candidate_id": 3, "last_log_term": 10, "last_log_index": 5})
                 assert v_bad["granted"] is False, v_bad
+
+                # 14. Standalone Kudanetes /ui HTML dashboard
+                k8d_ui = wait_http(f"http://127.0.0.1:{p_srv}/ui")
+                assert "Kudanetes (k8d) Control Plane" in k8d_ui, k8d_ui[:200]
+
+                # 15. L7 Egress Proxy (/api/v1/egress/forward): 200 proxied, 403 EUS5102, 402 EUS5101
+                class _EchoH(http.server.BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        ln = int(self.headers.get("Content-Length", "0"))
+                        data = self.rfile.read(ln)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        body = json.dumps({"echo": data.decode()}).encode()
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    def log_message(self, *args):
+                        pass
+                up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EchoH)
+                up_port = up_srv.server_address[1]
+                up_thr = threading.Thread(target=up_srv.serve_forever, daemon=True)
+                up_thr.start()
+                try:
+                    k8d_post(p_srv, "/api/v1/apply", {
+                        "kind": "Gateway", "name": "gw-l7", "allowlist": "127.0.0.1", "secrets": "", "budget_micros": 1000, "spent_micros": 0
+                    })
+                    def egress_req(url, cost, payload="hi"):
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{p_srv}/api/v1/egress/forward?gateway=gw-l7&url={urllib.parse.quote(url, safe='')}&method=POST&cost_micros={cost}",
+                            data=payload.encode(),
+                            headers={"Content-Type": "application/json", "X-Kudanetes-Token": tok},
+                        )
+                        try:
+                            r = urllib.request.urlopen(req, timeout=5.0)
+                            return r.status, r.read().decode()
+                        except urllib.error.HTTPError as e:
+                            return e.code, e.read().decode()
+                    st_ok, body_ok = egress_req(f"http://127.0.0.1:{up_port}/v1", 600, "ping")
+                    assert st_ok == 200 and "ping" in body_ok, (st_ok, body_ok)
+                    st_deny, body_deny = egress_req("https://blocked.example.org/x", 100)
+                    assert st_deny == 403 and "EUS5102" in body_deny, (st_deny, body_deny)
+                    st_bud, body_bud = egress_req(f"http://127.0.0.1:{up_port}/v1", 600)
+                    assert st_bud == 402 and "EUS5101" in body_bud, (st_bud, body_bud)
+                finally:
+                    up_srv.shutdown()
+
+                # 16. True parallel `race` cancellation via `eusocia run --cluster`
+                par_race_eus = os.path.join(tmp, "cluster_race.eus")
+                open(par_race_eus, "w").write(
+                    'race "fast" {\n'
+                    '  exec "slow" { command = "sleep 4 && echo loser" }\n'
+                    '  exec "quick" { command = "echo WINNER_K8D" }\n'
+                    '}\n'
+                )
+                t_start = time.time()
+                cr_out = json.loads(run_cmd(
+                    [b, "run", "--dir", tmp, "--cluster", f"127.0.0.1:{p_srv}", "--cluster-token", tok, "--format", "json", par_race_eus],
+                    check=True,
+                ).stdout)
+                elapsed = time.time() - t_start
+                assert cr_out["target_id"] == "kudanetes" and cr_out["succeeded"] is True, cr_out
+                assert elapsed < 2.5, f"expected parallel race cancellation < 2.5s, took {elapsed:.2f}s"
             finally:
                 for pr in procs:
                     pr.terminate()
@@ -579,7 +683,33 @@ def main():
                     except Exception:
                         pr.kill()
 
-    print("ALL E2E & PARITY TESTS PASSED")
+            # 17. Drop-in YAML/.k8d auto-manifest sync & tar: rootfs image cache
+            ym_dir = os.path.join(tmp, "k8d_yaml")
+            man_dir = os.path.join(ym_dir, ".eusocia", "cluster", "manifests")
+            os.makedirs(man_dir)
+            open(os.path.join(man_dir, "01-pool.yaml"), "w").write(
+                "---\nkind: WorkerPool\nname: auto-yaml-pool\nisolation: local\nwarm_target: 0\nmax_capacity: 4\n"
+            )
+            run_cmd([k8d, "reconcile", "--dir", ym_dir], check=True)
+            pools_y = json.loads(run_cmd([k8d, "get", "--dir", ym_dir, "-o", "json", "pools"], check=True).stdout)
+            assert any(p["name"] == "auto-yaml-pool" for p in pools_y), pools_y
+
+            rf_src = os.path.join(tmp, "rf_src")
+            os.makedirs(os.path.join(rf_src, "etc"))
+            open(os.path.join(rf_src, "etc", "k8d_img_marker"), "w").write("custom-tar-ok\n")
+            rf_tar = os.path.join(tmp, "custom.tar")
+            with tarfile.open(rf_tar, "w") as tf:
+                tf.add(rf_src, arcname=".")
+            pulled_rf = run_cmd([k8d, "images", "pull", "--dir", ym_dir, f"tar:{rf_tar}"], check=True).stdout.strip()
+            assert os.path.exists(os.path.join(pulled_rf, "etc", "k8d_img_marker")), pulled_rf
+            imgs_j = json.loads(run_cmd([k8d, "images", "list", "--dir", ym_dir], check=True).stdout)
+            assert len(imgs_j) == 1, imgs_j
+
+        # 18. Pure-Kuda pr-bot end-to-end demo (zero Go)
+        prbot = os.path.join(os.path.dirname(b), "prbot")
+        if os.path.exists(prbot):
+            run_cmd(["./examples/pr-bot/demo.sh", "clean"], check=True)
+            run_cmd(["./examples/pr-bot/demo.sh", "build"], check=True)
 
 
 if __name__ == "__main__":

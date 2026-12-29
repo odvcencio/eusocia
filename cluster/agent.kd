@@ -147,10 +147,31 @@ func is_remote_node_addr(addr: []u8) -> bool {
     return false
 }
 
+func parse_argv_json(body: []u8, mut argv_s: []mut str) -> usize {
+    var ac = 0usize
+    let af = json.Field(body, b"argv")
+    if af.err == 0 && body[af.val.start] == 91u8 {
+        var pos = json.SkipWs(body, af.val.start + 1)
+        while pos < af.val.end && body[pos] != 93u8 && ac < argv_s.len {
+            if body[pos] == 44u8 { pos = json.SkipWs(body, pos + 1); continue }
+            let rv = json.ReadValue(body, pos)
+            if rv.err != 0 { break }
+            var raw = body[rv.val.start..rv.val.end]
+            if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                raw = raw[1..raw.len - 1]
+            }
+            argv_s[ac] = str.from_bytes(raw)
+            ac = ac + 1
+            pos = json.SkipWs(body, rv.val.end)
+        }
+    }
+    return ac
+}
+
 // ServeAgent runs the lightweight remote kudlet worker daemon.
 // It registers with the Kudanetes control plane and serves authenticated
-// bundle upload, isolated container execution (crun/cells/unshare/local),
-// and workspace checkpoint+eviction RPCs.
+// bundle/image upload, sync & async isolated container execution
+// (crun/cells/unshare/local), polling, kill, and workspace checkpoint+eviction RPCs.
 func ServeAgent(
     agent_dir: str,
     listen_addr: str,
@@ -231,6 +252,13 @@ func ServeAgent(
                     let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"write failed\"}")
                 }
             }
+        } else if ps == "/kudlet/v1/image/put" && req.method == http.Method.Post {
+            let dig = query_param(req.target, b"digest")
+            if UnpackImageArchive(agent_dir, dig, req.body) {
+                let _ = http.SendJSON(conn, 200, b"", b"{\"stored\":true}")
+            } else {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"image unpack failed\"}")
+            }
         } else if ps == "/kudlet/v1/checkpoint" && req.method == http.Method.Post {
             let aid = query_param(req.target, b"actor_id")
             if aid.len == 0 {
@@ -244,9 +272,66 @@ func ServeAgent(
                 EvictActorWorkspace(agent_dir, aid)
                 let _ = http.SendBytes(conn, 200, b"application/octet-stream", b"", g_bundle_buf[0..blen])
             }
+        } else if ps == "/kudlet/v1/exec_async" && req.method == http.Method.Post {
+            let aid = j_str(req.body, b"actor_id")
+            let iso = str.from_bytes(j_str(req.body, b"isolation"))
+            let img = j_str(req.body, b"image")
+            let ckpt = j_str(req.body, b"checkpoint")
+            let airgap_raw = j_str(req.body, b"airgap")
+            let airgap = !c_eq(airgap_raw, b"false")
+
+            var mp: [512]u8
+            let mpath = agent_mounted_path(agent_dir, aid, mp[0..512])
+            if !fs.exists(mpath) && ckpt.len == 64 {
+                let _ = RestoreWorkspaceBundle(agent_dir, aid, ckpt)
+                let _ = fs.write_file(mpath, b"1")
+            }
+            var argv_s: [32]str
+            let ac = parse_argv_json(req.body, argv_s[0..32])
+            var eff_iso = iso
+            if eff_iso.len == 0 { eff_iso = isolation }
+            var empty_env: [1]str
+            let started = StartLocalAsync(agent_dir, aid, eff_iso, img, airgap, argv_s[0..ac], empty_env[0..0])
+            if started {
+                let _ = http.SendJSON(conn, 200, b"", b"{\"started\":true}")
+            } else {
+                let _ = http.SendJSON(conn, 500, b"", b"{\"started\":false}")
+            }
+        } else if ps == "/kudlet/v1/poll" && req.method == http.Method.Get {
+            let aid = query_param(req.target, b"actor_id")
+            if aid.len == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
+            } else {
+                var done = false
+                var rc = 0i32
+                var slen = 0usize
+                let _ = PollLocalAsync(agent_dir, aid, &mut done, &mut rc, g_agent_out[0..g_agent_out.len], &mut slen)
+                var w = json.JsonInit(g_agent_resp.len)
+                json.ObjBegin(&mut w, g_agent_resp[0..g_agent_resp.len])
+                json.Key(&mut w, g_agent_resp[0..g_agent_resp.len], b"done")
+                json.BoolVal(&mut w, g_agent_resp[0..g_agent_resp.len], done)
+                json.Key(&mut w, g_agent_resp[0..g_agent_resp.len], b"exit_code")
+                json.I64Val(&mut w, g_agent_resp[0..g_agent_resp.len], rc as i64)
+                json.Key(&mut w, g_agent_resp[0..g_agent_resp.len], b"stdout")
+                json.StrVal(&mut w, g_agent_resp[0..g_agent_resp.len], g_agent_out[0..slen])
+                json.ObjEnd(&mut w, g_agent_resp[0..g_agent_resp.len])
+                let _ = http.SendJSON(conn, 200, b"", g_agent_resp[0..w.pos])
+            }
+        } else if ps == "/kudlet/v1/kill" && req.method == http.Method.Post {
+            let aid = query_param(req.target, b"actor_id")
+            if aid.len == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
+            } else {
+                KillLocalAsync(agent_dir, aid)
+                var mp: [512]u8
+                fs.unlink(agent_mounted_path(agent_dir, aid, mp[0..512]))
+                EvictActorWorkspace(agent_dir, aid)
+                let _ = http.SendJSON(conn, 200, b"", b"{\"killed\":true}")
+            }
         } else if ps == "/kudlet/v1/exec" && req.method == http.Method.Post {
             let aid = j_str(req.body, b"actor_id")
             let iso = str.from_bytes(j_str(req.body, b"isolation"))
+            let img = j_str(req.body, b"image")
             let ckpt = j_str(req.body, b"checkpoint")
             let airgap_raw = j_str(req.body, b"airgap")
             let airgap = !c_eq(airgap_raw, b"false")
@@ -260,32 +345,17 @@ func ServeAgent(
             var ws_b: [512]u8
             let ws = EnsureActorWorkspace(agent_dir, aid, ws_b[0..512])
 
-            // Parse argv array.
             var argv_s: [32]str
-            var ac = 0usize
-            let af = json.Field(req.body, b"argv")
-            if af.err == 0 && req.body[af.val.start] == 91u8 {
-                var pos = json.SkipWs(req.body, af.val.start + 1)
-                while pos < af.val.end && req.body[pos] != 93u8 && ac < 32 {
-                    if req.body[pos] == 44u8 { pos = json.SkipWs(req.body, pos + 1); continue }
-                    let rv = json.ReadValue(req.body, pos)
-                    if rv.err != 0 { break }
-                    var raw = req.body[rv.val.start..rv.val.end]
-                    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
-                        raw = raw[1..raw.len - 1]
-                    }
-                    argv_s[ac] = str.from_bytes(raw)
-                    ac = ac + 1
-                    pos = json.SkipWs(req.body, rv.val.end)
-                }
-            }
+            let ac = parse_argv_json(req.body, argv_s[0..32])
             var eff_iso = iso
             if eff_iso.len == 0 { eff_iso = isolation }
             var slen = 0usize
             var empty_env: [1]str
             var rc = 0i32
             if eff_iso == "oci" {
-                rc = exec_via_crun_oci(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+                var rf_b: [512]u8
+                let rf_n = ResolveTemplateRootfs(agent_dir, img, rf_b[0..512])
+                rc = exec_via_crun_oci(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "cells" {
                 rc = exec_via_cells(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "namespace" {

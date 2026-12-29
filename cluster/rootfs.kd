@@ -1,0 +1,242 @@
+// Content-addressed rootfs image cache and OCI Distribution Spec v2 puller.
+// Supports:
+//   - empty / "local" / "host"  -> default read-only host system bind mounts
+//   - "dir:<path>" or "/<path>" -> existing directory rootfs
+//   - "tar:<path>" / "cell:<path>" -> extracted once into images/<sha256>/rootfs
+//   - "oci://<registry>/<repo>:<tag>" / "http(s)://..." -> OCI v2 manifest + layer pull
+pkg cluster
+
+import (
+    std.json
+)
+
+var g_rf_dir_buf: [65536]u8
+var g_rf_out: [65536]u8
+var g_rf_manifest: [65536]u8
+var g_rf_p1: [512]u8
+var g_rf_p2: [512]u8
+var g_rf_p3: [512]u8
+var g_rf_url: [512]u8
+
+func image_rootfs_dir(cluster_dir: str, dig: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"images/")
+    p = p + c_copy(dst[p..dst.len], dig)
+    p = p + c_copy(dst[p..dst.len], b"/rootfs")
+    return str.from_bytes(dst[0..p])
+}
+
+func extract_tar_to_dir(archive_path: str, target_dir: str) -> bool uses /fs:rw, /proc:exec {
+    let _ = fs.mkdir_all(target_dir)
+    var args: [4]str
+    args[0] = "-xf"
+    args[1] = archive_path
+    args[2] = "-C"
+    args[3] = target_dir
+    var n = 0usize
+    let rc = proc.run("/usr/bin/tar", args[0..4], b"", g_rf_out[0..g_rf_out.len], &mut n, 120000) ?? -1i32
+    return rc == 0
+}
+
+func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> bool uses /fs:rw, /proc:exec {
+    if dig.len != 64 || archive_bytes.len == 0 { return false }
+    let rf = image_rootfs_dir(cluster_dir, dig, g_rf_p1[0..512])
+    let rdy = c_join(rf, ".ready", g_rf_p2[0..512])
+    if fs.exists(rdy) { return true }
+    var tmp_dir_b: [512]u8
+    let img_dir = c_join(cluster_dir, "images", tmp_dir_b[0..512])
+    let _ = fs.mkdir_all(img_dir)
+    var tp = c_copy(g_rf_p3[0..512], img_dir.as_bytes())
+    if tp > 0 && g_rf_p3[tp - 1] != 47u8 && tp < 512 { g_rf_p3[tp] = 47u8; tp = tp + 1 }
+    tp = tp + c_copy(g_rf_p3[tp..512], dig)
+    tp = tp + c_copy(g_rf_p3[tp..512], b".tar")
+    let tpath = str.from_bytes(g_rf_p3[0..tp])
+    let wrote = fs.write_file(tpath, archive_bytes) ?? 0usize
+    if wrote != archive_bytes.len { return false }
+    let ok = extract_tar_to_dir(tpath, rf)
+    fs.unlink(tpath)
+    if !ok { return false }
+    let _ = fs.write_file(rdy, b"1")
+    return true
+}
+
+func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str) -> bool uses /fs:rw, /proc:exec {
+    if !fs.exists("/usr/bin/curl") || !fs.exists("/usr/bin/tar") { return false }
+    // Parse scheme://host[:port]/repo:tag
+    var scheme = b"https://"
+    var rest = image
+    if image.len >= 6 && c_eq(image[0..6], b"oci://") {
+        rest = image[6..image.len]
+    } else if image.len >= 7 && c_eq(image[0..7], b"http://") {
+        scheme = b"http://"
+        rest = image[7..image.len]
+    } else if image.len >= 8 && c_eq(image[0..8], b"https://") {
+        scheme = b"https://"
+        rest = image[8..image.len]
+    }
+    var slash = -1i64
+    for i in 0usize..rest.len {
+        if rest[i] == 47u8 { slash = i as i64; break }
+    }
+    if slash <= 0 { return false }
+    let reg = rest[0..slash as usize]
+    let repo_tag = rest[(slash as usize) + 1..rest.len]
+    var colon = -1i64
+    for i in 0usize..repo_tag.len {
+        if repo_tag[i] == 58u8 { colon = i as i64 }
+    }
+    var repo = repo_tag
+    var tag = b"latest"
+    if colon > 0 {
+        repo = repo_tag[0..colon as usize]
+        tag = repo_tag[(colon as usize) + 1..repo_tag.len]
+    }
+    var up = c_copy(g_rf_url[0..512], scheme)
+    up = up + c_copy(g_rf_url[up..512], reg)
+    up = up + c_copy(g_rf_url[up..512], b"/v2/")
+    up = up + c_copy(g_rf_url[up..512], repo)
+    up = up + c_copy(g_rf_url[up..512], b"/manifests/")
+    up = up + c_copy(g_rf_url[up..512], tag)
+
+    var margs: [6]str
+    margs[0] = "-fsSL"
+    margs[1] = "-H"
+    margs[2] = "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+    margs[3] = str.from_bytes(g_rf_url[0..up])
+    var mn = 0usize
+    let mrc = proc.run("/usr/bin/curl", margs[0..4], b"", g_rf_manifest[0..g_rf_manifest.len], &mut mn, 60000) ?? -1i32
+    if mrc != 0 || mn == 0 { return false }
+
+    let mdoc = g_rf_manifest[0..mn]
+    let lf = json.Field(mdoc, b"layers")
+    if lf.err != 0 || mdoc[lf.val.start] != 91u8 { return false }
+
+    let _ = fs.mkdir_all(rf)
+    var pos = json.SkipWs(mdoc, lf.val.start + 1)
+    var pulled = 0usize
+    while pos < lf.val.end && mdoc[pos] != 93u8 {
+        if mdoc[pos] == 44u8 { pos = json.SkipWs(mdoc, pos + 1); continue }
+        let rv = json.ReadValue(mdoc, pos)
+        if rv.err != 0 { break }
+        let lobj = mdoc[rv.val.start..rv.val.end]
+        let ldig = j_str(lobj, b"digest")
+        if ldig.len > 0 {
+            var bp = c_copy(g_rf_url[0..512], scheme)
+            bp = bp + c_copy(g_rf_url[bp..512], reg)
+            bp = bp + c_copy(g_rf_url[bp..512], b"/v2/")
+            bp = bp + c_copy(g_rf_url[bp..512], repo)
+            bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
+            bp = bp + c_copy(g_rf_url[bp..512], ldig)
+            var tpath_b: [512]u8
+            let img_root = c_join(cluster_dir, "images", tpath_b[0..512])
+            let _ = fs.mkdir_all(img_root)
+            var lp = c_copy(g_rf_p3[0..512], img_root.as_bytes())
+            if lp > 0 && g_rf_p3[lp - 1] != 47u8 && lp < 512 { g_rf_p3[lp] = 47u8; lp = lp + 1 }
+            lp = lp + c_copy(g_rf_p3[lp..512], dig)
+            lp = lp + c_copy(g_rf_p3[lp..512], b".layer.tar")
+            let lpath = str.from_bytes(g_rf_p3[0..lp])
+
+            var bargs: [4]str
+            bargs[0] = "-fsSL"
+            bargs[1] = "-o"
+            bargs[2] = lpath
+            bargs[3] = str.from_bytes(g_rf_url[0..bp])
+            var bn = 0usize
+            let brc = proc.run("/usr/bin/curl", bargs[0..4], b"", g_rf_out[0..g_rf_out.len], &mut bn, 120000) ?? -1i32
+            if brc != 0 {
+                fs.unlink(lpath)
+                return false
+            }
+            let ok = extract_tar_to_dir(lpath, rf)
+            fs.unlink(lpath)
+            if !ok { return false }
+            pulled = pulled + 1
+        }
+        pos = json.SkipWs(mdoc, rv.val.end)
+    }
+    if pulled == 0 { return false }
+    let _ = fs.write_file(rdy, image)
+    return true
+}
+
+func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut u8) -> usize uses /fs:rw, /proc:exec {
+    if image.len == 0 || c_eq(image, b"local") || c_eq(image, b"host") {
+        return 0
+    }
+    if image.len > 4 && c_eq(image[0..4], b"dir:") {
+        let p = image[4..image.len]
+        if fs.exists(str.from_bytes(p)) { return c_copy(rootfs_out, p) }
+        return 0
+    }
+    if image[0] == 47u8 {
+        if fs.exists(str.from_bytes(image)) { return c_copy(rootfs_out, image) }
+        return 0
+    }
+
+    var dig: [64]u8
+    let dn = sha256_hex(image, dig[0..64])
+    if dn != 64 { return 0 }
+    let rf = image_rootfs_dir(cluster_dir, dig[0..64], g_rf_p1[0..512])
+    let rdy = c_join(rf, ".ready", g_rf_p2[0..512])
+    if fs.exists(rdy) {
+        return c_copy(rootfs_out, rf.as_bytes())
+    }
+
+    if image.len > 4 && c_eq(image[0..4], b"tar:") {
+        let arch = str.from_bytes(image[4..image.len])
+        if !fs.exists(arch) { return 0 }
+        if !extract_tar_to_dir(arch, rf) { return 0 }
+        let _ = fs.write_file(rdy, image)
+        return c_copy(rootfs_out, rf.as_bytes())
+    }
+    if image.len > 5 && c_eq(image[0..5], b"cell:") {
+        let arch = str.from_bytes(image[5..image.len])
+        if !fs.exists(arch) { return 0 }
+        if !extract_tar_to_dir(arch, rf) { return 0 }
+        let _ = fs.write_file(rdy, image)
+        return c_copy(rootfs_out, rf.as_bytes())
+    }
+    if (image.len > 6 && c_eq(image[0..6], b"oci://")) ||
+        (image.len > 7 && c_eq(image[0..7], b"http://")) ||
+        (image.len > 8 && c_eq(image[0..8], b"https://")) {
+        if pull_oci_image(cluster_dir, image, dig[0..64], rf, rdy) {
+            return c_copy(rootfs_out, rf.as_bytes())
+        }
+    }
+    return 0
+}
+
+func ListCachedImagesJSON(cluster_dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    var img_dir_b: [512]u8
+    let img_dir = c_join(cluster_dir, "images", img_dir_b[0..512])
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    if fs.exists(img_dir) {
+        let raw_n = fs.list(img_dir, g_rf_dir_buf[0..65536]) ?? 0usize
+        var off = 0usize
+        while off + 19 <= raw_n {
+            let reclen = get_u16le(g_rf_dir_buf[0..raw_n], off + 16) as usize
+            if reclen < 19 || off + reclen > raw_n { break }
+            let dtype = g_rf_dir_buf[off + 18]
+            var end = off + 19
+            while end < off + reclen && g_rf_dir_buf[end] != 0u8 { end = end + 1 }
+            let nm = g_rf_dir_buf[off + 19..end]
+            off = off + reclen
+            if nm.len == 64 && (dtype == 4u8 || dtype == 0u8) {
+                let rf = image_rootfs_dir(cluster_dir, nm, g_rf_p1[0..512])
+                let rdy = c_join(rf, ".ready", g_rf_p2[0..512])
+                if fs.exists(rdy) {
+                    json.ObjBegin(&mut w, dst)
+                    json.Key(&mut w, dst, b"digest")
+                    json.StrVal(&mut w, dst, nm)
+                    json.Key(&mut w, dst, b"rootfs")
+                    json.StrVal(&mut w, dst, rf.as_bytes())
+                    json.ObjEnd(&mut w, dst)
+                }
+            }
+        }
+    }
+    json.ArrEnd(&mut w, dst)
+    return w.pos
+}

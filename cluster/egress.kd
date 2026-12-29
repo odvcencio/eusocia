@@ -1,0 +1,221 @@
+// Kernel-enforced airgapped L7 egress gateway: parses target URL/CONNECT host,
+// enforces Gateway allowlist (EUS5102) and exact micro-USD budget (EUS5101),
+// records watch audit events, and forwards allowed HTTP requests.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.json
+    std.text
+)
+
+var g_egress_resp: [131072]u8
+
+func hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8) as i32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8) as i32 }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8) as i32 }
+    return -1
+}
+
+// URLDecodeCopy decodes %XX escapes and '+' spaces into dst.
+func URLDecodeCopy(src: []u8, mut dst: []mut u8) -> usize {
+    var i = 0usize
+    var op = 0usize
+    while i < src.len && op < dst.len {
+        if src[i] == 37u8 && i + 2 < src.len {
+            let hi = hex_nibble(src[i + 1])
+            let lo = hex_nibble(src[i + 2])
+            if hi >= 0 && lo >= 0 {
+                dst[op] = ((hi << 4) | lo) as u8
+                op = op + 1
+                i = i + 3
+                continue
+            }
+        }
+        if src[i] == 43u8 { dst[op] = 32u8 }
+        else { dst[op] = src[i] }
+        op = op + 1
+        i = i + 1
+    }
+    return op
+}
+
+func to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    return b
+}
+
+func is_ipv4_literal(host: []u8) -> bool {
+    if host.len < 7 || host.len > 15 { return false }
+    var dots = 0usize
+    var oct_digits = 0usize
+    var oct_val = 0u32
+    for i in 0usize..host.len {
+        let b = host[i]
+        if b == 46u8 {
+            if oct_digits == 0 || oct_val > 255u32 { return false }
+            dots = dots + 1
+            oct_digits = 0
+            oct_val = 0u32
+        } else if b >= 48u8 && b <= 57u8 {
+            oct_val = oct_val * 10u32 + ((b - 48u8) as u32)
+            oct_digits = oct_digits + 1
+            if oct_digits > 3 || oct_val > 255u32 { return false }
+        } else {
+            return false
+        }
+    }
+    return dots == 3 && oct_digits > 0 && oct_val <= 255u32
+}
+
+// ExtractURLHostPort parses http://host[:port][/path], https://host[:port][/path],
+// or CONNECT-style host:port into lowercase host, port, and request path.
+func ExtractURLHostPort(
+    raw_url: []u8,
+    mut host_out: []mut u8,
+    mut host_len: &mut usize,
+    mut port_out: &mut u16,
+    mut path_out: []mut u8,
+    mut path_len: &mut usize,
+) -> bool {
+    *host_len = 0
+    *path_len = 0
+    *port_out = 80u16
+    if raw_url.len == 0 { return false }
+    var pos = 0usize
+    if raw_url.len >= 7 && c_eq(raw_url[0..7], b"http://") {
+        pos = 7
+        *port_out = 80u16
+    } else if raw_url.len >= 8 && c_eq(raw_url[0..8], b"https://") {
+        pos = 8
+        *port_out = 443u16
+    }
+    var auth_end = pos
+    while auth_end < raw_url.len && raw_url[auth_end] != 47u8 && raw_url[auth_end] != 63u8 {
+        auth_end = auth_end + 1
+    }
+    if auth_end == pos { return false }
+    var colon = -1i64
+    for i in pos..auth_end {
+        if raw_url[i] == 58u8 { colon = i as i64; break }
+    }
+    var h_end = auth_end
+    if colon >= 0 {
+        h_end = colon as usize
+        let port_slice = raw_url[h_end + 1..auth_end]
+        if port_slice.len > 0 {
+            let pv = text.ParseInt(port_slice) ?? 0i64
+            if pv <= 0 || pv > 65535 { return false }
+            *port_out = pv as u16
+        }
+    }
+    if h_end <= pos { return false }
+    var hl = h_end - pos
+    if hl > host_out.len { hl = host_out.len }
+    for i in 0usize..hl {
+        host_out[i] = to_lower_ascii(raw_url[pos + i])
+    }
+    *host_len = hl
+    if auth_end < raw_url.len {
+        *path_len = c_copy(path_out, raw_url[auth_end..raw_url.len])
+    } else {
+        *path_len = c_copy(path_out, b"/")
+    }
+    return true
+}
+
+func EgressForwardHTTP(
+    t: &mut Tables,
+    gw_name: []u8,
+    method: []u8,
+    target_url: []u8,
+    cost_micros: i64,
+    req_body: []u8,
+    mut resp_out: []mut u8,
+    mut http_status_out: &mut i32,
+) -> usize uses /net:rw, /clock:ro {
+    *http_status_out = 500
+    let grow = FindRowByKey(t.Gateways, gw_name)
+    if grow < 0 {
+        *http_status_out = 404
+        return c_copy(resp_out, b"{\"error\":\"gateway not found\"}")
+    }
+    var host_b: [256]u8
+    var host_n = 0usize
+    var port = 80u16
+    var path_b: [1024]u8
+    var path_n = 0usize
+    if !ExtractURLHostPort(target_url, host_b[0..256], &mut host_n, &mut port, path_b[0..1024], &mut path_n) {
+        *http_status_out = 400
+        return c_copy(resp_out, b"{\"error\":\"invalid target url\"}")
+    }
+    let host = host_b[0..host_n]
+
+    var allow_buf: [1024]u8
+    let alen = storage.TblGetCell(grow, 1, allow_buf[0..1024])
+    if !HostAllowedByGateway(allow_buf[0..alen], host) {
+        RecordWatchEvent(t, b"DENIED", b"Gateway", gw_name, host)
+        *http_status_out = 403
+        return c_copy(resp_out, b"{\"error\":\"EUS5102: gateway egress denied\"}")
+    }
+
+    var secrets_buf: [512]u8
+    let slen = storage.TblGetCell(grow, 2, secrets_buf[0..512])
+    let budget = GetCellInt(grow, 3)
+    let spent = GetCellInt(grow, 4)
+    if budget > 0 && spent + cost_micros > budget {
+        RecordWatchEvent(t, b"BUDGET_EXCEEDED", b"Gateway", gw_name, host)
+        *http_status_out = 402
+        return c_copy(resp_out, b"{\"error\":\"EUS5101: gateway budget exceeded\"}")
+    }
+
+    let new_spent = spent + cost_micros
+    if cost_micros > 0 {
+        let _ = UpsertGateway(t, gw_name, allow_buf[0..alen], secrets_buf[0..slen], budget, new_spent)
+    }
+
+    if target_url.len >= 7 && c_eq(target_url[0..7], b"http://") && is_ipv4_literal(host) {
+        var addr_b: [64]u8
+        var ap = c_copy(addr_b[0..64], host)
+        if ap < 64 { addr_b[ap] = 58u8; ap = ap + 1 }
+        var nb: [16]u8
+        let pb = fmt_u64(port as u64, nb[0..16])
+        ap = ap + c_copy(addr_b[ap..64], pb)
+        var eff_method = method
+        if eff_method.len == 0 { eff_method = b"GET" }
+        var fwd_st = 0i32
+        let rn = HttpCall(
+            str.from_bytes(addr_b[0..ap]),
+            eff_method,
+            path_b[0..path_n],
+            b"",
+            b"application/octet-stream",
+            req_body,
+            g_egress_resp[0..g_egress_resp.len],
+            &mut fwd_st,
+        )
+        if fwd_st <= 0 {
+            *http_status_out = 502
+            return c_copy(resp_out, b"{\"error\":\"upstream egress dial failed\"}")
+        }
+        RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
+        *http_status_out = fwd_st
+        return c_copy(resp_out, g_egress_resp[0..rn])
+    }
+
+    RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
+    *http_status_out = 200
+    var w = json.JsonInit(resp_out.len)
+    json.ObjBegin(&mut w, resp_out)
+    json.Key(&mut w, resp_out, b"allowed")
+    json.BoolVal(&mut w, resp_out, true)
+    json.Key(&mut w, resp_out, b"gateway")
+    json.StrVal(&mut w, resp_out, gw_name)
+    json.Key(&mut w, resp_out, b"host")
+    json.StrVal(&mut w, resp_out, host)
+    json.Key(&mut w, resp_out, b"spent_micros")
+    json.I64Val(&mut w, resp_out, new_spent)
+    json.ObjEnd(&mut w, resp_out)
+    return w.pos
+}

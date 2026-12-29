@@ -15,7 +15,44 @@ var g_exec_out: [65536]u8
 var g_env_entries: [16][256]u8
 var g_ws_buf: [512]u8
 var g_actor_env_buf: [192]u8
+var g_gw_env_buf: [192]u8
 var g_home_env_buf: [544]u8
+var g_ovl_p1: [512]u8
+var g_ovl_p2: [512]u8
+var g_ovl_p3: [512]u8
+var g_ovl_p4: [512]u8
+var g_ovl_abs1: [640]u8
+var g_ovl_abs2: [640]u8
+var g_ovl_abs3: [640]u8
+var g_ovl_abs4: [640]u8
+var g_ovl_opts: [2048]u8
+var g_ovl_out: [4096]u8
+
+func has_fuse_overlayfs() -> bool uses /fs:ro {
+    return fs.exists("/usr/bin/fuse-overlayfs") && fs.exists("/usr/bin/fusermount3")
+}
+
+func actor_base_dir(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"actors/")
+    p = p + c_copy(dst[p..dst.len], actor_id)
+    return str.from_bytes(dst[0..p])
+}
+
+func layer_dir_path(cluster_dir: str, digest: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"checkpoints/")
+    p = p + c_copy(dst[p..dst.len], digest)
+    p = p + c_copy(dst[p..dst.len], b".layer")
+    return str.from_bytes(dst[0..p])
+}
+
+func actor_ovl_marker(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {
+    let base = actor_base_dir(cluster_dir, actor_id, g_ovl_p1[0..512])
+    return c_join(base, ".ovl_mounted", dst)
+}
 
 func put_u16le(mut dst: []mut u8, off: usize, v: u16) {
     dst[off] = (v & 255u16) as u8
@@ -137,7 +174,9 @@ func pack_dir_to_bundle(src_dir: str) -> usize uses /fs:ro {
         let key_len = c_copy(key_b[0..128], names[i][0..name_lens[i]])
         var j = i
         while j > 0 && str_less(key_b[0..key_len], names[j - 1][0..name_lens[j - 1]]) {
-            name_lens[j] = c_copy(names[j][0..128], names[j - 1][0..name_lens[j - 1]])
+            var prev_b: [128]u8
+            let prev_len = c_copy(prev_b[0..128], names[j - 1][0..name_lens[j - 1]])
+            name_lens[j] = c_copy(names[j][0..128], prev_b[0..prev_len])
             j = j - 1
         }
         name_lens[j] = c_copy(names[j][0..128], key_b[0..key_len])
@@ -198,11 +237,7 @@ func CheckpointActorWorkspace(cluster_dir: str, t: &mut Tables, actor_id: []u8, 
     return save_bundle_from_dir(cluster_dir, t, ws, actor_id, b"delta", now_ms, digest_out)
 }
 
-func RestoreWorkspaceBundle(cluster_dir: str, actor_id: []u8, digest: []u8) -> bool uses /fs:rw {
-    if digest.len == 0 {
-        let _ = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
-        return true
-    }
+func unpack_bundle_to_dir(cluster_dir: str, digest: []u8, target_dir: str) -> bool uses /fs:rw {
     var bp: [512]u8
     let bpath = checkpoint_file_path(cluster_dir, digest, bp[0..512])
     let blen_i = read_file_bytes(bpath, g_bundle_buf[0..g_bundle_buf.len])
@@ -213,7 +248,7 @@ func RestoreWorkspaceBundle(cluster_dir: str, actor_id: []u8, digest: []u8) -> b
         return false
     }
     let fcount = get_u16le(g_bundle_buf[0..blen], 6) as usize
-    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+    let _ = fs.mkdir_all(target_dir)
     var pos = 8usize
     for _i in 0usize..fcount {
         if pos + 2 > blen { return false }
@@ -226,7 +261,7 @@ func RestoreWorkspaceBundle(cluster_dir: str, actor_id: []u8, digest: []u8) -> b
         pos = pos + 4
         if pos + flen > blen { return false }
         var fp: [512]u8
-        let target_path = c_join(ws, str.from_bytes(nm), fp[0..512])
+        let target_path = c_join(target_dir, str.from_bytes(nm), fp[0..512])
         let wrote = fs.write_file(target_path, g_bundle_buf[pos..pos + flen]) ?? 0usize
         if wrote != flen { return false }
         pos = pos + flen
@@ -234,9 +269,70 @@ func RestoreWorkspaceBundle(cluster_dir: str, actor_id: []u8, digest: []u8) -> b
     return true
 }
 
-func EvictActorWorkspace(cluster_dir: str, actor_id: []u8) uses /fs:rw {
+func EnsureImmutableLayer(cluster_dir: str, digest: []u8) -> bool uses /fs:rw {
+    if digest.len != 64 { return false }
+    let ldir = layer_dir_path(cluster_dir, digest, g_ovl_p1[0..512])
+    let rdy = c_join(ldir, ".ready", g_ovl_p2[0..512])
+    if fs.exists(rdy) { return true }
+    if !unpack_bundle_to_dir(cluster_dir, digest, ldir) { return false }
+    let _ = fs.write_file(rdy, b"1")
+    return true
+}
+
+func unmount_ovl_if_active(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec {
+    let mpath = actor_ovl_marker(cluster_dir, actor_id, g_ovl_p2[0..512])
+    if !fs.exists(mpath) { return }
     let ws = actor_workspace_path(cluster_dir, actor_id, g_ws_buf[0..512])
-    let raw_n = fs.list(ws, g_dir_buf[0..65536]) ?? 0usize
+    let ws_abs = abs_path_for_mount(ws, g_ovl_abs1[0..640])
+    var uargs: [3]str
+    uargs[0] = "-u"
+    uargs[1] = "-z"
+    uargs[2] = str.from_bytes(ws_abs)
+    var n = 0usize
+    let _ = proc.run("/usr/bin/fusermount3", uargs[0..3], b"", g_ovl_out[0..g_ovl_out.len], &mut n, 5000) ?? -1i32
+    fs.unlink(mpath)
+}
+
+func MountCoWWorkspace(cluster_dir: str, actor_id: []u8, digest: []u8) -> bool uses /fs:rw, /proc:exec {
+    if digest.len != 64 || !has_fuse_overlayfs() { return false }
+    if !EnsureImmutableLayer(cluster_dir, digest) { return false }
+    unmount_ovl_if_active(cluster_dir, actor_id)
+
+    let ldir = layer_dir_path(cluster_dir, digest, g_ovl_p1[0..512])
+    let base = actor_base_dir(cluster_dir, actor_id, g_ovl_p2[0..512])
+    let upper = c_join(base, "upper", g_ovl_p3[0..512])
+    let work = c_join(base, "ovlwork", g_ovl_p4[0..512])
+    let ws = actor_workspace_path(cluster_dir, actor_id, g_ws_buf[0..512])
+    let _ = fs.mkdir_all(upper)
+    let _ = fs.mkdir_all(work)
+    let _ = fs.mkdir_all(ws)
+
+    let l_abs = abs_path_for_mount(ldir, g_ovl_abs1[0..640])
+    let u_abs = abs_path_for_mount(upper, g_ovl_abs2[0..640])
+    let w_abs = abs_path_for_mount(work, g_ovl_abs3[0..640])
+    let ws_abs = abs_path_for_mount(ws, g_ovl_abs4[0..640])
+
+    var op = c_copy(g_ovl_opts[0..2048], b"lowerdir=")
+    op = op + c_copy(g_ovl_opts[op..2048], l_abs)
+    op = op + c_copy(g_ovl_opts[op..2048], b",upperdir=")
+    op = op + c_copy(g_ovl_opts[op..2048], u_abs)
+    op = op + c_copy(g_ovl_opts[op..2048], b",workdir=")
+    op = op + c_copy(g_ovl_opts[op..2048], w_abs)
+
+    var args: [3]str
+    args[0] = "-o"
+    args[1] = str.from_bytes(g_ovl_opts[0..op])
+    args[2] = str.from_bytes(ws_abs)
+    var n = 0usize
+    let rc = proc.run("/usr/bin/fuse-overlayfs", args[0..3], b"", g_ovl_out[0..g_ovl_out.len], &mut n, 5000) ?? -1i32
+    if rc != 0 { return false }
+    let mpath = actor_ovl_marker(cluster_dir, actor_id, g_ovl_p2[0..512])
+    let _ = fs.write_file(mpath, b"1")
+    return true
+}
+
+func unlink_dir_files(dir_path: str) uses /fs:rw {
+    let raw_n = fs.list(dir_path, g_dir_buf[0..65536]) ?? 0usize
     var off = 0usize
     while off + 19 <= raw_n {
         let reclen = get_u16le(g_dir_buf[0..raw_n], off + 16) as usize
@@ -247,11 +343,38 @@ func EvictActorWorkspace(cluster_dir: str, actor_id: []u8) uses /fs:rw {
         let nm = g_dir_buf[off + 19..end]
         if nm.len > 0 && !c_eq(nm, b".") && !c_eq(nm, b"..") && (dtype == 8u8 || dtype == 0u8) {
             var fp: [512]u8
-            let fpath = c_join(ws, str.from_bytes(nm), fp[0..512])
+            let fpath = c_join(dir_path, str.from_bytes(nm), fp[0..512])
             fs.unlink(fpath)
         }
         off = off + reclen
     }
+}
+
+func RestoreWorkspaceBundle(cluster_dir: str, actor_id: []u8, digest: []u8) -> bool uses /fs:rw, /proc:exec {
+    if digest.len == 0 {
+        let _ = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+        return true
+    }
+    if digest.len == 64 && has_fuse_overlayfs() {
+        if MountCoWWorkspace(cluster_dir, actor_id, digest) {
+            return true
+        }
+    }
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+    return unpack_bundle_to_dir(cluster_dir, digest, ws)
+}
+
+func EvictActorWorkspace(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec {
+    let mpath = actor_ovl_marker(cluster_dir, actor_id, g_ovl_p2[0..512])
+    if fs.exists(mpath) {
+        unmount_ovl_if_active(cluster_dir, actor_id)
+        let base = actor_base_dir(cluster_dir, actor_id, g_ovl_p2[0..512])
+        let upper = c_join(base, "upper", g_ovl_p3[0..512])
+        unlink_dir_files(upper)
+        return
+    }
+    let ws = actor_workspace_path(cluster_dir, actor_id, g_ws_buf[0..512])
+    unlink_dir_files(ws)
 }
 
 // --- Gateway Policy (Default-Deny Egress + Exact Micro-USD Budgets) ---
@@ -307,14 +430,17 @@ func ExecInActor(
         return 1
     }
 
-    // Resolve template -> gateway policy.
+    // Resolve template -> gateway policy and optional custom rootfs image.
     var tname: [128]u8
     let tlen = deltadb_get(t.Actors, arow, 1, tname[0..128])
     var gw_name: [128]u8
     var gw_len = 0usize
+    var img_name: [256]u8
+    var img_len = 0usize
     if tlen > 0 {
         let trow = FindRowByKey(t.Templates, tname[0..tlen])
         if trow >= 0 {
+            img_len = deltadb_get(t.Templates, trow, 1, img_name[0..256])
             gw_len = deltadb_get(t.Templates, trow, 3, gw_name[0..128])
         }
     }
@@ -322,12 +448,16 @@ func ExecInActor(
     var secrets_csv: [512]u8
     var secrets_len = 0usize
     var airgap = true
+    var gw_restricted = false
     if gw_len > 0 {
         let grow = FindRowByKey(t.Gateways, gw_name[0..gw_len])
         if grow >= 0 {
             var allow_buf: [1024]u8
             let alen = deltadb_get(t.Gateways, grow, 1, allow_buf[0..1024])
-            airgap = alen == 0
+            // Only explicit "*" grants raw host networking; empty or restricted allowlists
+            // enforce an airgapped kernel network namespace (L7 egress must traverse Gateway).
+            airgap = !c_eq(allow_buf[0..alen], b"*")
+            gw_restricted = alen > 0 && airgap
             if egress_host.len > 0 && !HostAllowedByGateway(allow_buf[0..alen], egress_host) {
                 let msg = b"EUS5102: gateway egress denied"
                 *out_len = c_copy(out_buf, msg)
@@ -391,6 +521,7 @@ func ExecInActor(
             str.from_bytes(node_addr_b[0..node_addr_n]),
             actor_id,
             eff_iso,
+            img_name[0..img_len],
             airgap,
             ckpt_b[0..ckpt_n],
             argv,
@@ -401,12 +532,17 @@ func ExecInActor(
 
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
 
-    // Collect granted secret env assignments + actor ID.
+    // Collect granted secret env assignments + actor ID + restricted gateway hint.
     var extra_env: [20]str
     var ec = 0usize
     var ap = c_copy(g_actor_env_buf[0..192], b"EUSOCIA_ACTOR_ID=")
     ap = ap + c_copy(g_actor_env_buf[ap..192], actor_id)
     extra_env[ec] = str.from_bytes(g_actor_env_buf[0..ap]); ec = ec + 1
+    if gw_restricted && gw_len > 0 && ec < 20 {
+        var gp = c_copy(g_gw_env_buf[0..192], b"KUDANETES_GATEWAY=")
+        gp = gp + c_copy(g_gw_env_buf[gp..192], gw_name[0..gw_len])
+        extra_env[ec] = str.from_bytes(g_gw_env_buf[0..gp]); ec = ec + 1
+    }
 
     var s_idx = 0usize
     var sc = 0usize
@@ -430,7 +566,9 @@ func ExecInActor(
     }
 
     if eff_iso == "oci" {
-        return exec_via_crun_oci(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+        var rf_buf: [512]u8
+        let rf_n = ResolveTemplateRootfs(cluster_dir, img_name[0..img_len], rf_buf[0..512])
+        return exec_via_crun_oci(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
     }
     if eff_iso == "cells" {
         return exec_via_cells(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
@@ -470,6 +608,7 @@ func exec_remote_agent(
     node_addr: str,
     actor_id: []u8,
     isolation: str,
+    image: []u8,
     airgap: bool,
     ckpt: []u8,
     argv: []str,
@@ -496,6 +635,10 @@ func exec_remote_agent(
     json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], actor_id)
     json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"isolation")
     json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], isolation.as_bytes())
+    if image.len > 0 {
+        json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"image")
+        json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], image)
+    }
     json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"airgap")
     json.BoolVal(&mut w, g_rem_req[0..g_rem_req.len], airgap)
     json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"checkpoint")
