@@ -62,12 +62,12 @@ func Serve(listen_addr: str, secret: str, p: &ir.Program, source_path: str, runs
         let path = http.StripQuery(req.target)
         let ps = str.from_bytes(path)
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true}")
         } else if ps == "/webhook" && req.method == http.Method.Post {
             if secret.len > 0 {
-                let sig = http.Header(g_req[0..g_req.len], req.headersOff, b"X-Hub-Signature-256")
+                let sig = http.RequestHeader(req.raw, req.raw.len, b"X-Hub-Signature-256") ?? b""
                 if !VerifyWebhookHMAC(secret.as_bytes(), req.body, sig) {
-                    let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"invalid signature\"}")
+                    let _ = http.WriteJSON(conn, 401, b"{\"error\":\"invalid signature\"}")
                     net.close(conn)
                     continue
                 }
@@ -85,12 +85,12 @@ func Serve(listen_addr: str, secret: str, p: &ir.Program, source_path: str, runs
                 rp = rp + copy_s(g_resp[rp..8192], b"\",\"status\":\"")
                 rp = rp + copy_s(g_resp[rp..8192], g_srv_state.Status[0..g_srv_state.StatusLen])
                 rp = rp + copy_s(g_resp[rp..8192], b"\"}")
-                let _ = http.SendJSON(conn, 202, b"", g_resp[0..rp])
+                let _ = http.WriteJSON(conn, 202, g_resp[0..rp])
             } else {
-                let _ = http.SendJSON(conn, 202, b"", b"{\"accepted\":true}")
+                let _ = http.WriteJSON(conn, 202, b"{\"accepted\":true}")
             }
         } else {
-            let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+            let _ = http.WriteJSON(conn, 404, b"{\"error\":\"not found\"}")
         }
         net.close(conn)
     }

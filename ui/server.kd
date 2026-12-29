@@ -90,7 +90,7 @@ func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     json.ArrBegin(&mut w, dst)
     let names = [
         "list_environments", "inspect_workflow", "inspect_step", "get_run",
-        "get_overview", "get_run_events", "inspect_cluster",
+        "get_overview", "get_run_events", "inspect_cluster", "get_cluster_events",
         "start", "drain", "enable", "approve", "reject", "resume", "signal", "cancel"
     ]
     for i in 0usize..names.len {
@@ -109,6 +109,11 @@ func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     return w.pos
 }
 
+// WriteWebMCPManifest writes the webmcp-v1 JSON manifest (16 tools) into dst.
+func WriteWebMCPManifest(mut dst: []mut u8, session_path: str) -> usize {
+    return write_manifest(dst, session_path)
+}
+
 func send_rpc_err(conn: i32, code: i64, msg: []u8) uses /net:rw {
     var w = json.JsonInit(resp_buf.len)
     json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
@@ -124,7 +129,7 @@ func send_rpc_err(conn: i32, code: i64, msg: []u8) uses /net:rw {
     json.StrVal(&mut w, resp_buf[0..resp_buf.len], msg)
     json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
     json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
-    let _ = http.SendJSON(conn, 200, b"", resp_buf[0..w.pos])
+    let _ = http.WriteJSON(conn, 200, resp_buf[0..w.pos])
 }
 
 func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_dir: str, plan_hash: []u8, redact_labels: bool) uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro {
@@ -139,7 +144,7 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_di
 
     if bytes_eq(method, b"tools/list") {
         let mn = write_manifest(resp_buf[0..resp_buf.len], "/mcp")
-        let _ = http.SendJSON(conn, 200, b"", resp_buf[0..mn])
+        let _ = http.WriteJSON(conn, 200, resp_buf[0..mn])
         return
     }
 
@@ -309,6 +314,32 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_di
             json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
             json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
         }
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"get_cluster_events") {
+        var since_id = 0u64
+        var sv = 0i64
+        if j_has_i64(args_slice, b"since_id", &mut sv) && sv > 0 {
+            since_id = sv as u64
+        } else if j_has_i64(args_slice, b"since", &mut sv) && sv > 0 {
+            since_id = sv as u64
+        }
+        var limit = 50usize
+        var lv = 0i64
+        if j_has_i64(args_slice, b"limit", &mut lv) && lv > 0 {
+            limit = lv as usize
+        }
+        var last_id = since_id
+        let en = cluster.WriteClusterEventsJSON(since_id, limit, g_ui_out[0..g_ui_out.len], &mut last_id)
+        let edoc = g_ui_out[0..en]
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"events")
+        let ef = json.Field(edoc, b"events")
+        if ef.err == 0 && edoc[ef.val.start] == 91u8 {
+            w.pos = w.pos + u_copy(resp_buf[w.pos..resp_buf.len], edoc[ef.val.start..ef.val.end])
+        } else {
+            json.ArrBegin(&mut w, resp_buf[0..resp_buf.len])
+            json.ArrEnd(&mut w, resp_buf[0..resp_buf.len])
+        }
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"last_id")
+        json.U64Val(&mut w, resp_buf[0..resp_buf.len], last_id)
     } else if bytes_eq(method, b"tools/call") && (bytes_eq(tool_name, b"drain") || bytes_eq(tool_name, b"enable")) {
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"draining")
         json.BoolVal(&mut w, resp_buf[0..resp_buf.len], g_draining)
@@ -339,7 +370,7 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_di
 
     json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
     json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
-    let _ = http.SendJSON(conn, 200, b"", resp_buf[0..w.pos])
+    let _ = http.WriteJSON(conn, 200, resp_buf[0..w.pos])
 }
 
 func serve_static_asset(conn: i32, ps: str) -> bool uses /fs:ro, /net:rw {
@@ -404,7 +435,7 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
         let ps = str.from_bytes(path)
         if ps == "/webmcp.json" {
             let mn = write_manifest(resp_buf[0..resp_buf.len], "/mcp")
-            let _ = http.SendJSON(conn, 200, b"", resp_buf[0..mn])
+            let _ = http.WriteJSON(conn, 200, resp_buf[0..mn])
         } else if ps == "/mcp" && req.method == http.Method.Post {
             handle_mcp(conn, req.body, p, source_path, runs_dir, phash[0..phlen], redact_labels)
         } else if ps == "/events" {
@@ -424,7 +455,7 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
             ep = ep + u_copy(ev_buf[ep..4096], b"\n\n")
             let _ = http.SendBytes(conn, 200, b"text/event-stream; charset=utf-8", b"Cache-Control: no-cache\r\n", ev_buf[0..ep])
         } else if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true}")
         } else if serve_static_asset(conn, ps) {
             let _ = ps
         } else {
