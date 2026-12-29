@@ -50,6 +50,305 @@ func default_cluster_dir(dir: str, mut buf: []mut u8) -> str {
     return join_sub(dir, b".eusocia/cluster", buf)
 }
 
+func trim_ascii_ws(src: []u8) -> []u8 {
+    var s = 0usize
+    var e = src.len
+    while s < e && (src[s] == 32u8 || src[s] == 9u8 || src[s] == 10u8 || src[s] == 13u8) { s = s + 1 }
+    while e > s && (src[e - 1] == 32u8 || src[e - 1] == 9u8 || src[e - 1] == 10u8 || src[e - 1] == 13u8) { e = e - 1 }
+    return src[s..e]
+}
+
+func copy_bytes_into(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func read_trimmed_file(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    if !fs.exists(path) { return 0 }
+    var raw: [512]u8
+    let n = read_file_into(path, raw[0..512])
+    if n <= 0 { return 0 }
+    return copy_bytes_into(dst, trim_ascii_ws(raw[0..n as usize]))
+}
+
+func resolve_cluster_conn(
+    dir: str,
+    addr_in: str,
+    tok_in: str,
+    mut addr_buf: []mut u8,
+    mut tok_buf: []mut u8,
+    mut addr_out: &mut str,
+    mut tok_out: &mut str,
+) -> bool uses /fs:ro, /env:ro {
+    var a_len = 0usize
+    if addr_in == "auto" {
+        var ep_buf: [600]u8
+        let ep_path = join_sub(dir, b".k8d/endpoint", ep_buf[0..600])
+        a_len = read_trimmed_file(ep_path, addr_buf)
+        if a_len == 0 {
+            let env_ep = os.env("KUDANETES_CLUSTER") ?? ""
+            a_len = copy_bytes_into(addr_buf, trim_ascii_ws(env_ep.as_bytes()))
+        }
+        if a_len == 0 {
+            *addr_out = ""
+            *tok_out = ""
+            return false
+        }
+    } else {
+        a_len = copy_bytes_into(addr_buf, addr_in.as_bytes())
+    }
+    *addr_out = str.from_bytes(addr_buf[0..a_len])
+
+    if tok_in.len > 0 {
+        let t_len = copy_bytes_into(tok_buf, tok_in.as_bytes())
+        *tok_out = str.from_bytes(tok_buf[0..t_len])
+        return true
+    }
+    let env_tok = os.env("KUDANETES_TOKEN") ?? ""
+    if env_tok.len > 0 {
+        let t_len = copy_bytes_into(tok_buf, trim_ascii_ws(env_tok.as_bytes()))
+        *tok_out = str.from_bytes(tok_buf[0..t_len])
+        return true
+    }
+    var tp_buf: [600]u8
+    let tp_path = join_sub(dir, b".k8d/token", tp_buf[0..600])
+    let t_len = read_trimmed_file(tp_path, tok_buf)
+    *tok_out = str.from_bytes(tok_buf[0..t_len])
+    return true
+}
+
+func find_kuda_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let env_kb = os.env("KUDA_BIN") ?? ""
+    if env_kb.len > 0 && fs.exists(env_kb) {
+        let n = copy_bytes_into(dst, env_kb.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let env_k = os.env("KUDA") ?? ""
+    if env_k.len > 0 && fs.exists(env_k) {
+        let n = copy_bytes_into(dst, env_k.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let path_env = os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let pb = path_env.as_bytes()
+    var s = 0usize
+    while s <= pb.len {
+        var e = s
+        while e < pb.len && pb[e] != 58u8 { e = e + 1 }
+        if e > s {
+            var p = copy_bytes_into(dst, pb[s..e])
+            if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+            p = p + copy_bytes_into(dst[p..dst.len], b"kuda")
+            let cand = str.from_bytes(dst[0..p])
+            if fs.exists(cand) { return cand }
+        }
+        if e >= pb.len { break }
+        s = e + 1
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        let cand = join_sub(home, b".local/bin/kuda", dst)
+        if fs.exists(cand) { return cand }
+    }
+    if fs.exists("/usr/local/bin/kuda") { return "/usr/local/bin/kuda" }
+    if fs.exists("/usr/bin/kuda") { return "/usr/bin/kuda" }
+    return ""
+}
+
+func json_bool_field(doc: []u8, key: []u8) -> bool {
+    let f = json.Field(doc, key)
+    if f.err != 0 { return false }
+    return bytes_equal(doc[f.val.start..f.val.end], b"true")
+}
+
+func json_str_or_raw(doc: []u8, key: []u8) -> []u8 {
+    let f = json.Field(doc, key)
+    if f.err != 0 { return b"" }
+    let raw = doc[f.val.start..f.val.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func print_images_text_from_json(arr: []u8) uses /io/stdout:wo {
+    println("ref_key\trepo\ttag\tdigest\tsize_bytes")
+    if arr.len < 2 || arr[0] != 91u8 { return }
+    var pos = json.SkipWs(arr, 1)
+    while pos < arr.len && arr[pos] != 93u8 {
+        if arr[pos] == 44u8 { pos = json.SkipWs(arr, pos + 1); continue }
+        let rv = json.ReadValue(arr, pos)
+        if rv.err != 0 { break }
+        let obj = arr[rv.val.start..rv.val.end]
+        let ref_k = str.from_bytes(json_str_or_raw(obj, b"ref_key"))
+        let repo = str.from_bytes(json_str_or_raw(obj, b"repo"))
+        let tag = str.from_bytes(json_str_or_raw(obj, b"tag"))
+        let dig = str.from_bytes(json_str_or_raw(obj, b"digest"))
+        let sz = str.from_bytes(json_str_or_raw(obj, b"size_bytes"))
+        println("{}\t{}\t{}\t{}\t{}", ref_k, repo, tag, dig, sz)
+        pos = json.SkipWs(arr, rv.val.end)
+    }
+}
+
+func cmd_new(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var tmpl = "kuda"
+    var force = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--force" { force = true }
+        else if flags && arg == "--template" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia new: flag --template requires a value"); return 2 }
+            tmpl = os.argv(i)
+        } else if flags && str.starts_with(arg, "--template=") {
+            tmpl = str.slice(arg, 11, arg.len)
+        } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
+            eprintln("eusocia new: unexpected argument {}", arg)
+            return 2
+        } else {
+            path = arg
+        }
+        i = i + 1
+    }
+    if path.len == 0 {
+        eprintln("usage: eusocia new <path.eus> [--template kuda|scatter|agent] [--force]")
+        return 2
+    }
+    if fs.exists(path) && !force {
+        eprintln("eusocia new: {} already exists (use --force to overwrite)", path)
+        return 1
+    }
+    var body = b""
+    if tmpl == "kuda" {
+        body = b"use kuda\n\npipeline \"app\" {\n  kuda.check \"check\" {\n    package = \"./cmd/app\"\n  }\n  kuda.test \"test\" {\n    after check\n    package = \"tests/unit_test.kd\"\n  }\n  kuda.build \"build\" {\n    after test\n    package = \"./cmd/app\"\n    output = \"dist/app\"\n  }\n}\n"
+    } else if tmpl == "scatter" {
+        body = b"pipeline \"scatter_demo\" {\n  for target in [\"linux-amd64\", \"linux-arm64\"] {\n    exec \"build\" {\n      argv = [\"echo\", target]\n    }\n  }\n  exec \"summarize\" {\n    after build\n    argv = [\"echo\", \"all targets complete\"]\n  }\n}\n"
+    } else if tmpl == "agent" {
+        body = b"pipeline \"agent_task\" {\n  budget = $1.00\n\n  exec \"plan\" {\n    argv = [\"echo\", \"planning task\"]\n    timeout = 1m\n    budget = $0.25\n  }\n  approve \"review\" {\n    after plan\n    message = \"Approve agent action?\"\n  }\n  exec \"execute\" {\n    after review\n    argv = [\"echo\", \"executing approved action\"]\n    timeout = 2m\n    budget = $0.50\n  }\n}\n"
+    } else {
+        eprintln("eusocia new: unknown template {} (want kuda, scatter, or agent)", tmpl)
+        return 2
+    }
+    let n = fs.write_file(path, body) ?? 0usize
+    if n != body.len {
+        eprintln("eusocia new: failed to write {}", path)
+        return 1
+    }
+    println("Created {} (template={})", path, tmpl)
+    return 0
+}
+
+func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:ro, /proc:exec, /net:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var format = "text"
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia doctor: flag --dir requires a value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia doctor: flag --format requires a value"); return 2 }
+            format = os.argv(i)
+        } else if flags && str.starts_with(arg, "--format=") {
+            format = str.slice(arg, 9, arg.len)
+        } else {
+            eprintln("eusocia doctor: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if format != "text" && format != "json" {
+        eprintln("usage: eusocia doctor [--dir <dir>] [--format json|text]")
+        return 2
+    }
+
+    var kbuf: [512]u8
+    let kuda_bin = find_kuda_bin(kbuf[0..512])
+    let landlock_abi = cluster.CellProbeLandlockABI()
+
+    var doc_buf: [4096]u8
+    let doc_n = cluster.ProbeDoctorJSON(doc_buf[0..4096])
+    let doc_slice = doc_buf[0..doc_n]
+    let crun_oci = json_bool_field(doc_slice, b"crun_oci")
+    let gvisor_runsc = json_bool_field(doc_slice, b"gvisor_runsc")
+
+    var lock_status = b"absent"
+    var lp_buf: [600]u8
+    let lock_path = join_sub(dir, b"eusocia.adapters.lock", lp_buf[0..600])
+    if fs.exists(lock_path) {
+        let ln = read_file_into(lock_path, g_src[0..MAX_SOURCE])
+        if ln <= 0 || !adapter.ParseLockfile(g_src[0..ln as usize], &mut g_lockfile) {
+            lock_status = b"invalid"
+        } else {
+            var all_ok = true
+            for li in 0usize..g_lockfile.Count {
+                if !adapter.VerifyEntry(&g_lockfile, li) {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok { lock_status = b"ok" } else { lock_status = b"failed" }
+        }
+    }
+
+    var ep_buf: [256]u8
+    var tok_buf: [256]u8
+    var ep_str = ""
+    var tok_str = ""
+    let has_ep = resolve_cluster_conn(dir, "auto", "", ep_buf[0..256], tok_buf[0..256], &mut ep_str, &mut tok_str)
+    var reachable = false
+    if has_ep && ep_str.len > 0 {
+        var hst = 0i32
+        let _ = cluster.HttpCall(ep_str, b"GET", b"/healthz", tok_str.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut hst)
+        reachable = hst == 200
+    }
+
+    if format == "json" {
+        var w = json.JsonInit(g_out.len)
+        json.ObjBegin(&mut w, g_out[0..g_out.len])
+        json.Key(&mut w, g_out[0..g_out.len], b"version")
+        json.StrVal(&mut w, g_out[0..g_out.len], VERSION.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"kuda_bin")
+        json.StrVal(&mut w, g_out[0..g_out.len], kuda_bin.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"landlock_abi")
+        json.I64Val(&mut w, g_out[0..g_out.len], landlock_abi as i64)
+        json.Key(&mut w, g_out[0..g_out.len], b"crun_oci")
+        json.BoolVal(&mut w, g_out[0..g_out.len], crun_oci)
+        json.Key(&mut w, g_out[0..g_out.len], b"gvisor_runsc")
+        json.BoolVal(&mut w, g_out[0..g_out.len], gvisor_runsc)
+        json.Key(&mut w, g_out[0..g_out.len], b"adapter_lock")
+        json.StrVal(&mut w, g_out[0..g_out.len], lock_status)
+        json.Key(&mut w, g_out[0..g_out.len], b"cluster_endpoint")
+        json.StrVal(&mut w, g_out[0..g_out.len], ep_str.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"cluster_reachable")
+        json.BoolVal(&mut w, g_out[0..g_out.len], reachable)
+        json.ObjEnd(&mut w, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..w.pos]))
+    } else {
+        println("version:           {}", VERSION)
+        println("kuda_bin:          {}", kuda_bin)
+        println("landlock_abi:      {}", landlock_abi)
+        println("crun_oci:          {}", crun_oci)
+        println("gvisor_runsc:      {}", gvisor_runsc)
+        println("adapter_lock:      {}", str.from_bytes(lock_status))
+        println("cluster_endpoint:  {}", ep_str)
+        println("cluster_reachable: {}", reachable)
+    }
+    return 0
+}
+
 func cmd_init(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var path = "pipeline.eus"
     if start_i < argc { path = os.argv(start_i) }
@@ -216,6 +515,18 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
     journal.InitState(&mut g_run_state, rid_buf[0..rid_len], ir.GetBytes(&g_ir, g_ir.Metadata.Name), path.as_bytes(), hbuf[0..hlen])
 
     let t0 = clock.mono_ns()
+    var caddr_buf: [256]u8
+    var ctok_buf: [256]u8
+    if cluster_addr.len > 0 {
+        var r_addr = ""
+        var r_tok = ""
+        if !resolve_cluster_conn(dir, cluster_addr, cluster_token, caddr_buf[0..256], ctok_buf[0..256], &mut r_addr, &mut r_tok) {
+            eprintln("eusocia run --cluster auto: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+            return 1
+        }
+        cluster_addr = r_addr
+        cluster_token = r_tok
+    }
     if cluster_addr.len > 0 {
         let jn = target.Emit(target.TargetKudanetes, &g_ir, g_src[0..MAX_SOURCE])
         if jn <= 0 {
@@ -1536,6 +1847,28 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
 
     var cdbuf: [512]u8
     let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    if sub == "images" && server_addr.len > 0 {
+        var r_addr = ""
+        var r_tok = ""
+        var a_buf: [256]u8
+        var t_buf: [256]u8
+        if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+            eprintln("eusocia cluster images: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+            return 1
+        }
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/images", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+        if http_st != 200 {
+            eprintln("eusocia cluster images: remote request failed (http {})", http_st)
+            return 1
+        }
+        if format == "json" {
+            if rn == 0 { println("[]") } else { println("{}", str.from_bytes(g_out[0..rn])) }
+        } else {
+            print_images_text_from_json(g_out[0..rn])
+        }
+        return 0
+    }
     if sub == "serve" || sub == "server" {
         cluster.InitRaft(node_num, token, peers[0..peer_cnt])
         return cluster.ServeHTTP(cdir, listen)
@@ -1553,6 +1886,18 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     }
     let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
+    if sub == "images" {
+        var n = 0usize
+        if format == "json" { n = cluster.WriteResourceJSON(&t, "images", g_out[0..g_out.len]) }
+        else { n = cluster.WriteResourceText(&t, "images", g_out[0..g_out.len]) }
+        if n == 0 {
+            if format == "json" { println("[]") }
+            return 0
+        }
+        print("{}", str.from_bytes(g_out[0..n]))
+        if g_out[n - 1] != 10u8 { println("") }
+        return 0
+    }
     if sub == "status" {
         let n = cluster.WriteStatusJSON(&t, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..n]))
@@ -1631,7 +1976,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return 0
     }
     if sub == "get" {
-        if pos_cnt == 0 { eprintln("usage: eusocia cluster get [--format text|json] nodes|pools|templates|gateways|actors|claims|runs|checkpoints"); return 2 }
+        if pos_cnt == 0 { eprintln("usage: eusocia cluster get [--format text|json] nodes|pools|templates|gateways|actors|claims|runs|checkpoints|images"); return 2 }
         var n = 0usize
         if format == "json" { n = cluster.WriteResourceJSON(&t, pos_args[0], g_out[0..g_out.len]) }
         else { n = cluster.WriteResourceText(&t, pos_args[0], g_out[0..g_out.len]) }

@@ -27,7 +27,7 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.5.0
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.6.0
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
 dist/prbot demo clean                           # pure-Kuda pr-bot demo (zero Go, zero sh)

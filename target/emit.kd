@@ -647,6 +647,11 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
         json.Key(w, dst, b"template")
         json.StrVal(w, dst, tmpl_s)
     }
+    let img_s = find_attr_str(p, n, "image")
+    if img_s.len > 0 {
+        json.Key(w, dst, b"image")
+        json.StrVal(w, dst, img_s)
+    }
 
     let argv_ex = find_node_attr_expr(p, n, "argv")
     let cmd_ex = find_node_attr_expr(p, n, "command")

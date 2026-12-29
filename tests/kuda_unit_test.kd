@@ -184,6 +184,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     if cluster.FindRowByKey(t.Gateways, b"yaml-gw") < 0 { return 809 }
 
     // 3. Shimu SSR full page & X-Shimu-Nav: 1 partial fragment.
+    let _ = cluster.UpsertRegistryManifest(&mut t, b"demo:v1", b"demo", b"v1", b"sha256:0000000000000000000000000000000000000000000000000000000000000000", b"application/vnd.oci.image.manifest.v1+json", 128i64, 1000i64)
     var html: [65536]u8
     var hdr: [1024]u8
     var hlen2 = 0usize
@@ -196,6 +197,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     if !cluster.BytesHasSub(html[0..pn_len], b"yaml-pool") { return 813 }
     if !cluster.BytesHasSub(html[0..pn_len], b"landlock_abi") || !cluster.BytesHasSub(html[0..pn_len], b"token-mint") { return 816 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
+    if !cluster.BytesHasSub(html[0..pn_len], b"Built-in OCI Registry") || !cluster.BytesHasSub(html[0..pn_len], b"demo:v1") { return 817 }
     // 4. Pure Kudanetes Job JSON emitter
     var job_buf: [16384]u8
     let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
@@ -292,6 +294,15 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     let lpslice = jbuf[0..lp_len as usize]
     if !cluster.BytesHasSub(lpslice, b"\"loop_max\":4") { return 942 }
     if !cluster.BytesHasSub(lpslice, b"\"until_contains\":\"done\"") { return 943 }
+
+    // 4. Built-in registry image = "local://..." emission onto kudanetes Job step JSON.
+    let img_src = b"pipeline \"img\" {\n  exec \"run\" {\n    image = \"local://demo:v1\"\n    argv = [\"echo\", \"hi\"]\n  }\n}\n"
+    if !compile.CompileSource("img.eus", img_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 944
+    }
+    let img_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if img_len <= 0 { return 945 }
+    if !cluster.BytesHasSub(jbuf[0..img_len as usize], b"\"image\":\"local://demo:v1\"") { return 946 }
     return 0
 }
 

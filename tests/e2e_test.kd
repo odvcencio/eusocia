@@ -234,10 +234,15 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
 
     var out_n = 0usize
 
-    // 1. Version, guide, init
+    // 1. Version, doctor, guide, init, new
     var a1: [1]str; a1[0] = "version"
     if !must_ok("version", b, a1[0..1], &mut out_n) { return 1 }
     if !b_has(g_out[0..out_n], b"eusocia v") { return fail("version prefix", g_out[0..out_n]) }
+    var doc_args: [4]str; doc_args[0] = "doctor"; doc_args[1] = "--dir"; doc_args[2] = tmp; doc_args[3] = "--format=json"
+    if !must_ok("doctor --format=json", b, doc_args[0..4], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"landlock_abi\":") || !b_has(g_out[0..out_n], b"\"version\":") {
+        return fail("doctor json missing fields", g_out[0..out_n])
+    }
     var ag: [2]str; ag[0] = "guide"; ag[1] = "recovery"
     if !must_ok("guide recovery", b, ag[0..2], &mut out_n) { return 1 }
     ag[1] = "adapters"
@@ -250,6 +255,26 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     if run_cmd(b, ain[0..2], &mut out_n) == 0 { return fail("double init should fail", g_out[0..out_n]) }
     var ach: [2]str; ach[0] = "check"; ach[1] = init_path
     if !must_ok("check starter", b, ach[0..2], &mut out_n) { return 1 }
+
+    // 1b. eusocia new (kuda, scatter, agent templates all pass check, refuse overwrite without --force)
+    var tmpls: [3]str; tmpls[0] = "kuda"; tmpls[1] = "scatter"; tmpls[2] = "agent"
+    for ti in 0usize..3 {
+        var nb: [64]u8
+        var np = b_copy(nb[0..64], b"new_")
+        np = np + b_copy(nb[np..64], tmpls[ti].as_bytes())
+        np = np + b_copy(nb[np..64], b".eus")
+        var npath_b: [512]u8
+        let npath = join_p(tmp, nb[0..np], npath_b[0..512])
+        var na: [4]str; na[0] = "new"; na[1] = npath; na[2] = "--template"; na[3] = tmpls[ti]
+        if !must_ok("eusocia new template", b, na[0..4], &mut out_n) { return 1 }
+        if run_cmd(b, na[0..4], &mut out_n) == 0 {
+            return fail("eusocia new overwrite without --force should fail", g_out[0..out_n])
+        }
+        var naf: [5]str; naf[0] = "new"; naf[1] = npath; naf[2] = "--template"; naf[3] = tmpls[ti]; naf[4] = "--force"
+        if !must_ok("eusocia new --force", b, naf[0..5], &mut out_n) { return 1 }
+        ach[1] = npath
+        if !must_ok("check scaffolded template", b, ach[0..2], &mut out_n) { return 1 }
+    }
 
     // 2. Parse, fmt, check, explain, emit across core recipes + examples/release.eus
     var recipes: [6]str
@@ -522,12 +547,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
         }
     }
 
-    // 9. DeltaDB cluster self-check, status (13 tables), egress EUS5102 & budget EUS5101
+    // 9. DeltaDB cluster self-check, status (14 tables), egress EUS5102 & budget EUS5101
     var csc: [2]str; csc[0] = "cluster"; csc[1] = "self-check"
     if !must_ok("cluster self-check", b, csc[0..2], &mut out_n) { return 1 }
     csc[1] = "status"
     if !must_ok("cluster status", b, csc[0..2], &mut out_n) { return 1 }
-    if !b_has(g_out[0..out_n], b"\"tables\":13") { return fail("expected 13 cluster tables", g_out[0..out_n]) }
+    if !b_has(g_out[0..out_n], b"\"tables\":14") { return fail("expected 14 cluster tables", g_out[0..out_n]) }
 
     var cdir_b: [512]u8
     let cdir = join_p(tmp, b"clust", cdir_b[0..512])
@@ -618,13 +643,13 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
     }
     // Check X-Shimu-Nav: 1 partial response via pure-Kuda HttpCallWithHeaders (zero curl)
     hn = cluster.HttpCallWithHeaders(ui_addr, b"GET", b"/cluster", b"", b"", b"X-Shimu-Nav: 1\r\n", b"", g_http[0..g_http.len], &mut hst)
-    if hst != 200 || b_has(g_http[0..hn], b"<!doctype html>") || !b_has(g_http[0..hn], b"Cluster Topology") || !b_has(g_http[0..hn], b"Webhooks") {
+    if hst != 200 || b_has(g_http[0..hn], b"<!doctype html>") || !b_has(g_http[0..hn], b"Cluster Topology") || !b_has(g_http[0..hn], b"Webhooks") || !b_has(g_http[0..hn], b"Built-in OCI Registry") {
         kill_bg(ui_pid)
         return fail("X-Shimu-Nav partial /cluster", g_http[0..hn])
     }
     // WebMCP JSON-RPC: inspect_cluster & -32009 revision conflict
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_cluster\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
-    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":13") {
+    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":14") {
         kill_bg(ui_pid)
         return fail("MCP inspect_cluster", g_http[0..hn])
     }
@@ -792,18 +817,103 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/std
             return fail("k8d bounded loop convergence", g_http[0..hn])
         }
 
-        // 13d. Live provenance upload on `eusocia run --cluster` + fetch back from k8d artifact blob + verify-provenance
-        var kprov_run: [12]str
+        // 13d. Built-in OCI Registry: push image via kudanetes image push, list via eusocia cluster images,
+        // and verify --cluster auto endpoint/token discovery + local:// image emit + provenance!
+        var img_src_b: [512]u8
+        let img_src_dir = join_p(tmp, b"demo_img_src", img_src_b[0..512])
+        let _ = fs.mkdir_all(img_src_dir)
+        var img_marker_b: [512]u8
+        let _ = fs.write_file(join_p(img_src_dir, b"HELLO.txt", img_marker_b[0..512]), b"from-local-registry\n")
+
+        var ipush: [9]str
+        ipush[0] = "image"; ipush[1] = "push"; ipush[2] = "demo:v1"; ipush[3] = img_src_dir
+        ipush[4] = "--server"; ipush[5] = kaddr; ipush[6] = "--token"; ipush[7] = "k8d-tok"; ipush[8] = "--dir"
+        var ipush10: [10]str
+        for ki in 0usize..9 { ipush10[ki] = ipush[ki] }
+        ipush10[9] = kdir
+        if !must_ok("kudanetes image push remote", k8d, ipush10[0..10], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+
+        // Write <tmp>/.k8d/endpoint and <tmp>/.k8d/token for --cluster auto & doctor reachability.
+        var auto_kdir_b: [512]u8
+        let auto_kdir = join_p(tmp, b".k8d", auto_kdir_b[0..512])
+        let _ = fs.mkdir_all(auto_kdir)
+        var ep_file_b: [512]u8
+        let _ = fs.write_file(join_p(auto_kdir, b"endpoint", ep_file_b[0..512]), kaddr.as_bytes())
+        var tk_file_b: [512]u8
+        let _ = fs.write_file(join_p(auto_kdir, b"token", tk_file_b[0..512]), b"k8d-tok\n")
+
+        var doc_live: [4]str; doc_live[0] = "doctor"; doc_live[1] = "--dir"; doc_live[2] = tmp; doc_live[3] = "--format=json"
+        if !must_ok("doctor live cluster reachable", b, doc_live[0..4], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") {
+            kill_bg(kpid)
+            return fail("doctor expected cluster_reachable:true", g_out[0..out_n])
+        }
+
+        var cimgs: [8]str
+        cimgs[0] = "cluster"; cimgs[1] = "images"; cimgs[2] = "--dir"; cimgs[3] = tmp
+        cimgs[4] = "--server"; cimgs[5] = "auto"; cimgs[6] = "--format"; cimgs[7] = "json"
+        if !must_ok("cluster images --server auto", b, cimgs[0..8], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"demo:v1") {
+            kill_bg(kpid)
+            return fail("cluster images missing demo:v1", g_out[0..out_n])
+        }
+
+        // Also push to local <tmp>/.eusocia/cluster and verify local `eusocia cluster images`.
+        var lpush: [6]str
+        lpush[0] = "image"; lpush[1] = "push"; lpush[2] = "localdemo:v1"; lpush[3] = img_src_dir; lpush[4] = "--dir"; lpush[5] = tmp
+        if !must_ok("kudanetes image push local", k8d, lpush[0..6], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        var limgs: [6]str
+        limgs[0] = "cluster"; limgs[1] = "images"; limgs[2] = "--dir"; limgs[3] = tmp; limgs[4] = "--format"; limgs[5] = "json"
+        if !must_ok("cluster images local", b, limgs[0..6], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"localdemo:v1") {
+            kill_bg(kpid)
+            return fail("local cluster images missing localdemo:v1", g_out[0..out_n])
+        }
+
+        // Live workflow referencing image = "local://demo:v1" emitted cleanly and run via --cluster auto + provenance!
+        var img_eus_b: [512]u8
+        let img_eus = join_p(tmp, b"local_img.eus", img_eus_b[0..512])
+        let _ = fs.write_file(img_eus, b"pipeline \"imgpipe\" {\n  exec \"hello\" {\n    image = \"local://demo:v1\"\n    argv = [\"echo\", \"LOCAL_IMG_OK\"]\n  }\n}\n")
+        dem_args[3] = img_eus
+        if !must_ok("emit local image k8d", b, dem_args[0..4], &mut out_n) {
+            kill_bg(kpid)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"image\":\"local://demo:v1\"") {
+            kill_bg(kpid)
+            return fail("emit missing local://demo:v1 image field", g_out[0..out_n])
+        }
+
+        // 13e. Live provenance upload on `eusocia run --cluster auto` + fetch back from k8d artifact blob + verify-provenance
+        var kprov_run: [10]str
         kprov_run[0] = "EUSOCIA_PROVENANCE_KEY=ci-secret"
         kprov_run[1] = b
         kprov_run[2] = "run"; kprov_run[3] = "--dir"; kprov_run[4] = tmp
-        kprov_run[5] = "--cluster"; kprov_run[6] = kaddr
-        kprov_run[7] = "--cluster-token"; kprov_run[8] = "k8d-tok"
-        kprov_run[9] = "--format"; kprov_run[10] = "json"
-        kprov_run[11] = "examples/pipeline.eus"
-        if !must_ok("run --cluster signed provenance", "/usr/bin/env", kprov_run[0..12], &mut out_n) {
+        kprov_run[5] = "--cluster"; kprov_run[6] = "auto"
+        kprov_run[7] = "--format"; kprov_run[8] = "json"
+        kprov_run[9] = img_eus
+        if !must_ok("run --cluster auto signed provenance", "/usr/bin/env", kprov_run[0..10], &mut out_n) {
             kill_bg(kpid)
             return 1
+        }
+        if !b_has(g_out[0..out_n], b"LOCAL_IMG_OK") {
+            kill_bg(kpid)
+            return fail("cluster auto local image run missing LOCAL_IMG_OK", g_out[0..out_n])
         }
         var kp_rid_b: [128]u8
         let kp_rid_n = b_copy(kp_rid_b[0..128], json_str(g_out[0..out_n], b"run_id"))
