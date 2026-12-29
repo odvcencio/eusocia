@@ -1,14 +1,40 @@
+# Dogfooded Eusocia release workflow using the built-in pure-Kuda `kuda` dialect.
+use kuda
+
 pipeline "release" {
-  exec "test" {
-    argv = ["go", "test", "./..."]
+  kuda.check "check_eusocia" {
+    package = "./cmd/eusocia"
+    no_cache = true
   }
 
-  exec "vet" {
-    argv = ["go", "vet", "./..."]
+  kuda.check "check_prbot" {
+    package = "./cmd/prbot"
+    no_cache = true
   }
 
-  exec "build" {
-    after test, vet
-    argv = ["go", "build", "./..."]
+  kuda.test "unit_tests" {
+    after check_eusocia, check_prbot
+    package = "tests/kuda_unit_test.kd"
+  }
+
+  kuda.build "build_eusocia" {
+    after unit_tests
+    package = "./cmd/eusocia"
+    output = "dist/eusocia"
+    no_cache = true
+  }
+
+  kuda.build "build_prbot" {
+    after unit_tests
+    package = "./cmd/prbot"
+    output = "dist/prbot"
+    no_cache = true
+  }
+
+  kuda.build "build_kuda_eval" {
+    after unit_tests
+    package = "examples/adapters/kuda-eval/main.kd"
+    output = "dist/kuda-eval"
+    no_cache = true
   }
 }

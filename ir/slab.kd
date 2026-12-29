@@ -1,0 +1,758 @@
+// Flat zero-GC index-based IR slab for Eusocia programs.
+pkg ir
+
+struct StrId {
+    Off: u32,
+    Len: u32,
+}
+
+struct Origin {
+    File: StrId,
+    StartLine: u32,
+    StartCol: u32,
+    EndLine: u32,
+    EndCol: u32,
+}
+
+struct DialectRef {
+    Name: StrId,
+    Version: StrId,
+}
+
+struct TypeEntry {
+    Kind: TypeKind,
+    Name: StrId,
+    Elem: u32,       // NONE_IDX or index into Types
+    ErrType: u32,    // NONE_IDX or index into Types
+    FieldStart: u32, // range into TypeFields
+    FieldCount: u32,
+}
+
+struct TypeField {
+    Name: StrId,
+    TypeIdx: u32,
+}
+
+struct ValueEntry {
+    Kind: ValueKind,
+    BoolVal: bool,
+    IntVal: i64,
+    BytesVal: i64,
+    DurationNs: i64,
+    MoneyMicros: i64,
+    Currency: StrId,
+    Text: StrId,      // Decimal, String, Path, Command, SecretRef, EnvRef, ArtifactRef
+    ListStart: u32,   // range into ListVals (u32 value indices)
+    ListCount: u32,
+    MapStart: u32,    // range into MapVals
+    MapCount: u32,
+}
+
+struct MapValEntry {
+    Key: StrId,
+    ValIdx: u32,
+}
+
+struct ExprEntry {
+    Kind: ExprKind,
+    LitIdx: u32,      // index into Values (for Literal)
+    Ident: StrId,     // for Ident, Select (Field), Call (Callee), Op
+    Op: StrId,        // Binary/Unary op
+    Target: u32,      // Select target, Unary operand, Pipe LHS, Binary LHS
+    Right: u32,       // Binary RHS, Pipe RHS
+    ArgStart: u32,    // range into ExprArgs (Call args, List elems, Pipe/Interp parts)
+    ArgCount: u32,
+    RecStart: u32,    // range into MapExprs (Record fields)
+    RecCount: u32,
+    Origin: Origin,
+}
+
+struct MapExprEntry {
+    Key: StrId,
+    ExprIdx: u32,
+}
+
+struct Parameter {
+    Name: StrId,
+    TypeIdx: u32,
+    HasDefault: bool,
+    DefaultIdx: u32,
+    Origin: Origin,
+}
+
+struct Attribute {
+    Name: StrId,
+    ExprIdx: u32,
+}
+
+struct Binding {
+    Port: StrId,
+    ExprIdx: u32,
+}
+
+struct Output {
+    Name: StrId,
+    TypeIdx: u32,
+    HasValue: bool,
+    ValueIdx: u32,
+}
+
+struct Claim {
+    Path: StrId,
+    Symbol: StrId,
+    Mode: StrId,
+}
+
+struct Endpoint {
+    Node: StrId,
+    Port: StrId,
+}
+
+struct Edge {
+    From: Endpoint,
+    To: Endpoint,
+    Kind: EdgeKind,
+    HasGuard: bool,
+    GuardIdx: u32,
+    Origin: Origin,
+}
+
+struct Controls {
+    HasTimeout: bool,
+    TimeoutNs: i64,
+    HasRetry: bool,
+    RetryAdditional: u32,
+    RetryBackoffNs: i64,
+    HasFallback: bool,
+    FallbackDialect: StrId,
+    FallbackName: StrId,
+    FallbackVersion: StrId,
+    FallbackCfgStart: u32,
+    FallbackCfgCount: u32,
+    HasCache: bool,
+    CacheKeyStart: u32,
+    CacheKeyCount: u32,
+    CachePathStart: u32,
+    CachePathCount: u32,
+    HasBudget: bool,
+    BudgetMicros: i64,
+    BudgetCurrency: StrId,
+    HasConcurrency: bool,
+    Concurrency: i32,
+    HasCondition: bool,
+    ConditionIdx: u32,
+}
+
+struct Node {
+    ID: StrId,
+    KindDialect: StrId,
+    KindName: StrId,
+    KindVersion: StrId,
+    Label: StrId,
+    RegionID: StrId,
+    InputStart: u32,
+    InputCount: u32,
+    OutputStart: u32,
+    OutputCount: u32,
+    ConfigStart: u32,
+    ConfigCount: u32,
+    Controls: Controls,
+    ClaimStart: u32,
+    ClaimCount: u32,
+    EffectStart: u32,
+    EffectCount: u32,
+    Origin: Origin,
+    SchemaDigest: StrId,
+}
+
+struct Region {
+    ID: StrId,
+    Kind: RegionKind,
+    Label: StrId,
+    BindVar: StrId,
+    NodeStart: u32,     // indices into NodeRefs
+    NodeCount: u32,
+    EdgeStart: u32,     // indices into EdgeRefs
+    EdgeCount: u32,
+    ReadStart: u32,     // indices into ReadRefs
+    ReadCount: u32,
+    ChildStart: u32,    // indices into ChildRefs
+    ChildCount: u32,
+    Controls: Controls,
+    ConfigStart: u32,   // indices into AttrRefs
+    ConfigCount: u32,
+    ExportStart: u32,   // indices into OutputRefs
+    ExportCount: u32,
+    HasCollection: bool,
+    CollectionIdx: u32,
+    MaxBound: i32,
+    HasSeed: bool,
+    SeedIdx: u32,
+    HasYield: bool,
+    YieldIdx: u32,
+    HasExitCond: bool,
+    ExitCondIdx: u32,
+}
+
+struct RetentionPolicy {
+    KeepDetailedRuns: i32,
+    KeepDetailedForNs: i64,
+    RollupBy: StrId,
+    ArchiveSource: ArchiveSourceMode,
+}
+
+struct LifecycleConfig {
+    Present: bool,
+    Version: StrId,
+    Status: LifecycleStatus,
+    HasSunsetAfter: bool,
+    SunsetAfterNs: i64,
+    SunsetAt: StrId,
+    ReplacedBy: StrId,
+    Reason: StrId,
+    HasRetention: bool,
+    Retention: RetentionPolicy,
+}
+
+struct TelemetryConfig {
+    Present: bool,
+    CaptureEnvironment: bool,
+    CaptureStepTimings: bool,
+    CaptureCosts: bool,
+    HasSlowStepWarn: bool,
+    SlowStepWarnNs: i64,
+    TagStart: u32,
+    TagCount: u32,
+}
+
+struct TagEntry {
+    Key: StrId,
+    Val: StrId,
+}
+
+struct Metadata {
+    Name: StrId,
+    SourceDigest: StrId,
+    LabelStart: u32,
+    LabelCount: u32,
+}
+
+struct Program {
+    StrPool: [1048576]u8,
+    StrUsed: usize,
+
+    Types: [2048]TypeEntry,
+    TypeCount: usize,
+    TypeFields: [2048]TypeField,
+    TypeFieldCount: usize,
+
+    Values: [4096]ValueEntry,
+    ValueCount: usize,
+    ListVals: [4096]u32,
+    ListValCount: usize,
+    MapVals: [2048]MapValEntry,
+    MapValCount: usize,
+
+    Exprs: [8192]ExprEntry,
+    ExprCount: usize,
+    ExprArgs: [4096]u32,
+    ExprArgCount: usize,
+    MapExprs: [2048]MapExprEntry,
+    MapExprCount: usize,
+
+    Params: [256]Parameter,
+    ParamCount: usize,
+    Dialects: [64]DialectRef,
+    DialectCount: usize,
+
+    Attrs: [4096]Attribute,
+    AttrCount: usize,
+    Bindings: [2048]Binding,
+    BindingCount: usize,
+    Outputs: [2048]Output,
+    OutputCount: usize,
+    Claims: [1024]Claim,
+    ClaimCount: usize,
+    Effects: [1024]StrId,
+    EffectCount: usize,
+    StrRefs: [4096]StrId,
+    StrRefCount: usize,
+    Tags: [512]TagEntry,
+    TagCount: usize,
+
+    Edges: [4096]Edge,
+    EdgeCount: usize,
+    Nodes: [1024]Node,
+    NodeCount: usize,
+    Regions: [512]Region,
+    RegionCount: usize,
+
+    // Indirection arrays so regions/nodes built out of order have contiguous child slices.
+    NodeRefs: [2048]u32,
+    NodeRefCount: usize,
+    EdgeRefs: [8192]u32,
+    EdgeRefCount: usize,
+    ReadRefs: [4096]u32,
+    ReadRefCount: usize,
+    ChildRefs: [1024]u32,
+    ChildRefCount: usize,
+    AttrRefs: [4096]u32,
+    AttrRefCount: usize,
+    OutputRefs: [2048]u32,
+    OutputRefCount: usize,
+
+    RootRegion: u32,
+    Lifecycle: LifecycleConfig,
+    Telemetry: TelemetryConfig,
+    Metadata: Metadata,
+    Overflow: bool,
+}
+
+func Reset(p: &mut Program) {
+    p.StrUsed = 0
+    p.TypeCount = 0
+    p.TypeFieldCount = 0
+    p.ValueCount = 0
+    p.ListValCount = 0
+    p.MapValCount = 0
+    p.ExprCount = 0
+    p.ExprArgCount = 0
+    p.MapExprCount = 0
+    p.ParamCount = 0
+    p.DialectCount = 0
+    p.AttrCount = 0
+    p.BindingCount = 0
+    p.OutputCount = 0
+    p.ClaimCount = 0
+    p.EffectCount = 0
+    p.StrRefCount = 0
+    p.TagCount = 0
+    p.EdgeCount = 0
+    p.NodeCount = 0
+    p.RegionCount = 0
+    p.NodeRefCount = 0
+    p.EdgeRefCount = 0
+    p.ReadRefCount = 0
+    p.ChildRefCount = 0
+    p.AttrRefCount = 0
+    p.OutputRefCount = 0
+    p.RootRegion = NONE_IDX
+    p.Lifecycle.Present = false
+    p.Lifecycle.HasSunsetAfter = false
+    p.Lifecycle.HasRetention = false
+    p.Lifecycle.Status = LifecycleStatus.Unset
+    p.Telemetry.Present = false
+    p.Telemetry.CaptureEnvironment = false
+    p.Telemetry.CaptureStepTimings = false
+    p.Telemetry.CaptureCosts = false
+    p.Telemetry.HasSlowStepWarn = false
+    p.Telemetry.TagStart = 0
+    p.Telemetry.TagCount = 0
+    p.Metadata.Name = StrId.{ Off: 0, Len: 0 }
+    p.Metadata.SourceDigest = StrId.{ Off: 0, Len: 0 }
+    p.Metadata.LabelStart = 0
+    p.Metadata.LabelCount = 0
+    p.Overflow = false
+}
+
+func EmptyStr() -> StrId {
+    return StrId.{ Off: 0, Len: 0 }
+}
+
+func EmptyControls() -> Controls {
+    return Controls.{
+        HasTimeout: false, TimeoutNs: 0,
+        HasRetry: false, RetryAdditional: 0, RetryBackoffNs: 0,
+        HasFallback: false, FallbackDialect: EmptyStr(), FallbackName: EmptyStr(), FallbackVersion: EmptyStr(), FallbackCfgStart: 0, FallbackCfgCount: 0,
+        HasCache: false, CacheKeyStart: 0, CacheKeyCount: 0, CachePathStart: 0, CachePathCount: 0,
+        HasBudget: false, BudgetMicros: 0, BudgetCurrency: EmptyStr(),
+        HasConcurrency: false, Concurrency: 0,
+        HasCondition: false, ConditionIdx: NONE_IDX,
+    }
+}
+
+func EmptyOrigin() -> Origin {
+    return Origin.{ File: EmptyStr(), StartLine: 0, StartCol: 0, EndLine: 0, EndCol: 0 }
+}
+
+func PutBytes(p: &mut Program, data: []u8) -> StrId {
+    if data.len == 0 {
+        return EmptyStr()
+    }
+    if p.StrUsed + data.len > MAX_STR_BYTES {
+        p.Overflow = true
+        return EmptyStr()
+    }
+    let off = p.StrUsed
+    for i in 0usize..data.len {
+        p.StrPool[off + i] = data[i]
+    }
+    p.StrUsed = off + data.len
+    return StrId.{ Off: off as u32, Len: data.len as u32 }
+}
+
+func PutStr(p: &mut Program, s: str) -> StrId {
+    return PutBytes(p, s.as_bytes())
+}
+
+func GetBytes(p: &Program, s: StrId) -> []u8 {
+    let off = s.Off as usize
+    let n = s.Len as usize
+    if n == 0 || off + n > p.StrUsed {
+        return b""
+    }
+    return p.StrPool[off..off + n]
+}
+
+func GetStr(p: &Program, s: StrId) -> str {
+    return str.from_bytes(GetBytes(p, s))
+}
+
+func StrEq(p: &Program, a: StrId, b: StrId) -> bool {
+    if a.Len != b.Len {
+        return false
+    }
+    let ab = GetBytes(p, a)
+    let bb = GetBytes(p, b)
+    for i in 0usize..ab.len {
+        if ab[i] != bb[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func StrEqLit(p: &Program, a: StrId, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if (a.Len as usize) != lb.len {
+        return false
+    }
+    let ab = GetBytes(p, a)
+    for i in 0usize..ab.len {
+        if ab[i] != lb[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func AllocType(p: &mut Program, t: TypeEntry) -> u32 {
+    if p.TypeCount >= MAX_TYPES {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.TypeCount as u32
+    p.Types[p.TypeCount] = t
+    p.TypeCount = p.TypeCount + 1
+    return idx
+}
+
+func AllocSimpleType(p: &mut Program, k: TypeKind) -> u32 {
+    return AllocType(p, TypeEntry.{ Kind: k, Name: EmptyStr(), Elem: NONE_IDX, ErrType: NONE_IDX, FieldStart: 0, FieldCount: 0 })
+}
+
+func AllocValue(p: &mut Program, v: ValueEntry) -> u32 {
+    if p.ValueCount >= MAX_VALUES {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.ValueCount as u32
+    p.Values[p.ValueCount] = v
+    p.ValueCount = p.ValueCount + 1
+    return idx
+}
+
+func AllocStrValue(p: &mut Program, k: ValueKind, text: StrId) -> u32 {
+    return AllocValue(p, ValueEntry.{
+        Kind: k, BoolVal: false, IntVal: 0, BytesVal: 0, DurationNs: 0, MoneyMicros: 0,
+        Currency: EmptyStr(), Text: text, ListStart: 0, ListCount: 0, MapStart: 0, MapCount: 0,
+    })
+}
+
+func AllocExpr(p: &mut Program, e: ExprEntry) -> u32 {
+    if p.ExprCount >= MAX_EXPRS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.ExprCount as u32
+    p.Exprs[p.ExprCount] = e
+    p.ExprCount = p.ExprCount + 1
+    return idx
+}
+
+func AllocAttr(p: &mut Program, name: StrId, expr_idx: u32) -> u32 {
+    if p.AttrCount >= MAX_ATTRS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.AttrCount as u32
+    p.Attrs[p.AttrCount] = Attribute.{ Name: name, ExprIdx: expr_idx }
+    p.AttrCount = p.AttrCount + 1
+    return idx
+}
+
+func AllocBinding(p: &mut Program, port: StrId, expr_idx: u32) -> u32 {
+    if p.BindingCount >= MAX_BINDINGS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.BindingCount as u32
+    p.Bindings[p.BindingCount] = Binding.{ Port: port, ExprIdx: expr_idx }
+    p.BindingCount = p.BindingCount + 1
+    return idx
+}
+
+func AllocOutput(p: &mut Program, o: Output) -> u32 {
+    if p.OutputCount >= MAX_OUTPUTS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.OutputCount as u32
+    p.Outputs[p.OutputCount] = o
+    p.OutputCount = p.OutputCount + 1
+    return idx
+}
+
+func AllocClaim(p: &mut Program, c: Claim) -> u32 {
+    if p.ClaimCount >= MAX_CLAIMS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.ClaimCount as u32
+    p.Claims[p.ClaimCount] = c
+    p.ClaimCount = p.ClaimCount + 1
+    return idx
+}
+
+func AllocEffect(p: &mut Program, e: StrId) -> u32 {
+    if p.EffectCount >= MAX_EFFECTS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.EffectCount as u32
+    p.Effects[p.EffectCount] = e
+    p.EffectCount = p.EffectCount + 1
+    return idx
+}
+
+func AllocEdge(p: &mut Program, e: Edge) -> u32 {
+    if p.EdgeCount >= MAX_EDGES {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.EdgeCount as u32
+    p.Edges[p.EdgeCount] = e
+    p.EdgeCount = p.EdgeCount + 1
+    return idx
+}
+
+func AllocNode(p: &mut Program, n: Node) -> u32 {
+    if p.NodeCount >= MAX_NODES {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.NodeCount as u32
+    p.Nodes[p.NodeCount] = n
+    p.NodeCount = p.NodeCount + 1
+    return idx
+}
+
+func AllocRegion(p: &mut Program, r: Region) -> u32 {
+    if p.RegionCount >= MAX_REGIONS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.RegionCount as u32
+    p.Regions[p.RegionCount] = r
+    p.RegionCount = p.RegionCount + 1
+    return idx
+}
+
+func AllocDialect(p: &mut Program, name: StrId, ver: StrId) -> u32 {
+    for i in 0usize..p.DialectCount {
+        if StrEq(p, p.Dialects[i].Name, name) {
+            return i as u32
+        }
+    }
+    if p.DialectCount >= MAX_DIALECTS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.DialectCount as u32
+    p.Dialects[p.DialectCount] = DialectRef.{ Name: name, Version: ver }
+    p.DialectCount = p.DialectCount + 1
+    return idx
+}
+
+func AllocParam(p: &mut Program, param: Parameter) -> u32 {
+    if p.ParamCount >= MAX_PARAMS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let idx = p.ParamCount as u32
+    p.Params[p.ParamCount] = param
+    p.ParamCount = p.ParamCount + 1
+    return idx
+}
+
+func PushNodeRef(p: &mut Program, node_idx: u32) -> u32 {
+    if p.NodeRefCount >= 2048 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.NodeRefCount as u32
+    p.NodeRefs[p.NodeRefCount] = node_idx
+    p.NodeRefCount = p.NodeRefCount + 1
+    return pos
+}
+
+func PushEdgeRef(p: &mut Program, edge_idx: u32) -> u32 {
+    if p.EdgeRefCount >= 8192 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.EdgeRefCount as u32
+    p.EdgeRefs[p.EdgeRefCount] = edge_idx
+    p.EdgeRefCount = p.EdgeRefCount + 1
+    return pos
+}
+
+func PushReadRef(p: &mut Program, edge_idx: u32) -> u32 {
+    if p.ReadRefCount >= 4096 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.ReadRefCount as u32
+    p.ReadRefs[p.ReadRefCount] = edge_idx
+    p.ReadRefCount = p.ReadRefCount + 1
+    return pos
+}
+
+func PushChildRef(p: &mut Program, reg_idx: u32) -> u32 {
+    if p.ChildRefCount >= 1024 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.ChildRefCount as u32
+    p.ChildRefs[p.ChildRefCount] = reg_idx
+    p.ChildRefCount = p.ChildRefCount + 1
+    return pos
+}
+
+func PushAttrRef(p: &mut Program, attr_idx: u32) -> u32 {
+    if p.AttrRefCount >= 4096 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.AttrRefCount as u32
+    p.AttrRefs[p.AttrRefCount] = attr_idx
+    p.AttrRefCount = p.AttrRefCount + 1
+    return pos
+}
+
+func PushOutputRef(p: &mut Program, out_idx: u32) -> u32 {
+    if p.OutputRefCount >= 2048 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.OutputRefCount as u32
+    p.OutputRefs[p.OutputRefCount] = out_idx
+    p.OutputRefCount = p.OutputRefCount + 1
+    return pos
+}
+
+func PushExprArg(p: &mut Program, expr_idx: u32) -> u32 {
+    if p.ExprArgCount >= MAX_EXPR_ARGS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.ExprArgCount as u32
+    p.ExprArgs[p.ExprArgCount] = expr_idx
+    p.ExprArgCount = p.ExprArgCount + 1
+    return pos
+}
+
+func PushListVal(p: &mut Program, val_idx: u32) -> u32 {
+    if p.ListValCount >= MAX_LIST_VALS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.ListValCount as u32
+    p.ListVals[p.ListValCount] = val_idx
+    p.ListValCount = p.ListValCount + 1
+    return pos
+}
+
+func PushMapVal(p: &mut Program, key: StrId, val_idx: u32) -> u32 {
+    if p.MapValCount >= MAX_MAP_ENTRIES {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.MapValCount as u32
+    p.MapVals[p.MapValCount] = MapValEntry.{ Key: key, ValIdx: val_idx }
+    p.MapValCount = p.MapValCount + 1
+    return pos
+}
+
+func PushMapExpr(p: &mut Program, key: StrId, expr_idx: u32) -> u32 {
+    if p.MapExprCount >= MAX_MAP_ENTRIES {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.MapExprCount as u32
+    p.MapExprs[p.MapExprCount] = MapExprEntry.{ Key: key, ExprIdx: expr_idx }
+    p.MapExprCount = p.MapExprCount + 1
+    return pos
+}
+
+func PushStrRef(p: &mut Program, s: StrId) -> u32 {
+    if p.StrRefCount >= MAX_STR_REFS {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.StrRefCount as u32
+    p.StrRefs[p.StrRefCount] = s
+    p.StrRefCount = p.StrRefCount + 1
+    return pos
+}
+
+func PushTag(p: &mut Program, k: StrId, v: StrId) -> u32 {
+    if p.TagCount >= 512 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.TagCount as u32
+    p.Tags[p.TagCount] = TagEntry.{ Key: k, Val: v }
+    p.TagCount = p.TagCount + 1
+    return pos
+}
+
+func AllocTypeField(p: &mut Program, name: StrId, type_idx: u32) -> u32 {
+    if p.TypeFieldCount >= 2048 {
+        p.Overflow = true
+        return NONE_IDX
+    }
+    let pos = p.TypeFieldCount as u32
+    p.TypeFields[p.TypeFieldCount] = TypeField.{ Name: name, TypeIdx: type_idx }
+    p.TypeFieldCount = p.TypeFieldCount + 1
+    return pos
+}
+
+func FindNodeByID(p: &Program, id: []u8) -> u32 {
+    for i in 0usize..p.NodeCount {
+        let nb = GetBytes(p, p.Nodes[i].ID)
+        if nb.len == id.len {
+            var eq = true
+            for j in 0usize..nb.len {
+                if nb[j] != id[j] {
+                    eq = false
+                    break
+                }
+            }
+            if eq {
+                return i as u32
+            }
+        }
+    }
+    return NONE_IDX
+}

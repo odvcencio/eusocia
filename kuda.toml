@@ -1,0 +1,16 @@
+[package]
+name = "eusocia"
+module = "github.com/odvcencio/eusocia"
+version = "0.10.2"
+edition = "2026"
+
+[dependencies]
+deltadb = "github.com/odvcencio/deltadb@v0.6.0"
+kudanetes = "github.com/odvcencio/kudanetes@v0.4.0"
+shimu = "github.com/odvcencio/shimu@v0.6.1"
+
+[targets]
+enabled = ["bin"]
+
+[capabilities]
+allow = ["/env:ro", "/net:rw", "/net/tcp:rw", "/fs:rw", "/clock:ro", "/rand:ro", "/proc:exec", "/io/stdout:wo", "/io/stderr:wo", "/io/stdin:ro", "/db/main:rw"]

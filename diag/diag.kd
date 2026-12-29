@@ -1,0 +1,300 @@
+// Diagnostics, source spans, deduplication, text and JSON rendering.
+pkg diag
+
+import std.json
+
+const (
+    MAX_DIAGS: usize = 512
+    STR_POOL: usize = 131072
+)
+
+enum Severity : u8 {
+    Info = 0,
+    Warning = 1,
+    Error = 2,
+}
+
+struct StrRef {
+    Off: u32,
+    Len: u32,
+}
+
+struct Span {
+    File: StrRef,
+    StartByte: u32,
+    EndByte: u32,
+    StartLine: u32,
+    StartCol: u32,
+    EndLine: u32,
+    EndCol: u32,
+}
+
+struct Diagnostic {
+    Code: StrRef,
+    Severity: Severity,
+    Message: StrRef,
+    Hint: StrRef,
+    Primary: Span,
+}
+
+struct DiagSlab {
+    Items: [512]Diagnostic,
+    Count: usize,
+    Pool: [131072]u8,
+    PoolUsed: usize,
+    Overflow: bool,
+}
+
+func Reset(s: &mut DiagSlab) {
+    s.Count = 0
+    s.PoolUsed = 0
+    s.Overflow = false
+}
+
+func EmptyStr() -> StrRef {
+    return StrRef.{ Off: 0, Len: 0 }
+}
+
+func PutBytes(s: &mut DiagSlab, data: []u8) -> StrRef {
+    if data.len == 0 {
+        return StrRef.{ Off: 0, Len: 0 }
+    }
+    if s.PoolUsed + data.len > STR_POOL {
+        s.Overflow = true
+        return StrRef.{ Off: 0, Len: 0 }
+    }
+    let off = s.PoolUsed
+    for i in 0usize..data.len {
+        s.Pool[off + i] = data[i]
+    }
+    s.PoolUsed = off + data.len
+    return StrRef.{ Off: off as u32, Len: data.len as u32 }
+}
+
+func PutStr(s: &mut DiagSlab, text: str) -> StrRef {
+    return PutBytes(s, text.as_bytes())
+}
+
+func GetBytes(s: &DiagSlab, r: StrRef) -> []u8 {
+    let off = r.Off as usize
+    let n = r.Len as usize
+    if n == 0 || off + n > s.PoolUsed {
+        return b""
+    }
+    return s.Pool[off..off + n]
+}
+
+func GetStr(s: &DiagSlab, r: StrRef) -> str {
+    return str.from_bytes(GetBytes(s, r))
+}
+
+func bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0usize..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func Add(s: &mut DiagSlab, code: str, sev: Severity, msg: str, hint: str, file: str, sb: u32, eb: u32, sl: u32, sc: u32, el: u32, ec: u32) {
+    // Deduplicate by (code, severity, message, startLine, startCol, endLine, endCol).
+    let cb = code.as_bytes()
+    let mb = msg.as_bytes()
+    for i in 0usize..s.Count {
+        let d = s.Items[i]
+        if d.Severity == sev && d.Primary.StartLine == sl && d.Primary.StartCol == sc && d.Primary.EndLine == el && d.Primary.EndCol == ec {
+            if bytes_eq(GetBytes(s, d.Code), cb) && bytes_eq(GetBytes(s, d.Message), mb) {
+                return
+            }
+        }
+    }
+    if s.Count >= MAX_DIAGS {
+        s.Overflow = true
+        return
+    }
+    let idx = s.Count
+    let c_ref = PutBytes(s, cb)
+    let m_ref = PutBytes(s, mb)
+    let h_ref = PutStr(s, hint)
+    let f_ref = PutStr(s, file)
+    s.Items[idx] = Diagnostic.{
+        Code: c_ref,
+        Severity: sev,
+        Message: m_ref,
+        Hint: h_ref,
+        Primary: Span.{
+            File: f_ref,
+            StartByte: sb,
+            EndByte: eb,
+            StartLine: sl,
+            StartCol: sc,
+            EndLine: el,
+            EndCol: ec,
+        },
+    }
+    s.Count = idx + 1
+}
+
+func AddSimple(s: &mut DiagSlab, code: str, sev: Severity, msg: str) {
+    Add(s, code, sev, msg, "", "", 0, 0, 0, 0, 0, 0)
+}
+
+func AddError(s: &mut DiagSlab, code: str, msg: str) {
+    Add(s, code, Severity.Error, msg, "", "", 0, 0, 0, 0, 0, 0)
+}
+
+func AddWarn(s: &mut DiagSlab, code: str, msg: str) {
+    Add(s, code, Severity.Warning, msg, "", "", 0, 0, 0, 0, 0, 0)
+}
+
+func HasErrors(s: &DiagSlab) -> bool {
+    for i in 0usize..s.Count {
+        if s.Items[i].Severity == Severity.Error {
+            return true
+        }
+    }
+    return false
+}
+
+func SeverityStr(sev: Severity) -> str {
+    if sev == Severity.Info {
+        return "info"
+    }
+    if sev == Severity.Warning {
+        return "warning"
+    }
+    return "error"
+}
+
+func append_bytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos + src.len > dst.len {
+        return dst.len
+    }
+    for i in 0usize..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func append_u32(mut dst: []mut u8, pos: usize, v_in: u32) -> usize {
+    var tmp: [12]u8
+    var n = 0usize
+    var v = v_in
+    if v == 0u32 {
+        tmp[0] = 48u8
+        n = 1
+    } else {
+        while v > 0u32 {
+            tmp[n] = 48u8 + ((v % 10u32) as u8)
+            v = v / 10u32
+            n = n + 1
+        }
+    }
+    var p = pos
+    while n > 0 && p < dst.len {
+        n = n - 1
+        dst[p] = tmp[n]
+        p = p + 1
+    }
+    return p
+}
+
+// FormatOne renders "file:line:col: error[EUSxxxx]: msg (hint: ...)\n".
+func FormatOne(s: &DiagSlab, d: &Diagnostic, mut dst: []mut u8, pos_in: usize) -> usize {
+    var p = pos_in
+    if d.Primary.File.Len > 0 || d.Primary.StartLine > 0 || d.Primary.StartCol > 0 {
+        p = append_bytes(dst, p, GetBytes(s, d.Primary.File))
+        if d.Primary.StartLine > 0 {
+            p = append_bytes(dst, p, b":")
+            p = append_u32(dst, p, d.Primary.StartLine)
+            if d.Primary.StartCol > 0 {
+                p = append_bytes(dst, p, b":")
+                p = append_u32(dst, p, d.Primary.StartCol)
+            }
+        } else if d.Primary.StartCol > 0 {
+            p = append_bytes(dst, p, b":")
+            p = append_u32(dst, p, d.Primary.StartCol)
+        }
+        p = append_bytes(dst, p, b": ")
+    }
+    p = append_bytes(dst, p, SeverityStr(d.Severity).as_bytes())
+    if d.Code.Len > 0 {
+        p = append_bytes(dst, p, b"[")
+        p = append_bytes(dst, p, GetBytes(s, d.Code))
+        p = append_bytes(dst, p, b"]")
+    }
+    p = append_bytes(dst, p, b": ")
+    p = append_bytes(dst, p, GetBytes(s, d.Message))
+    if d.Hint.Len > 0 {
+        p = append_bytes(dst, p, b" (hint: ")
+        p = append_bytes(dst, p, GetBytes(s, d.Hint))
+        p = append_bytes(dst, p, b")")
+    }
+    p = append_bytes(dst, p, b"\n")
+    return p
+}
+
+func FormatAllText(s: &DiagSlab, mut dst: []mut u8) -> usize {
+    var p = 0usize
+    for i in 0usize..s.Count {
+        p = FormatOne(s, &s.Items[i], dst, p)
+    }
+    return p
+}
+
+func WriteJSONArray(s: &DiagSlab, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    json.ArrBegin(w, dst)
+    for i in 0usize..s.Count {
+        let d = s.Items[i]
+        json.ObjBegin(w, dst)
+        if d.Code.Len > 0 {
+            json.Key(w, dst, b"code")
+            json.StrVal(w, dst, GetBytes(s, d.Code))
+        }
+        json.Key(w, dst, b"severity")
+        json.StrVal(w, dst, SeverityStr(d.Severity).as_bytes())
+        json.Key(w, dst, b"message")
+        json.StrVal(w, dst, GetBytes(s, d.Message))
+        json.Key(w, dst, b"primary")
+        json.ObjBegin(w, dst)
+        if d.Primary.File.Len > 0 {
+            json.Key(w, dst, b"file")
+            json.StrVal(w, dst, GetBytes(s, d.Primary.File))
+        }
+        if d.Primary.StartByte > 0 {
+            json.Key(w, dst, b"start_byte")
+            json.U64Val(w, dst, d.Primary.StartByte as u64)
+        }
+        if d.Primary.EndByte > 0 {
+            json.Key(w, dst, b"end_byte")
+            json.U64Val(w, dst, d.Primary.EndByte as u64)
+        }
+        if d.Primary.StartLine > 0 {
+            json.Key(w, dst, b"start_line")
+            json.U64Val(w, dst, d.Primary.StartLine as u64)
+        }
+        if d.Primary.StartCol > 0 {
+            json.Key(w, dst, b"start_col")
+            json.U64Val(w, dst, d.Primary.StartCol as u64)
+        }
+        if d.Primary.EndLine > 0 {
+            json.Key(w, dst, b"end_line")
+            json.U64Val(w, dst, d.Primary.EndLine as u64)
+        }
+        if d.Primary.EndCol > 0 {
+            json.Key(w, dst, b"end_col")
+            json.U64Val(w, dst, d.Primary.EndCol as u64)
+        }
+        json.ObjEnd(w, dst)
+        if d.Hint.Len > 0 {
+            json.Key(w, dst, b"hint")
+            json.StrVal(w, dst, GetBytes(s, d.Hint))
+        }
+        json.ObjEnd(w, dst)
+    }
+    json.ArrEnd(w, dst)
+}

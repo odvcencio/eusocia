@@ -11,15 +11,37 @@ permissions:
 
 jobs:
   test:
-    name: Vet & Test (race)
+    name: Build, Unit & E2E (Pure Kuda)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Vet
-        run: go vet ./...
-      - name: Test
-        run: go test -race -count=1 ./...
+
+      - name: Bootstrap Kuda compiler
+        run: |
+          mkdir -p "$HOME/.local/bin" /tmp/kuda-seed
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.18.0/kuda-selfhost-linux-amd64.tar.gz \
+            | tar -xz -C /tmp/kuda-seed
+          SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
+          test -n "$SEED"
+          git clone --depth 1 https://github.com/odvcencio/kuda.git /tmp/kuda-src
+          if [ ! -f /tmp/kuda-src/stdlib/fs.kd ]; then
+            git -C /tmp/kuda-src fetch --depth 1 origin feat/stdlib-zero-shell
+            git -C /tmp/kuda-src checkout FETCH_HEAD
+          fi
+          (cd /tmp/kuda-src && KUDA_BIN="$SEED" "$SEED" run build.kd -- build)
+          install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Kuda dependencies and build Kudanetes v0.4.0
+        run: |
+          kuda get github.com/odvcencio/deltadb@v0.6.0 --git
+          kuda get github.com/odvcencio/kudanetes@v0.4.0 --git
+          kuda get github.com/odvcencio/shimu@v0.6.1 --git
+          git clone --depth 1 --branch v0.4.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
+          (cd /tmp/kudanetes && kuda run build.kd -- build)
+
+      - name: Build, test, e2e, and verify zero Go/sh/py
+        run: |
+          KUDANETES_BIN=/tmp/kudanetes/dist/kudanetes kuda run build.kd -- all
+          ./dist/eusocia check examples/release.eus
+          test -z "$(find . -not -path '*/.git/*' \( -name '*.go' -o -name '*.sh' -o -name '*.py' \))"

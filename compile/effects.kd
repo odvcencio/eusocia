@@ -1,0 +1,135 @@
+// Effect policy evaluation ported from internal/effects/policy.go.
+pkg compile
+
+import eusocia.ir
+
+struct EffectPolicy {
+    Cache: bool,
+    Retry: bool,
+    RegionRetry: bool,
+}
+
+func PolicyForNode(p: &ir.Program, n: &ir.Node) -> EffectPolicy {
+    var pol = EffectPolicy.{ Cache: true, Retry: true, RegionRetry: true }
+    var idempotent = false
+    for i in 0u32..n.EffectCount {
+        if ir.StrEqLit(p, p.Effects[(n.EffectStart + i) as usize], "idempotent") {
+            idempotent = true
+        }
+    }
+    for i in 0u32..n.EffectCount {
+        let e = ir.GetStr(p, p.Effects[(n.EffectStart + i) as usize])
+        if e == "pure" || e == "execute" {
+            continue
+        } else if e == "idempotent" || e == "clock" || e == "random" ||
+            e == "filesystem.read" || e == "network.read" || e == "external.read" {
+            pol.Cache = false
+        } else if e == "network" || e == "network.write" || e == "filesystem.write" ||
+            e == "external.write" || e == "write" {
+            pol.Cache = false
+            pol.Retry = idempotent
+            pol.RegionRetry = false
+        } else {
+            return EffectPolicy.{ Cache: false, Retry: false, RegionRetry: false }
+        }
+    }
+    return pol
+}
+
+// SecretValue checks typed IR values and nested lists/maps without resolving any secret.
+func SecretValue(p: &ir.Program, vi: u32) -> bool {
+    if vi == ir.NONE_IDX || (vi as usize) >= p.ValueCount {
+        return false
+    }
+    let v = p.Values[vi as usize]
+    if v.Kind == ir.ValueKind.SecretRef {
+        return true
+    }
+    if v.Kind == ir.ValueKind.List {
+        for i in 0u32..v.ListCount {
+            if SecretValue(p, p.ListVals[(v.ListStart + i) as usize]) {
+                return true
+            }
+        }
+    }
+    if v.Kind == ir.ValueKind.Map {
+        for i in 0u32..v.MapCount {
+            if SecretValue(p, p.MapVals[(v.MapStart + i) as usize].ValIdx) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// ExprContainsSecret reports whether an IR expression references secret(...) or SecretRef.
+func ExprContainsSecret(p: &ir.Program, ei: u32, depth: u32) -> bool {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount || depth > 64u32 {
+        return false
+    }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal {
+        return SecretValue(p, ex.LitIdx)
+    }
+    if ex.Kind == ir.ExprKind.Call {
+        let callee = ir.GetStr(p, ex.Ident)
+        if callee == "secret" || callee == "SECRET" {
+            return true
+        }
+        for i in 0u32..ex.ArgCount {
+            if ExprContainsSecret(p, p.ExprArgs[(ex.ArgStart + i) as usize], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if ex.Kind == ir.ExprKind.Binary || ex.Kind == ir.ExprKind.Pipe {
+        if ExprContainsSecret(p, ex.Target, depth + 1u32) || ExprContainsSecret(p, ex.Right, depth + 1u32) {
+            return true
+        }
+        for i in 0u32..ex.ArgCount {
+            if ExprContainsSecret(p, p.ExprArgs[(ex.ArgStart + i) as usize], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if ex.Kind == ir.ExprKind.Unary || ex.Kind == ir.ExprKind.Select {
+        return ExprContainsSecret(p, ex.Target, depth + 1u32)
+    }
+    if ex.Kind == ir.ExprKind.List || ex.Kind == ir.ExprKind.Interp {
+        for i in 0u32..ex.ArgCount {
+            if ExprContainsSecret(p, p.ExprArgs[(ex.ArgStart + i) as usize], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if ex.Kind == ir.ExprKind.Record {
+        for i in 0u32..ex.RecCount {
+            if ExprContainsSecret(p, p.MapExprs[(ex.RecStart + i) as usize].ExprIdx, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+// NodeContainsSecret inspects config, inputs, cache keys, and condition without resolving secrets.
+func NodeContainsSecret(p: &ir.Program, n: &ir.Node) -> bool {
+    for i in 0u32..n.ConfigCount {
+        if ExprContainsSecret(p, p.Attrs[(n.ConfigStart + i) as usize].ExprIdx, 0u32) {
+            return true
+        }
+    }
+    for i in 0u32..n.InputCount {
+        if ExprContainsSecret(p, p.Bindings[(n.InputStart + i) as usize].ExprIdx, 0u32) {
+            return true
+        }
+    }
+    if n.Controls.HasCondition && ExprContainsSecret(p, n.Controls.ConditionIdx, 0u32) {
+        return true
+    }
+    return false
+}

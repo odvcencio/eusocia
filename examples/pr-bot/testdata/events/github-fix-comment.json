@@ -1,0 +1,6 @@
+{
+  "action": "created",
+  "repository": {"full_name": "acme/ledger"},
+  "issue": {"number": 57, "pull_request": {"url": "https://api.github.com/repos/acme/ledger/pulls/57"}},
+  "comment": {"body": "@paybot fix", "author_association": "MEMBER", "user": {"login": "sam", "type": "User"}}
+}

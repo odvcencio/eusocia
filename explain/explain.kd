@@ -1,0 +1,484 @@
+// Pure plan explanation: waves, regions, costs, claims, effects, text & JSON.
+pkg explain
+
+import (
+    eusocia.compile
+    eusocia.ir
+    eusocia.units
+    std.json
+)
+
+const (
+    MAX_EXPLAIN_DEPTH: u32 = 512
+    CostHardCeiling: str = "Hard budget ceiling"
+    CostDerivedUpper: str = "Derived upper bound"
+    CostUnknown: str = "Unknown cost"
+)
+
+struct Wave {
+    Nodes: [1024]u32,
+    NodeCount: usize,
+}
+
+struct RegionSummary {
+    RegIdx: u32,
+    Depth: u32,
+    NodeCount: u32,
+    DirectNodeCount: u32,
+    ChildCount: u32,
+    MaxBound: i32,
+    TimeoutMs: i64,
+    BudgetMicros: i64,
+    HasBudget: bool,
+}
+
+struct Report {
+    Pipeline: ir.StrId,
+    SemanticHash: [64]u8,
+    SemanticHashLen: usize,
+    NodeCount: usize,
+    Waves: [256]Wave,
+    WaveCount: usize,
+    Regions: [512]RegionSummary,
+    RegionCount: usize,
+    CostKind: str,
+    MaxMicros: i64,
+    CriticalPathMs: i64,
+    HasCycle: bool,
+    DepthExceeded: bool,
+}
+
+func Reset(r: &mut Report) {
+    r.SemanticHashLen = 0
+    r.NodeCount = 0
+    r.WaveCount = 0
+    r.RegionCount = 0
+    r.CostKind = CostUnknown
+    r.MaxMicros = 0
+    r.CriticalPathMs = 0
+    r.HasCycle = false
+    r.DepthExceeded = false
+}
+
+func count_region_nodes(p: &ir.Program, reg_idx: u32, depth: u32, r: &mut Report) -> u32 {
+    if reg_idx == ir.NONE_IDX || (reg_idx as usize) >= p.RegionCount {
+        return 0u32
+    }
+    if depth > MAX_EXPLAIN_DEPTH {
+        r.DepthExceeded = true
+        return 0u32
+    }
+    let reg = p.Regions[reg_idx as usize]
+    let sum_slot = r.RegionCount
+    if sum_slot < 512 {
+        r.RegionCount = r.RegionCount + 1
+    }
+    var total = reg.NodeCount
+    for ci in 0u32..reg.ChildCount {
+        total = total + count_region_nodes(p, p.ChildRefs[(reg.ChildStart + ci) as usize], depth + 1, r)
+    }
+    if sum_slot < 512 {
+        var tms = 0i64
+        if reg.Controls.HasTimeout {
+            tms = reg.Controls.TimeoutNs / 1000000i64
+        }
+        r.Regions[sum_slot] = RegionSummary.{
+            RegIdx: reg_idx,
+            Depth: depth,
+            NodeCount: total,
+            DirectNodeCount: reg.NodeCount,
+            ChildCount: reg.ChildCount,
+            MaxBound: reg.MaxBound,
+            TimeoutMs: tms,
+            BudgetMicros: reg.Controls.BudgetMicros,
+            HasBudget: reg.Controls.HasBudget,
+        }
+    }
+    return total
+}
+
+func Explain(p: &ir.Program, r: &mut Report) -> bool {
+    Reset(r)
+    r.Pipeline = p.Metadata.Name
+    if r.Pipeline.Len == 0 && p.RootRegion != ir.NONE_IDX {
+        r.Pipeline = p.Regions[p.RootRegion as usize].Label
+        if r.Pipeline.Len == 0 {
+            r.Pipeline = p.Regions[p.RootRegion as usize].ID
+        }
+    }
+    r.SemanticHashLen = ir.SemanticHash(p, r.SemanticHash[0..64])
+    r.NodeCount = p.NodeCount
+    let _ = count_region_nodes(p, p.RootRegion, 0, r)
+    if r.DepthExceeded {
+        return false
+    }
+
+    // Topological wave leveling (Kahn's algorithm over all nodes & non-mention edges).
+    let n = p.NodeCount
+    var indeg: [1024]i32
+    var done: [1024]bool
+    var earliest_ms: [1024]i64
+    for i in 0usize..n {
+        indeg[i] = 0
+        done[i] = false
+        earliest_ms[i] = 0
+    }
+    for ei in 0usize..p.EdgeCount {
+        let e = p.Edges[ei]
+        if e.Kind == ir.EdgeKind.Mention {
+            continue
+        }
+        let fi = ir.FindNodeByID(p, ir.GetBytes(p, e.From.Node))
+        let ti = ir.FindNodeByID(p, ir.GetBytes(p, e.To.Node))
+        if fi != ir.NONE_IDX && ti != ir.NONE_IDX && fi != ti {
+            indeg[ti as usize] = indeg[ti as usize] + 1
+        }
+    }
+    var placed = 0usize
+    while placed < n && r.WaveCount < 256 {
+        let wi = r.WaveCount
+        var wc = 0usize
+        for i in 0usize..n {
+            if !done[i] && indeg[i] == 0 {
+                r.Waves[wi].Nodes[wc] = i as u32
+                wc = wc + 1
+            }
+        }
+        if wc == 0 {
+            r.HasCycle = true
+            return false
+        }
+        r.Waves[wi].NodeCount = wc
+        r.WaveCount = wi + 1
+        for k in 0usize..wc {
+            let u = r.Waves[wi].Nodes[k] as usize
+            done[u] = true
+            placed = placed + 1
+            var dur_ms = 0i64
+            if p.Nodes[u].Controls.HasTimeout {
+                dur_ms = p.Nodes[u].Controls.TimeoutNs / 1000000i64
+            }
+            let fin = earliest_ms[u] + dur_ms
+            if fin > r.CriticalPathMs {
+                r.CriticalPathMs = fin
+            }
+            let uid = p.Nodes[u].ID
+            for ei in 0usize..p.EdgeCount {
+                let e = p.Edges[ei]
+                if e.Kind == ir.EdgeKind.Mention {
+                    continue
+                }
+                if ir.StrEq(p, e.From.Node, uid) {
+                    let ti = ir.FindNodeByID(p, ir.GetBytes(p, e.To.Node))
+                    if ti != ir.NONE_IDX && (ti as usize) != u {
+                        indeg[ti as usize] = indeg[ti as usize] - 1
+                        if fin > earliest_ms[ti as usize] {
+                            earliest_ms[ti as usize] = fin
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cost summary.
+    if p.RootRegion != ir.NONE_IDX && p.Regions[p.RootRegion as usize].Controls.HasBudget {
+        r.CostKind = CostHardCeiling
+        r.MaxMicros = p.Regions[p.RootRegion as usize].Controls.BudgetMicros
+    } else if n > 0 {
+        var all_bounded = true
+        var sum = 0i64
+        for i in 0usize..n {
+            if p.Nodes[i].Controls.HasBudget {
+                sum = sum + p.Nodes[i].Controls.BudgetMicros
+            } else {
+                all_bounded = false
+            }
+        }
+        if all_bounded {
+            r.CostKind = CostDerivedUpper
+            r.MaxMicros = sum
+        } else {
+            r.CostKind = CostUnknown
+            r.MaxMicros = 0
+        }
+    }
+    return true
+}
+
+func append_b(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos + src.len > dst.len { return dst.len }
+    for i in 0usize..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func append_u64(mut dst: []mut u8, pos: usize, v_in: u64) -> usize {
+    var tmp: [24]u8
+    var n = 0usize
+    var v = v_in
+    if v == 0u64 {
+        tmp[0] = 48u8
+        n = 1
+    } else {
+        while v > 0u64 {
+            tmp[n] = 48u8 + ((v % 10u64) as u8)
+            v = v / 10u64
+            n = n + 1
+        }
+    }
+    var p = pos
+    while n > 0 && p < dst.len {
+        n = n - 1
+        dst[p] = tmp[n]
+        p = p + 1
+    }
+    return p
+}
+
+func RenderText(p: &ir.Program, r: &Report, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    pos = append_b(dst, pos, b"Pipeline: ")
+    pos = append_b(dst, pos, ir.GetBytes(p, r.Pipeline))
+    pos = append_b(dst, pos, b"\nSemantic Hash: ")
+    pos = append_b(dst, pos, r.SemanticHash[0..r.SemanticHashLen])
+    pos = append_b(dst, pos, b"\nNodes: ")
+    pos = append_u64(dst, pos, r.NodeCount as u64)
+    pos = append_b(dst, pos, b"\nWaves: ")
+    pos = append_u64(dst, pos, r.WaveCount as u64)
+    pos = append_b(dst, pos, b"\n")
+    for wi in 0usize..r.WaveCount {
+        pos = append_b(dst, pos, b"  Wave ")
+        pos = append_u64(dst, pos, wi as u64)
+        pos = append_b(dst, pos, b": ")
+        for k in 0usize..r.Waves[wi].NodeCount {
+            if k > 0 {
+                pos = append_b(dst, pos, b", ")
+            }
+            let ni = r.Waves[wi].Nodes[k] as usize
+            pos = append_b(dst, pos, ir.GetBytes(p, p.Nodes[ni].ID))
+        }
+        pos = append_b(dst, pos, b"\n")
+    }
+    pos = append_b(dst, pos, b"Cost: ")
+    pos = append_b(dst, pos, r.CostKind.as_bytes())
+    if r.MaxMicros > 0 {
+        pos = append_b(dst, pos, b" (")
+        var mbuf: [32]u8
+        let mn = units.FormatMoneyUSD(r.MaxMicros, mbuf[0..32])
+        pos = append_b(dst, pos, mbuf[0..mn])
+        pos = append_b(dst, pos, b")")
+    }
+    pos = append_b(dst, pos, b"\n")
+    return pos
+}
+
+func bytes_eq_ex(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func json_str_ex(obj: []u8, key: []u8) -> []u8 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return b"" }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func find_fixture_status(fixtures_json: []u8, node_id: []u8) -> []u8 {
+    if fixtures_json.len < 2 || fixtures_json[0] != 91u8 { return b"" }
+    var pos = json.SkipWs(fixtures_json, 1)
+    while pos < fixtures_json.len && fixtures_json[pos] != 93u8 {
+        if fixtures_json[pos] == 44u8 { pos = json.SkipWs(fixtures_json, pos + 1); continue }
+        let rv = json.ReadValue(fixtures_json, pos)
+        if rv.err != 0 { break }
+        let obj = fixtures_json[rv.val.start..rv.val.end]
+        let nid = json_str_ex(obj, b"node_id")
+        if bytes_eq_ex(nid, node_id) {
+            let st = json_str_ex(obj, b"status")
+            if st.len > 0 { return st }
+            return b"ok"
+        }
+        pos = json.SkipWs(fixtures_json, rv.val.end)
+    }
+    return b""
+}
+
+func CountFixtureMissing(p: &ir.Program, fixtures_json: []u8) -> usize {
+    var missing = 0usize
+    for i in 0usize..p.NodeCount {
+        let st = find_fixture_status(fixtures_json, ir.GetBytes(p, p.Nodes[i].ID))
+        if st.len == 0 { missing = missing + 1 }
+    }
+    return missing
+}
+
+func render_json_inner(p: &ir.Program, r: &Report, fixtures_json: []u8, with_fixtures: bool, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"pipeline")
+    json.StrVal(&mut w, dst, ir.GetBytes(p, r.Pipeline))
+    json.Key(&mut w, dst, b"semantic_hash")
+    json.StrVal(&mut w, dst, r.SemanticHash[0..r.SemanticHashLen])
+    json.Key(&mut w, dst, b"dialects")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..p.DialectCount {
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, ir.GetBytes(p, p.Dialects[i].Name))
+        json.Key(&mut w, dst, b"version")
+        json.StrVal(&mut w, dst, ir.GetBytes(p, p.Dialects[i].Version))
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"node_count")
+    json.U64Val(&mut w, dst, r.NodeCount as u64)
+    json.Key(&mut w, dst, b"waves")
+    json.ArrBegin(&mut w, dst)
+    for wi in 0usize..r.WaveCount {
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"index")
+        json.U64Val(&mut w, dst, wi as u64)
+        json.Key(&mut w, dst, b"nodes")
+        json.ArrBegin(&mut w, dst)
+        for k in 0usize..r.Waves[wi].NodeCount {
+            let ni = r.Waves[wi].Nodes[k] as usize
+            json.StrVal(&mut w, dst, ir.GetBytes(p, p.Nodes[ni].ID))
+        }
+        json.ArrEnd(&mut w, dst)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"regions")
+    json.ArrBegin(&mut w, dst)
+    for ri in 0usize..r.RegionCount {
+        let rs = r.Regions[ri]
+        let reg = p.Regions[rs.RegIdx as usize]
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"id")
+        json.StrVal(&mut w, dst, ir.GetBytes(p, reg.ID))
+        json.Key(&mut w, dst, b"kind")
+        json.StrVal(&mut w, dst, ir.RegionKindName(reg.Kind).as_bytes())
+        if reg.Label.Len > 0 {
+            json.Key(&mut w, dst, b"label")
+            json.StrVal(&mut w, dst, ir.GetBytes(p, reg.Label))
+        }
+        json.Key(&mut w, dst, b"depth")
+        json.U64Val(&mut w, dst, rs.Depth as u64)
+        json.Key(&mut w, dst, b"node_count")
+        json.U64Val(&mut w, dst, rs.NodeCount as u64)
+        json.Key(&mut w, dst, b"direct_node_count")
+        json.U64Val(&mut w, dst, rs.DirectNodeCount as u64)
+        json.Key(&mut w, dst, b"child_count")
+        json.U64Val(&mut w, dst, rs.ChildCount as u64)
+        if rs.MaxBound != 0 {
+            json.Key(&mut w, dst, b"max_bound")
+            json.I64Val(&mut w, dst, rs.MaxBound as i64)
+        }
+        if rs.TimeoutMs > 0 {
+            json.Key(&mut w, dst, b"timeout_ms")
+            json.I64Val(&mut w, dst, rs.TimeoutMs)
+        }
+        if rs.HasBudget {
+            var mbuf: [32]u8
+            let mn = units.FormatMoneyUSD(rs.BudgetMicros, mbuf[0..32])
+            json.Key(&mut w, dst, b"budget_usd")
+            json.StrVal(&mut w, dst, mbuf[0..mn])
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"resource_claims")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..p.ClaimCount {
+        json.StrVal(&mut w, dst, ir.GetBytes(p, p.Claims[i].Path))
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"effects")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..p.EffectCount {
+        json.StrVal(&mut w, dst, ir.GetBytes(p, p.Effects[i]))
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"cost")
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"kind")
+    json.StrVal(&mut w, dst, r.CostKind.as_bytes())
+    if r.CostKind == CostHardCeiling {
+        var mbuf: [32]u8
+        let mn = units.FormatMoneyUSD(r.MaxMicros, mbuf[0..32])
+        json.Key(&mut w, dst, b"hard_ceiling_usd")
+        json.StrVal(&mut w, dst, mbuf[0..mn])
+    } else if r.CostKind == CostDerivedUpper {
+        var mbuf: [32]u8
+        let mn = units.FormatMoneyUSD(r.MaxMicros, mbuf[0..32])
+        json.Key(&mut w, dst, b"derived_upper_usd")
+        json.StrVal(&mut w, dst, mbuf[0..mn])
+    }
+    json.Key(&mut w, dst, b"max_micros_usd")
+    json.I64Val(&mut w, dst, r.MaxMicros)
+    json.ObjEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"critical_path_ms")
+    json.I64Val(&mut w, dst, r.CriticalPathMs)
+    json.Key(&mut w, dst, b"effect_policies")
+    json.ObjBegin(&mut w, dst)
+    for i in 0usize..p.NodeCount {
+        let nd = p.Nodes[i]
+        let pol = compile.PolicyForNode(p, &nd)
+        json.Key(&mut w, dst, ir.GetBytes(p, nd.ID))
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"cache")
+        json.BoolVal(&mut w, dst, pol.Cache)
+        json.Key(&mut w, dst, b"retry")
+        json.BoolVal(&mut w, dst, pol.Retry)
+        json.Key(&mut w, dst, b"region_retry")
+        json.BoolVal(&mut w, dst, pol.RegionRetry)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ObjEnd(&mut w, dst)
+    if with_fixtures {
+        json.Key(&mut w, dst, b"fixture_preview")
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"steps")
+        json.ArrBegin(&mut w, dst)
+        var missing = 0u64
+        for i in 0usize..p.NodeCount {
+            let nid = ir.GetBytes(p, p.Nodes[i].ID)
+            var st = find_fixture_status(fixtures_json, nid)
+            if st.len == 0 {
+                st = b"missing"
+                missing = missing + 1u64
+            }
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"node_id")
+            json.StrVal(&mut w, dst, nid)
+            json.Key(&mut w, dst, b"status")
+            json.StrVal(&mut w, dst, st)
+            json.ObjEnd(&mut w, dst)
+        }
+        json.ArrEnd(&mut w, dst)
+        json.Key(&mut w, dst, b"missing")
+        json.U64Val(&mut w, dst, missing)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ObjEnd(&mut w, dst)
+    if w.overflow {
+        return 0
+    }
+    return w.pos
+}
+
+func RenderJSON(p: &ir.Program, r: &Report, mut dst: []mut u8) -> usize {
+    return render_json_inner(p, r, b"", false, dst)
+}
+
+func RenderFixturePreviewJSON(p: &ir.Program, r: &Report, fixtures_json: []u8, mut dst: []mut u8) -> usize {
+    return render_json_inner(p, r, fixtures_json, true, dst)
+}

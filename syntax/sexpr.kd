@@ -1,0 +1,266 @@
+// CST traversal, exact tree-sitter S-expression emission, unit report, and line index.
+pkg syntax
+
+import (
+    eusocia.units
+    std.json
+)
+
+const MAX_LINES: usize = 65536
+
+struct LineIndex {
+    Starts: [65536]u32,
+    Count: usize,
+}
+
+func BuildLineIndex(src: []u8, idx: &mut LineIndex) {
+    idx.Starts[0] = 0u32
+    var c = 1usize
+    for i in 0usize..src.len {
+        if src[i] == 10u8 && c < MAX_LINES {
+            idx.Starts[c] = (i + 1) as u32
+            c = c + 1
+        }
+    }
+    idx.Count = c
+}
+
+// ByteToLineCol returns 1-based line and column (stored in out_line/out_col).
+func ByteToLine(idx: &LineIndex, byte_off: u32) -> u32 {
+    var lo = 0usize
+    var hi = idx.Count
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.Starts[mid] <= byte_off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return (lo + 1) as u32
+}
+
+func ByteToCol(idx: &LineIndex, byte_off: u32) -> u32 {
+    let line = ByteToLine(idx, byte_off)
+    let start = idx.Starts[(line - 1) as usize]
+    if byte_off >= start {
+        return (byte_off - start) + 1u32
+    }
+    return 1u32
+}
+
+// GtsWalk matches gotreesitter's named visible CST DFS traversal.
+struct WalkFrame {
+    node: u32,
+    start: u32,
+    alias: u32,
+    closing: bool,
+}
+
+struct GtsWalk {
+    Name: str,
+    Start: u32,
+    End: u32,
+    NodeID: u32,
+    Closing: bool,
+    Failed: bool,
+    stack: [4096]WalkFrame,
+    depth: usize,
+}
+
+func GtsBegin(root: u32) -> GtsWalk {
+    var w = GtsWalk.{ Name: "", Start: 0, End: 0, NodeID: 0, Closing: false, Failed: false, depth: 0 }
+    if root != 0 {
+        w.stack[0] = WalkFrame.{ node: root, start: 0u32, alias: 0u32, closing: false }
+        w.depth = 1
+    }
+    return w
+}
+
+func GtsNext(blob: []u8, w: &mut GtsWalk) -> bool {
+    while w.depth > 0 {
+        w.depth = w.depth - 1
+        let f = w.stack[w.depth]
+        let nd = f.node
+        var eff_sym = GtsNodeSym(nd)
+        if f.alias != 0 {
+            eff_sym = f.alias
+        }
+        let is_extra = GtsNodeIsExtra(nd)
+        let is_vis = f.alias != 0 || GtsNodeIsVisible(nd)
+        let is_named = GtsSymIsNamed(blob, eff_sym)
+        if f.closing {
+            w.Name = GtsSymName(blob, eff_sym)
+            w.Start = f.start
+            w.End = f.start + GtsNodeSize(nd)
+            w.NodeID = nd
+            w.Closing = true
+            return true
+        }
+        let node_start = f.start + GtsNodePad(nd)
+        let kc = GtsNodeChildCount(nd)
+        let show = is_vis && is_named
+        if show {
+            if w.depth >= 4096 {
+                w.Failed = true
+                return false
+            }
+            w.stack[w.depth] = WalkFrame.{ node: nd, start: node_start, alias: f.alias, closing: true }
+            w.depth = w.depth + 1
+        }
+        if kc > 0u32 {
+            if w.depth + (kc as usize) > 4096 {
+                w.Failed = true
+                return false
+            }
+            let pid = GtsNodeProdID(nd)
+            var cur_off = f.start
+            var structural = 0u32
+            // Store children in reverse order so leftmost pops first.
+            let base = w.depth
+            for ci in 0u32..kc {
+                let ch = GtsNodeChild(nd, ci)
+                let ch_extra = GtsNodeIsExtra(ch)
+                var ch_alias = 0u32
+                if !ch_extra && GtsNodeSym(ch) != 0 {
+                    ch_alias = GtsAliasAt(blob, pid, structural)
+                }
+                let dst = base + ((kc - 1u32 - ci) as usize)
+                w.stack[dst] = WalkFrame.{ node: ch, start: cur_off, alias: ch_alias, closing: false }
+                cur_off = cur_off + GtsNodePad(ch) + GtsNodeSize(ch)
+                if !ch_extra {
+                    structural = structural + 1u32
+                }
+            }
+            w.depth = base + (kc as usize)
+        }
+        if show {
+            w.Name = GtsSymName(blob, eff_sym)
+            w.Start = node_start
+            w.End = node_start + GtsNodeSize(nd)
+            w.NodeID = nd
+            w.Closing = false
+            return true
+        }
+    }
+    return false
+}
+
+func append_b(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos + src.len > dst.len {
+        return 0
+    }
+    for i in 0usize..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+// GtsSExpr emits the exact tree-sitter S-expression for the parsed CST.
+func GtsSExpr(blob: []u8, root: u32, mut dst: []mut u8) -> usize {
+    var w = GtsBegin(root)
+    var pos = 0usize
+    var need_space: [1024]bool
+    var sp = 0usize
+    while GtsNext(blob, &mut w) {
+        if w.Closing {
+            if pos >= dst.len {
+                return 0
+            }
+            dst[pos] = 41u8 // ')'
+            pos = pos + 1
+            if sp > 0 {
+                sp = sp - 1
+            }
+            if sp > 0 {
+                need_space[sp - 1] = true
+            }
+        } else {
+            if sp > 0 {
+                if pos >= dst.len {
+                    return 0
+                }
+                dst[pos] = 32u8 // ' '
+                pos = pos + 1
+            }
+            if pos >= dst.len {
+                return 0
+            }
+            dst[pos] = 40u8 // '('
+            pos = pos + 1
+            pos = append_b(dst, pos, w.Name.as_bytes())
+            if pos == 0 {
+                return 0
+            }
+            if sp >= 1024 {
+                return 0
+            }
+            need_space[sp] = false
+            sp = sp + 1
+        }
+    }
+    if w.Failed {
+        return 0
+    }
+    return pos
+}
+
+struct Quantity {
+    unit: str,
+    value: i64,
+    valid: bool,
+}
+
+func decode_quantity(name: str, raw: str) -> Quantity {
+    if name == "money" {
+        let amount = units.ParseMicros(str.slice(raw, 1, raw.len), false, units.Syntax.Literal)
+        return Quantity.{ unit: "micro_usd", value: amount.Micros, valid: amount.Status == units.Status.OK }
+    }
+    if name == "duration" {
+        let duration = units.ParseDuration(raw)
+        return Quantity.{ unit: "ns", value: duration.Value, valid: duration.Status == units.UnitStatus.OK }
+    }
+    let size = units.ParseByteSize(raw)
+    return Quantity.{ unit: "bytes", value: size.Value, valid: size.Status == units.UnitStatus.OK }
+}
+
+// WriteUnits writes JSON array of exact duration/byte_size/money literals in source order.
+// Returns bytes written, 0 on capacity error, or negative byte offset -(start+1) on EUS1003.
+func WriteUnits(blob: []u8, root: u32, src: []u8, mut dst: []mut u8) -> i64 {
+    var walk = GtsBegin(root)
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    while GtsNext(blob, &mut walk) {
+        if walk.Closing {
+            continue
+        }
+        let name = walk.Name
+        if name != "money" && name != "duration" && name != "byte_size" {
+            continue
+        }
+        let start = walk.Start as usize
+        let end = walk.End as usize
+        if start >= end || end > src.len {
+            return 0
+        }
+        let value = decode_quantity(name, str.from_bytes(src[start..end]))
+        if !value.valid || (end < src.len && IsIdentByte(src[end])) {
+            return -((start as i64) + 1)
+        }
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"start")
+        json.U64Val(&mut w, dst, start as u64)
+        json.Key(&mut w, dst, b"end")
+        json.U64Val(&mut w, dst, end as u64)
+        json.Key(&mut w, dst, b"unit")
+        json.StrVal(&mut w, dst, value.unit.bytes())
+        json.Key(&mut w, dst, b"value")
+        json.I64Val(&mut w, dst, value.value)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    if walk.Failed || w.overflow {
+        return 0
+    }
+    return w.pos as i64
+}

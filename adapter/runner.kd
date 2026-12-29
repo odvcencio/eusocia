@@ -1,0 +1,192 @@
+// Out-of-process stdio NDJSON adapter runner (eusocia.adapter/v1).
+pkg adapter
+
+import (
+    std.json
+    std.text
+)
+
+var g_adp_req: [65536]u8
+var g_adp_out: [65536]u8
+
+func adp_copy(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func append_req_line(mut dst: []mut u8, op: []u8, id_str: []u8, node_id: []u8, kind_name: []u8, idemp_key: []u8, cfg_json: []u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"protocol")
+    json.StrVal(&mut w, dst, b"eusocia.adapter/v1")
+    json.Key(&mut w, dst, b"op")
+    json.StrVal(&mut w, dst, op)
+    json.Key(&mut w, dst, b"id")
+    json.StrVal(&mut w, dst, id_str)
+    json.Key(&mut w, dst, b"node_id")
+    json.StrVal(&mut w, dst, node_id)
+    json.Key(&mut w, dst, b"kind")
+    json.StrVal(&mut w, dst, kind_name)
+    if idemp_key.len > 0 {
+        json.Key(&mut w, dst, b"idempotency_key")
+        json.StrVal(&mut w, dst, idemp_key)
+    }
+    json.Key(&mut w, dst, b"config")
+    if cfg_json.len >= 2 && cfg_json[0] == 123u8 {
+        // json.Key leaves trailing ':' ready for a raw object value.
+        w.pos = w.pos + adp_copy(dst[w.pos..dst.len], cfg_json)
+    } else {
+        json.ObjBegin(&mut w, dst)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ObjEnd(&mut w, dst)
+    if w.pos < dst.len {
+        dst[w.pos] = 10u8
+        w.pos = w.pos + 1
+    }
+    return w.pos
+}
+
+func json_raw_unescape_append(mut dst: []mut u8, raw: []u8) -> usize {
+    var p = 0usize
+    var i = 0usize
+    while i < raw.len && p < dst.len {
+        if raw[i] == 92u8 && i + 1 < raw.len {
+            let nxt = raw[i + 1]
+            if nxt == 110u8 { dst[p] = 10u8 }
+            else if nxt == 114u8 { dst[p] = 13u8 }
+            else if nxt == 116u8 { dst[p] = 9u8 }
+            else { dst[p] = nxt }
+            p = p + 1
+            i = i + 2
+        } else {
+            dst[p] = raw[i]
+            p = p + 1
+            i = i + 1
+        }
+    }
+    return p
+}
+
+var g_adp_seq: u64 = 0u64
+
+// InvokeStdio verifies the pinned adapter binary SHA-256, sends prepare+invoke NDJSON
+// lines over stdin with a scrubbed environment, and parses streamed stdout/cost results.
+func InvokeStdio(
+    l: &Lockfile,
+    idx: usize,
+    node_id: []u8,
+    kind_name: []u8,
+    idemp_key: []u8,
+    cfg_json: []u8,
+    work_dir: str,
+    mut stdout_dst: []mut u8,
+    mut out_len: &mut usize,
+    mut cost_micros: &mut i64,
+) -> i32 uses /fs:rw, /proc:exec {
+    *out_len = 0
+    *cost_micros = 0
+    if idx >= l.Count {
+        let msg = b"EUS3102: adapter index out of range"
+        *out_len = adp_copy(stdout_dst, msg)
+        return 32
+    }
+    if !VerifyEntryForRun(l, idx) {
+        let msg = b"EUS3101: adapter binary sha256 mismatch"
+        *out_len = adp_copy(stdout_dst, msg)
+        return 31
+    }
+
+    var rpos = append_req_line(g_adp_req[0..g_adp_req.len], b"prepare", b"1", node_id, kind_name, idemp_key, cfg_json)
+    rpos = rpos + append_req_line(g_adp_req[rpos..g_adp_req.len], b"invoke", b"2", node_id, kind_name, idemp_key, cfg_json)
+
+    let cmd = str.from_bytes(GetBytes(l, l.Entries[idx].Command))
+    var wd = work_dir
+    if wd.len == 0 { wd = "." }
+
+    // TODO(v0.4-phase2): revert to direct proc.run pipe once kuda 0.18+'s io.read_stdin([]mut u8)
+    // is fixed (currently expects &mut system.Region, causing seekable fd 0 to be needed for pure-Kuda adapters).
+    g_adp_seq = g_adp_seq + 1u64
+    var req_path_b: [128]u8
+    var pid_b: [32]u8
+    var seq_b: [32]u8
+    let pid_s = text.FormatU64(os.pid() as u64, pid_b[0..32]) ?? b"0"
+    let seq_s = text.FormatU64(g_adp_seq, seq_b[0..32]) ?? b"0"
+    var rp = adp_copy(req_path_b[0..128], b"/tmp/eusocia-adp-")
+    rp = rp + adp_copy(req_path_b[rp..128], pid_s)
+    req_path_b[rp] = 45u8; rp = rp + 1
+    rp = rp + adp_copy(req_path_b[rp..128], seq_s)
+    rp = rp + adp_copy(req_path_b[rp..128], b".ndjson")
+    let req_path = str.from_bytes(req_path_b[0..rp])
+    let _ = fs.write_file(req_path, g_adp_req[0..rpos])
+
+    var wrap: [10]str
+    wrap[0] = "-i"
+    wrap[1] = "-C"
+    wrap[2] = wd
+    wrap[3] = "PATH=/usr/local/bin:/usr/bin:/bin"
+    wrap[4] = "/bin/sh"
+    wrap[5] = "-c"
+    wrap[6] = "exec \"$1\" < \"$2\""
+    wrap[7] = "_"
+    wrap[8] = cmd
+    wrap[9] = req_path
+
+    var got_n = 0usize
+    let rc = proc.run("/usr/bin/env", wrap[0..10], b"", g_adp_out[0..g_adp_out.len], &mut got_n, 60000) ?? -1i32
+    fs.unlink(req_path)
+
+    var op = 0usize
+    var total_cost = 0i64
+    var failed = rc != 0
+    var pos = 0usize
+    while pos < got_n {
+        var end = pos
+        while end < got_n && g_adp_out[end] != 10u8 {
+            end = end + 1
+        }
+        let line = g_adp_out[pos..end]
+        if line.len > 0 && line[0] == 123u8 {
+            let cf = json.Field(line, b"cost_micros_usd")
+            if cf.err == 0 {
+                let cv = text.ParseInt(line[cf.val.start..cf.val.end]) ?? 0i64
+                if cv > 0 { total_cost = total_cost + cv }
+            }
+            let okf = json.Field(line, b"ok")
+            if okf.err == 0 && bytes_eq_exact(line[okf.val.start..okf.val.end], b"false") {
+                failed = true
+            }
+            let sf = json.Field(line, b"stdout")
+            if sf.err == 0 {
+                var raw = line[sf.val.start..sf.val.end]
+                if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                    raw = raw[1..raw.len - 1]
+                }
+                op = op + json_raw_unescape_append(stdout_dst[op..stdout_dst.len], raw)
+            } else {
+                let mf = json.Field(line, b"message")
+                if mf.err == 0 {
+                    var raw = line[mf.val.start..mf.val.end]
+                    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                        raw = raw[1..raw.len - 1]
+                    }
+                    op = op + json_raw_unescape_append(stdout_dst[op..stdout_dst.len], raw)
+                }
+            }
+        } else if line.len > 0 {
+            op = op + adp_copy(stdout_dst[op..stdout_dst.len], line)
+            if op < stdout_dst.len { stdout_dst[op] = 10u8; op = op + 1 }
+        }
+        pos = end + 1
+    }
+
+    *out_len = op
+    *cost_micros = total_cost
+    if failed {
+        if rc != 0 { return rc }
+        return 1
+    }
+    return 0
+}

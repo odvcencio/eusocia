@@ -1,0 +1,11 @@
+{
+  "key": "PAY-142",
+  "fields": {
+    "summary": "Split a bill by weights",
+    "labels": [
+      "bot"
+    ],
+    "components": [],
+    "description": "Some tables split the bill unevenly: one guest pays for two.\n\nAdd SplitWeighted(total int, weights []int) ([]int, error) next to Split.\n\n- Parts are proportional to the weights and add up to total.\n- Leftover cents follow the same rule as Split.\n- A weight of zero is allowed and gets nothing, not even a leftover cent.\n- All weights zero, no weights, or a negative weight is an error."
+  }
+}

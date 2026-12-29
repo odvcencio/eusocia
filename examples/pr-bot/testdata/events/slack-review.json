@@ -1,0 +1,11 @@
+{
+  "type": "event_callback",
+  "event_id": "Ev0PAY1",
+  "event": {
+    "type": "app_mention",
+    "user": "U0SAM",
+    "text": "<@U0PAYBOT> review <https://github.com/acme/ledger/pull/57>",
+    "channel": "C0PAYMENTS",
+    "ts": "1797980400.000100"
+  }
+}

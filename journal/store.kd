@@ -1,0 +1,620 @@
+// Durable run journal store (.eusocia/runs/<run-id>/{journal.jsonl,state.json,claim.json}).
+pkg journal
+
+import (
+    std.json
+    std.time
+)
+
+const (
+    MAX_RUN_STATE_NODES: usize = 512
+    MAX_JOURNAL_BUF: usize = 2097152
+    STR_BUF_MAX: usize = 262144
+)
+
+struct NodeState {
+    ID: [128]u8,
+    IDLen: usize,
+    Status: [32]u8,
+    StatusLen: usize,
+    Stdout: [4096]u8,
+    StdoutLen: usize,
+    Stderr: [1024]u8,
+    StderrLen: usize,
+    ExitCode: i32,
+    CostMicros: i64,
+    Attempts: u32,
+    Started: bool,
+    Done: bool,
+    WaitKind: [32]u8,
+    WaitKindLen: usize,
+    WaitMsg: [256]u8,
+    WaitMsgLen: usize,
+    WaitSignal: [64]u8,
+    WaitSignalLen: usize,
+    Approved: bool,
+    HasDecision: bool,
+}
+
+struct RunState {
+    RunID: [64]u8,
+    RunIDLen: usize,
+    PipelineID: [128]u8,
+    PipelineIDLen: usize,
+    SourcePath: [256]u8,
+    SourcePathLen: usize,
+    PlanHash: [64]u8,
+    PlanHashLen: usize,
+    Status: [32]u8,
+    StatusLen: usize,
+    Seq: u64,
+    Revision: u64,
+    TotalCostMicros: i64,
+    WaitingNode: [128]u8,
+    WaitingNodeLen: usize,
+    WaitKind: [32]u8,
+    WaitKindLen: usize,
+    WaitSignal: [64]u8,
+    WaitSignalLen: usize,
+    WaitMessage: [256]u8,
+    WaitMessageLen: usize,
+    PauseRequested: bool,
+    CancelRequested: bool,
+    ResumeCount: u32,
+    Nodes: [128]NodeState,
+    NodeCount: usize,
+    Signals: [64][64]u8,
+    SignalLens: [64]usize,
+    SignalPayloads: [64][256]u8,
+    SignalPayloadLens: [64]usize,
+    SignalCount: usize,
+}
+
+func copy_fixed(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func InitState(s: &mut RunState, run_id: []u8, pipeline: []u8, src_path: []u8, plan_hash: []u8) {
+    s.RunIDLen = copy_fixed(s.RunID[0..64], run_id)
+    s.PipelineIDLen = copy_fixed(s.PipelineID[0..128], pipeline)
+    s.SourcePathLen = copy_fixed(s.SourcePath[0..256], src_path)
+    s.PlanHashLen = copy_fixed(s.PlanHash[0..64], plan_hash)
+    s.StatusLen = copy_fixed(s.Status[0..32], b"running")
+    s.Seq = 0u64
+    s.Revision = 0u64
+    s.TotalCostMicros = 0i64
+    s.WaitingNodeLen = 0
+    s.WaitKindLen = 0
+    s.WaitSignalLen = 0
+    s.WaitMessageLen = 0
+    s.PauseRequested = false
+    s.CancelRequested = false
+    s.ResumeCount = 0u32
+    s.NodeCount = 0
+    s.SignalCount = 0
+}
+
+func FindOrAddNode(s: &mut RunState, node_id: []u8) -> usize {
+    for i in 0usize..s.NodeCount {
+        if bytes_eq(s.Nodes[i].ID[0..s.Nodes[i].IDLen], node_id) {
+            return i
+        }
+    }
+    if s.NodeCount >= 128 {
+        return 127
+    }
+    let idx = s.NodeCount
+    s.Nodes[idx].IDLen = copy_fixed(s.Nodes[idx].ID[0..128], node_id)
+    s.Nodes[idx].StatusLen = 0
+    s.Nodes[idx].StdoutLen = 0
+    s.Nodes[idx].StderrLen = 0
+    s.Nodes[idx].ExitCode = 0
+    s.Nodes[idx].CostMicros = 0
+    s.Nodes[idx].Attempts = 0
+    s.Nodes[idx].Started = false
+    s.Nodes[idx].Done = false
+    s.Nodes[idx].WaitKindLen = 0
+    s.Nodes[idx].WaitMsgLen = 0
+    s.Nodes[idx].WaitSignalLen = 0
+    s.Nodes[idx].Approved = false
+    s.Nodes[idx].HasDecision = false
+    s.NodeCount = idx + 1
+    return idx
+}
+
+func NewRunID(mut out: []mut u8) -> usize uses /clock:ro {
+    let r1 = clock.mono_ns() ^ (clock.wall_ns() * 0x9e3779b97f4a7c15u64) ^ ((os.pid() as u64) << 16)
+    let now_s = clock.wall_ns() / 1000000000u64
+    let hex = b"0123456789abcdef"
+    var pos = 0usize
+    let prefix = b"run-"
+    pos = copy_fixed(out, prefix)
+    var v = now_s
+    var sh: i32 = 28
+    while sh >= 0 && pos < out.len {
+        out[pos] = hex[((v >> (sh as u64)) & 15u64) as usize]
+        pos = pos + 1
+        sh = sh - 4
+    }
+    if pos < out.len { out[pos] = 45u8; pos = pos + 1 }
+    var rv = r1
+    sh = 28
+    while sh >= 0 && pos < out.len {
+        out[pos] = hex[((rv >> (sh as u64)) & 15u64) as usize]
+        pos = pos + 1
+        sh = sh - 4
+    }
+    return pos
+}
+
+func NowRFC3339(mut out: []mut u8) -> usize uses /clock:ro {
+    let ns = clock.wall_ns() as i64
+    let sec = ns / 1000000000i64
+    let rem = ns % 1000000000i64
+    let inst = time.UnixUTC(sec, rem) ?? time.Instant.{ seconds: sec, nanos: 0 }
+    return time.FormatRFC3339(inst, out)
+}
+
+func join_path(a: str, b: str, mut out: []mut u8) -> str {
+    var pos = copy_fixed(out, a.as_bytes())
+    if pos > 0 && out[pos - 1] != 47u8 && pos < out.len {
+        out[pos] = 47u8
+        pos = pos + 1
+    }
+    let n = copy_fixed(out[pos..out.len], b.as_bytes())
+    return str.from_bytes(out[0..pos + n])
+}
+
+func EnsureRunDir(runs_dir: str, run_id: str, mut dir_out: []mut u8) -> str uses /fs:rw {
+    var tmp: [512]u8
+    let _ = fs.mkdir_all(runs_dir)
+    let dir = join_path(runs_dir, run_id, dir_out)
+    let _ = fs.mkdir_all(dir)
+    let _ = tmp
+    return dir
+}
+
+func AppendEventLine(runs_dir: str, run_id: str, line: []u8) -> bool uses /fs:rw {
+    var dbuf: [512]u8
+    let dir = EnsureRunDir(runs_dir, run_id, dbuf[0..512])
+    var pbuf: [600]u8
+    let jpath = join_path(dir, "journal.jsonl", pbuf[0..600])
+    let fd = fs.open_append(jpath) ?? -1i32
+    if fd < 0 {
+        return false
+    }
+    let _ = fs.append(fd, line) ?? 0usize
+    let _ = fs.append(fd, b"\n") ?? 0usize
+    let _ = fs.fsync(fd)
+    fs.close(fd)
+    return true
+}
+
+func WriteStateJSON(s: &RunState, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"run_id")
+    json.StrVal(&mut w, dst, s.RunID[0..s.RunIDLen])
+    json.Key(&mut w, dst, b"pipeline_id")
+    json.StrVal(&mut w, dst, s.PipelineID[0..s.PipelineIDLen])
+    json.Key(&mut w, dst, b"source_path")
+    json.StrVal(&mut w, dst, s.SourcePath[0..s.SourcePathLen])
+    json.Key(&mut w, dst, b"semantic_plan_hash")
+    json.StrVal(&mut w, dst, s.PlanHash[0..s.PlanHashLen])
+    json.Key(&mut w, dst, b"status")
+    json.StrVal(&mut w, dst, s.Status[0..s.StatusLen])
+    json.Key(&mut w, dst, b"seq")
+    json.U64Val(&mut w, dst, s.Seq)
+    json.Key(&mut w, dst, b"revision")
+    json.U64Val(&mut w, dst, s.Revision)
+    json.Key(&mut w, dst, b"total_cost_micros")
+    json.I64Val(&mut w, dst, s.TotalCostMicros)
+    json.Key(&mut w, dst, b"resume_count")
+    json.U64Val(&mut w, dst, s.ResumeCount as u64)
+    if s.WaitingNodeLen > 0 {
+        json.Key(&mut w, dst, b"waiting_node_id")
+        json.StrVal(&mut w, dst, s.WaitingNode[0..s.WaitingNodeLen])
+        json.Key(&mut w, dst, b"wait_kind")
+        json.StrVal(&mut w, dst, s.WaitKind[0..s.WaitKindLen])
+        if s.WaitSignalLen > 0 {
+            json.Key(&mut w, dst, b"wait_signal")
+            json.StrVal(&mut w, dst, s.WaitSignal[0..s.WaitSignalLen])
+        }
+        if s.WaitMessageLen > 0 {
+            json.Key(&mut w, dst, b"wait_message")
+            json.StrVal(&mut w, dst, s.WaitMessage[0..s.WaitMessageLen])
+        }
+    }
+    json.Key(&mut w, dst, b"pause_requested")
+    json.BoolVal(&mut w, dst, s.PauseRequested)
+    json.Key(&mut w, dst, b"cancel_requested")
+    json.BoolVal(&mut w, dst, s.CancelRequested)
+    json.Key(&mut w, dst, b"completed")
+    json.ObjBegin(&mut w, dst)
+    for i in 0usize..s.NodeCount {
+        let nd = s.Nodes[i]
+        if nd.Done {
+            json.Key(&mut w, dst, nd.ID[0..nd.IDLen])
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"node_id")
+            json.StrVal(&mut w, dst, nd.ID[0..nd.IDLen])
+            json.Key(&mut w, dst, b"status")
+            json.StrVal(&mut w, dst, nd.Status[0..nd.StatusLen])
+            json.Key(&mut w, dst, b"exit_code")
+            json.I64Val(&mut w, dst, nd.ExitCode as i64)
+            json.Key(&mut w, dst, b"cost_micros")
+            json.I64Val(&mut w, dst, nd.CostMicros)
+            json.Key(&mut w, dst, b"stdout")
+            json.StrVal(&mut w, dst, nd.Stdout[0..nd.StdoutLen])
+            json.Key(&mut w, dst, b"stderr")
+            json.StrVal(&mut w, dst, nd.Stderr[0..nd.StderrLen])
+            json.ObjEnd(&mut w, dst)
+        }
+    }
+    json.ObjEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"approvals")
+    json.ObjBegin(&mut w, dst)
+    for i in 0usize..s.NodeCount {
+        let nd = s.Nodes[i]
+        if nd.HasDecision {
+            json.Key(&mut w, dst, nd.ID[0..nd.IDLen])
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"approved")
+            json.BoolVal(&mut w, dst, nd.Approved)
+            json.ObjEnd(&mut w, dst)
+        }
+    }
+    json.ObjEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"signals")
+    json.ObjBegin(&mut w, dst)
+    for i in 0usize..s.SignalCount {
+        json.Key(&mut w, dst, s.Signals[i][0..s.SignalLens[i]])
+        json.StrVal(&mut w, dst, s.SignalPayloads[i][0..s.SignalPayloadLens[i]])
+    }
+    json.ObjEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+var g_state_buf: [524288]u8
+
+func SaveStateAtomic(runs_dir: str, s: &RunState) -> bool uses /fs:rw {
+    var dbuf: [512]u8
+    let run_id = str.from_bytes(s.RunID[0..s.RunIDLen])
+    let dir = EnsureRunDir(runs_dir, run_id, dbuf[0..512])
+    let n = WriteStateJSON(s, g_state_buf[0..g_state_buf.len])
+    if n == 0 { return false }
+    var tbuf: [600]u8
+    var fbuf: [600]u8
+    let tmp_path = join_path(dir, "state.json.tmp", tbuf[0..600])
+    let final_path = join_path(dir, "state.json", fbuf[0..600])
+    let _ = fs.write_file(tmp_path, g_state_buf[0..n]) ?? 0usize
+    let _ = fs.rename(tmp_path, final_path)
+    return true
+}
+
+func json_field_str(data: []u8, key: []u8) -> []u8 {
+    let sp = json.Field(data, key)
+    if sp.err != 0 { return b"" }
+    let v = sp.val
+    if v.end <= v.start || v.end > data.len { return b"" }
+    let raw = data[v.start..v.end]
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func LoadState(runs_dir: str, run_id: str, s: &mut RunState) -> bool uses /fs:ro {
+    var dbuf: [512]u8
+    let dir = join_path(runs_dir, run_id, dbuf[0..512])
+    var pbuf: [600]u8
+    let path = join_path(dir, "state.json", pbuf[0..600])
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return false }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz == 0u64 || sz > (g_state_buf.len as u64) {
+        fs.close(fd)
+        return false
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, g_state_buf[off..n]) ?? 0usize
+        if got == 0 { break }
+        off = off + got
+    }
+    fs.close(fd)
+    let data = g_state_buf[0..off]
+    InitState(s, json_field_str(data, b"run_id"), json_field_str(data, b"pipeline_id"), json_field_str(data, b"source_path"), json_field_str(data, b"semantic_plan_hash"))
+    let st = json_field_str(data, b"status")
+    if st.len > 0 { s.StatusLen = copy_fixed(s.Status[0..32], st) }
+    let wn = json_field_str(data, b"waiting_node_id")
+    if wn.len > 0 { s.WaitingNodeLen = copy_fixed(s.WaitingNode[0..128], wn) }
+    let wk = json_field_str(data, b"wait_kind")
+    if wk.len > 0 { s.WaitKindLen = copy_fixed(s.WaitKind[0..32], wk) }
+    let ws = json_field_str(data, b"wait_signal")
+    if ws.len > 0 { s.WaitSignalLen = copy_fixed(s.WaitSignal[0..64], ws) }
+    let wm = json_field_str(data, b"wait_message")
+    if wm.len > 0 { s.WaitMessageLen = copy_fixed(s.WaitMessage[0..256], wm) }
+    let sq = json.Field(data, b"seq")
+    if sq.err == 0 {
+        let v = json.ScanI64(data, sq.val.start)
+        if v.is_some() { s.Seq = v.unwrap_or(json.JsonI64.{ val: 0, end: 0 }).val as u64 }
+    }
+    let rv = json.Field(data, b"revision")
+    if rv.err == 0 {
+        let v = json.ScanI64(data, rv.val.start)
+        if v.is_some() { s.Revision = v.unwrap_or(json.JsonI64.{ val: 0, end: 0 }).val as u64 }
+    }
+    let cc = json.Field(data, b"total_cost_micros")
+    if cc.err == 0 {
+        let v = json.ScanI64(data, cc.val.start)
+        if v.is_some() { s.TotalCostMicros = v.unwrap_or(json.JsonI64.{ val: 0, end: 0 }).val }
+    }
+    let pr = json.Field(data, b"pause_requested")
+    if pr.err == 0 {
+        let v = json.ScanBool(data, pr.val.start)
+        if v.is_some() { s.PauseRequested = v.unwrap_or(json.JsonBool.{ val: false, end: 0 }).val }
+    }
+    let cr = json.Field(data, b"cancel_requested")
+    if cr.err == 0 {
+        let v = json.ScanBool(data, cr.val.start)
+        if v.is_some() { s.CancelRequested = v.unwrap_or(json.JsonBool.{ val: false, end: 0 }).val }
+    }
+    // Load completed nodes map entries (each key is node ID).
+    let comp = json.Field(data, b"completed")
+    if comp.err == 0 && comp.val.end > comp.val.start && data[comp.val.start] == 123u8 {
+        var pos = json.SkipWs(data, comp.val.start + 1)
+        while pos < comp.val.end && data[pos] != 125u8 {
+            if data[pos] == 44u8 { pos = json.SkipWs(data, pos + 1); continue }
+            let ks = json.ScanString(data, pos)
+            if ks.is_none() { break }
+            let kspan = ks.unwrap_or(json.JsonSpan.{ start: 0, end: 0 })
+            let kbytes = data[kspan.start + 1..kspan.end - 1]
+            pos = json.SkipWs(data, kspan.end)
+            if pos >= comp.val.end || data[pos] != 58u8 { break }
+            pos = json.SkipWs(data, pos + 1)
+            let vspan = json.ReadValue(data, pos)
+            if vspan.err != 0 { break }
+            let obj = data[vspan.val.start..vspan.val.end]
+            let ni = FindOrAddNode(s, kbytes)
+            s.Nodes[ni].Done = true
+            let nst = json_field_str(obj, b"status")
+            s.Nodes[ni].StatusLen = copy_fixed(s.Nodes[ni].Status[0..32], nst)
+            let outb = json_field_str(obj, b"stdout")
+            s.Nodes[ni].StdoutLen = copy_fixed(s.Nodes[ni].Stdout[0..4096], outb)
+            pos = json.SkipWs(data, vspan.val.end)
+        }
+    }
+    // Load approvals.
+    let app = json.Field(data, b"approvals")
+    if app.err == 0 && app.val.end > app.val.start && data[app.val.start] == 123u8 {
+        var pos = json.SkipWs(data, app.val.start + 1)
+        while pos < app.val.end && data[pos] != 125u8 {
+            if data[pos] == 44u8 { pos = json.SkipWs(data, pos + 1); continue }
+            let ks = json.ScanString(data, pos)
+            if ks.is_none() { break }
+            let kspan = ks.unwrap_or(json.JsonSpan.{ start: 0, end: 0 })
+            let kbytes = data[kspan.start + 1..kspan.end - 1]
+            pos = json.SkipWs(data, kspan.end)
+            if pos >= app.val.end || data[pos] != 58u8 { break }
+            pos = json.SkipWs(data, pos + 1)
+            let vspan = json.ReadValue(data, pos)
+            if vspan.err != 0 { break }
+            let obj = data[vspan.val.start..vspan.val.end]
+            let ni = FindOrAddNode(s, kbytes)
+            let af = json.Field(obj, b"approved")
+            if af.err == 0 {
+                let bv = json.ScanBool(obj, af.val.start)
+                if bv.is_some() {
+                    s.Nodes[ni].HasDecision = true
+                    s.Nodes[ni].Approved = bv.unwrap_or(json.JsonBool.{ val: false, end: 0 }).val
+                }
+            }
+            pos = json.SkipWs(data, vspan.val.end)
+        }
+    }
+    // Load signals.
+    let sig = json.Field(data, b"signals")
+    if sig.err == 0 && sig.val.end > sig.val.start && data[sig.val.start] == 123u8 {
+        var pos = json.SkipWs(data, sig.val.start + 1)
+        while pos < sig.val.end && data[pos] != 125u8 && s.SignalCount < 64 {
+            if data[pos] == 44u8 { pos = json.SkipWs(data, pos + 1); continue }
+            let ks = json.ScanString(data, pos)
+            if ks.is_none() { break }
+            let kspan = ks.unwrap_or(json.JsonSpan.{ start: 0, end: 0 })
+            let kbytes = data[kspan.start + 1..kspan.end - 1]
+            pos = json.SkipWs(data, kspan.end)
+            if pos >= sig.val.end || data[pos] != 58u8 { break }
+            pos = json.SkipWs(data, pos + 1)
+            let vs = json.ScanString(data, pos)
+            if vs.is_none() { break }
+            let vspan = vs.unwrap_or(json.JsonSpan.{ start: 0, end: 0 })
+            let si = s.SignalCount
+            s.SignalLens[si] = copy_fixed(s.Signals[si][0..64], kbytes)
+            s.SignalPayloadLens[si] = copy_fixed(s.SignalPayloads[si][0..256], data[vspan.start + 1..vspan.end - 1])
+            s.SignalCount = si + 1
+            pos = json.SkipWs(data, vspan.end)
+        }
+    }
+    // Replay journal.jsonl to detect interrupted nodes (node_started without node_completed).
+    var jbuf: [600]u8
+    let jpath = join_path(dir, "journal.jsonl", jbuf[0..600])
+    let jfd = fs.open_ro(jpath) ?? -1i32
+    if jfd >= 0 {
+        let jsz = fs.fsize(jfd) ?? 0u64
+        if jsz > 0u64 && jsz <= (g_state_buf.len as u64) {
+            let jn = jsz as usize
+            var joff = 0usize
+            while joff < jn {
+                let jgot = fs.pread(jfd, joff as u64, g_state_buf[joff..jn]) ?? 0usize
+                if jgot == 0 { break }
+                joff = joff + jgot
+            }
+            var lpos = 0usize
+            while lpos < joff {
+                var lend = lpos
+                while lend < joff && g_state_buf[lend] != 10u8 { lend = lend + 1 }
+                let line = g_state_buf[lpos..lend]
+                if line.len > 2 && line[0] == 123u8 {
+                    let evk = json_field_str(line, b"kind")
+                    let evn = json_field_str(line, b"node_id")
+                    if evn.len > 0 {
+                        if bytes_eq(evk, b"node_started") {
+                            let ni = FindOrAddNode(s, evn)
+                            s.Nodes[ni].Started = true
+                        } else if bytes_eq(evk, b"node_completed") {
+                            let ni = FindOrAddNode(s, evn)
+                            s.Nodes[ni].Started = false
+                        }
+                    }
+                }
+                lpos = lend + 1
+            }
+        }
+        fs.close(jfd)
+    }
+    return true
+}
+
+func RecordEvent(runs_dir: str, s: &mut RunState, kind: str, node_id: []u8, status: []u8, msg: []u8) -> bool uses /fs:rw, /clock:ro {
+    if node_id.len > 0 {
+        if kind == "node_started" {
+            let ni = FindOrAddNode(s, node_id)
+            s.Nodes[ni].Started = true
+        } else if kind == "node_completed" {
+            let ni = FindOrAddNode(s, node_id)
+            s.Nodes[ni].Started = false
+        }
+    }
+    s.Seq = s.Seq + 1u64
+    s.Revision = s.Revision + 1u64
+    var tbuf: [64]u8
+    let tn = NowRFC3339(tbuf[0..64])
+    var buf: [2048]u8
+    var w = json.JsonInit(buf.len)
+    json.ObjBegin(&mut w, buf[0..2048])
+    json.Key(&mut w, buf[0..2048], b"seq")
+    json.U64Val(&mut w, buf[0..2048], s.Seq)
+    json.Key(&mut w, buf[0..2048], b"kind")
+    json.StrVal(&mut w, buf[0..2048], kind.as_bytes())
+    json.Key(&mut w, buf[0..2048], b"at")
+    json.StrVal(&mut w, buf[0..2048], tbuf[0..tn])
+    json.Key(&mut w, buf[0..2048], b"run_id")
+    json.StrVal(&mut w, buf[0..2048], s.RunID[0..s.RunIDLen])
+    if node_id.len > 0 {
+        json.Key(&mut w, buf[0..2048], b"node_id")
+        json.StrVal(&mut w, buf[0..2048], node_id)
+    }
+    if status.len > 0 {
+        json.Key(&mut w, buf[0..2048], b"status")
+        json.StrVal(&mut w, buf[0..2048], status)
+    }
+    if msg.len > 0 {
+        json.Key(&mut w, buf[0..2048], b"reason")
+        json.StrVal(&mut w, buf[0..2048], msg)
+    }
+    json.ObjEnd(&mut w, buf[0..2048])
+    let run_id = str.from_bytes(s.RunID[0..s.RunIDLen])
+    let _ = AppendEventLine(runs_dir, run_id, buf[0..w.pos])
+    return SaveStateAtomic(runs_dir, s)
+}
+
+// AcquireClaim creates a claim.json lockfile with the current PID.
+func AcquireClaim(runs_dir: str, run_id: str) -> bool uses /fs:rw {
+    var dbuf: [512]u8
+    let dir = EnsureRunDir(runs_dir, run_id, dbuf[0..512])
+    var pbuf: [600]u8
+    let cpath = join_path(dir, "claim.json", pbuf[0..600])
+    var body: [128]u8
+    var w = json.JsonInit(128)
+    json.ObjBegin(&mut w, body[0..128])
+    json.Key(&mut w, body[0..128], b"pid")
+    json.U64Val(&mut w, body[0..128], os.pid() as u64)
+    json.ObjEnd(&mut w, body[0..128])
+    if fs.exists(cpath) {
+        // Check if stale claim exists on Linux via /proc/<pid>.
+        let fd = fs.open_ro(cpath) ?? -1i32
+        if fd >= 0 {
+            var rbuf: [128]u8
+            let n = fs.pread(fd, 0u64, rbuf[0..128]) ?? 0usize
+            fs.close(fd)
+            let pf = json.Field(rbuf[0..n], b"pid")
+            if pf.err == 0 {
+                let pv = json.ScanI64(rbuf[0..n], pf.val.start)
+                if pv.is_some() {
+                    let pid = pv.unwrap_or(json.JsonI64.{ val: 0, end: 0 }).val
+                    if pid > 0 {
+                        var ppath: [64]u8
+                        var pp = copy_fixed(ppath[0..64], b"/proc/")
+                        var tmp: [24]u8
+                        var vn = 0usize
+                        var v = pid as u64
+                        while v > 0u64 { tmp[vn] = 48u8 + ((v % 10u64) as u8); v = v / 10u64; vn = vn + 1 }
+                        while vn > 0 { vn = vn - 1; ppath[pp] = tmp[vn]; pp = pp + 1 }
+                        if fs.exists(str.from_bytes(ppath[0..pp])) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        fs.unlink(cpath)
+    }
+    var tbuf: [620]u8
+    let tmp_path = join_path(dir, "claim.json.tmp", tbuf[0..620])
+    let wrote = fs.write_file(tmp_path, body[0..w.pos]) ?? 0usize
+    if wrote != w.pos { return false }
+    let _ = fs.rename(tmp_path, cpath)
+    return true
+}
+
+func ReleaseClaim(runs_dir: str, run_id: str) uses /fs:rw {
+    var dbuf: [512]u8
+    let dir = join_path(runs_dir, run_id, dbuf[0..512])
+    var pbuf: [600]u8
+    let cpath = join_path(dir, "claim.json", pbuf[0..600])
+    fs.unlink(cpath)
+}
+
+func IsClaimLive(runs_dir: str, run_id: str) -> bool uses /fs:ro {
+    var dbuf: [512]u8
+    let dir = join_path(runs_dir, run_id, dbuf[0..512])
+    var pbuf: [600]u8
+    let cpath = join_path(dir, "claim.json", pbuf[0..600])
+    if !fs.exists(cpath) { return false }
+    let fd = fs.open_ro(cpath) ?? -1i32
+    if fd < 0 { return false }
+    var rbuf: [128]u8
+    let n = fs.pread(fd, 0u64, rbuf[0..128]) ?? 0usize
+    fs.close(fd)
+    let pf = json.Field(rbuf[0..n], b"pid")
+    if pf.err != 0 { return false }
+    let pv = json.ScanI64(rbuf[0..n], pf.val.start)
+    if pv.is_none() { return false }
+    let pid = pv.unwrap_or(json.JsonI64.{ val: 0, end: 0 }).val
+    if pid <= 0 { return false }
+    var ppath: [64]u8
+    var pp = copy_fixed(ppath[0..64], b"/proc/")
+    var tmp: [24]u8
+    var vn = 0usize
+    var v = pid as u64
+    while v > 0u64 { tmp[vn] = 48u8 + ((v % 10u64) as u8); v = v / 10u64; vn = vn + 1 }
+    while vn > 0 { vn = vn - 1; ppath[pp] = tmp[vn]; pp = pp + 1 }
+    return fs.exists(str.from_bytes(ppath[0..pp]))
+}

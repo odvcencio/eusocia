@@ -1,0 +1,112 @@
+// Content-addressed local cache (.eusocia/cache/) + remote HTTP cache client/server helpers.
+pkg cache
+
+import (
+    std.crypto
+    std.http
+)
+
+func HexKey(data: []u8, mut out: []mut u8) -> usize {
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut d)
+    let hex = b"0123456789abcdef"
+    if out.len < 64 { return 0 }
+    for i in 0usize..32 {
+        let b = d.bytes[i]
+        out[i * 2] = hex[(b >> 4) as usize]
+        out[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 64
+}
+
+func entry_path(dir: str, key: str, mut buf: []mut u8) -> str {
+    var pos = 0usize
+    let db = dir.as_bytes()
+    for i in 0usize..db.len { if pos < buf.len { buf[pos] = db[i]; pos = pos + 1 } }
+    if pos > 0 && buf[pos - 1] != 47u8 && pos < buf.len { buf[pos] = 47u8; pos = pos + 1 }
+    let kb = key.as_bytes()
+    for i in 0usize..kb.len { if pos < buf.len { buf[pos] = kb[i]; pos = pos + 1 } }
+    let ext = b".json"
+    for i in 0usize..ext.len { if pos < buf.len { buf[pos] = ext[i]; pos = pos + 1 } }
+    return str.from_bytes(buf[0..pos])
+}
+
+func Put(dir: str, key: str, payload: []u8) -> bool uses /fs:rw {
+    let _ = fs.mkdir_all(dir)
+    var pbuf: [512]u8
+    let p = entry_path(dir, key, pbuf[0..512])
+    let n = fs.write_file(p, payload) ?? 0usize
+    return n == payload.len || payload.len == 0
+}
+
+func Get(dir: str, key: str, mut dst: []mut u8) -> i64 uses /fs:ro {
+    var pbuf: [512]u8
+    let p = entry_path(dir, key, pbuf[0..512])
+    let fd = fs.open_ro(p) ?? -1i32
+    if fd < 0 { return -1 }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz > (dst.len as u64) {
+        fs.close(fd)
+        return -1
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, dst[off..n]) ?? 0usize
+        if got == 0 { break }
+        off = off + got
+    }
+    fs.close(fd)
+    return off as i64
+}
+
+var srv_buf: [65536]u8
+var srv_entry: [1048576]u8
+
+// Serve runs the local/remote content-addressed HTTP cache server.
+func Serve(dir: str, listen_addr: str, read_only: bool) -> i32 uses /net:rw, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let _ = fs.mkdir_all(dir)
+    let ln = http.Bind(listen_addr)
+    if ln.err != 0 {
+        eprintln("eusocia cache serve: bind failed on {}", listen_addr)
+        return 1
+    }
+    let listener = ln.val
+    println("eusocia cache serving {} on http://{}", dir, listen_addr)
+    while true {
+        let conn = net.accept(listener.fd) ?? -1i32
+        if conn < 0 { continue }
+        let req_opt = http.ReadRequest(conn, srv_buf[0..srv_buf.len], 5000)
+        if req_opt.is_none() {
+            net.close(conn)
+            continue
+        }
+        let req = req_opt.unwrap_or(http.Request.{})
+        let path = http.StripQuery(req.target)
+        if path.len == 7 && path[0] == 47u8 && path[1] == 104u8 {
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+            net.close(conn)
+            continue
+        }
+        if str.starts_with(str.from_bytes(path), "/cache/") {
+            let key = str.slice(str.from_bytes(path), 7, path.len)
+            if req.method == http.Method.Get {
+                let got = Get(dir, key, srv_entry[0..srv_entry.len])
+                if got >= 0 {
+                    let _ = http.SendJSON(conn, 200, b"", srv_entry[0..got as usize])
+                } else {
+                    let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+                }
+            } else if req.method == http.Method.Put && !read_only {
+                let _ = Put(dir, key, req.body)
+                let _ = http.SendJSON(conn, 200, b"", b"{\"stored\":true}")
+            } else {
+                let _ = http.SendJSON(conn, 403, b"", b"{\"error\":\"read-only\"}")
+            }
+        } else {
+            let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+        }
+        net.close(conn)
+    }
+    return 0
+}

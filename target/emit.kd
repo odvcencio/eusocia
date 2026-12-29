@@ -1,0 +1,641 @@
+// Target capability tables and pure emitters for eusocia-ir-json, github-actions, slurm, and ax.
+pkg target
+
+import (
+    eusocia.ir
+    eusocia.units
+    std.json
+)
+
+const (
+    TargetIRJSON: str = "eusocia-ir-json"
+    TargetGHA: str = "github-actions"
+    TargetSlurm: str = "slurm"
+    TargetAX: str = "ax"
+    TargetKudanetes: str = "kudanetes"
+    TargetLocal: str = "local-shell"
+)
+
+func CapabilitiesFor(name: str) -> ir.Capabilities {
+    if name == TargetIRJSON || name == TargetLocal {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: true, Race: true, BoundedLoop: true,
+            Approval: true, EntityClaims: true, IsolatedWorkspace: true, CostAccounting: true,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: true, InterruptPolicy: true,
+        }
+    }
+    if name == TargetGHA {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: false, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: false, BoundedLoop: false,
+            Approval: false, EntityClaims: false, IsolatedWorkspace: false, CostAccounting: false,
+            StructuredArgv: true, RunTelemetry: false, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
+    if name == TargetSlurm {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: false, BoundedLoop: false,
+            Approval: false, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: false,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
+    if name == TargetAX {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: false, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: false, BoundedLoop: false,
+            Approval: false, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: false,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
+    if name == TargetKudanetes {
+        return ir.Capabilities.{
+            StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
+            Retry: true, Backoff: false, Race: true, BoundedLoop: false,
+            Approval: true, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: true,
+            StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
+        }
+    }
+    return ir.Capabilities.{
+        StaticMatrix: false, BoundedScatter: false, TypedArtifacts: false, SecretHandles: false,
+        Retry: false, Backoff: false, Race: false, BoundedLoop: false,
+        Approval: false, EntityClaims: false, IsolatedWorkspace: false, CostAccounting: false,
+        StructuredArgv: false, RunTelemetry: false, RetryFallback: false, InterruptPolicy: false,
+    }
+}
+
+func KnownTarget(name: str) -> bool {
+    return name == TargetIRJSON || name == TargetGHA || name == TargetSlurm || name == TargetAX || name == TargetKudanetes || name == TargetLocal
+}
+
+func append_b(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos + src.len > dst.len { return dst.len }
+    for i in 0usize..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func append_kebab(mut dst: []mut u8, pos_in: usize, raw: []u8) -> usize {
+    var pos = pos_in
+    var prev_dash = false
+    for i in 0usize..raw.len {
+        let c = raw[i]
+        let lower = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        let upper = c >= 65u8 && c <= 90u8
+        if lower && pos < dst.len {
+            dst[pos] = c
+            pos = pos + 1
+            prev_dash = false
+        } else if upper && pos < dst.len {
+            dst[pos] = c + 32u8
+            pos = pos + 1
+            prev_dash = false
+        } else if !prev_dash && pos > pos_in && pos < dst.len {
+            dst[pos] = 45u8
+            pos = pos + 1
+            prev_dash = true
+        }
+    }
+    while pos > pos_in && dst[pos - 1] == 45u8 {
+        pos = pos - 1
+    }
+    return pos
+}
+
+func find_attr_str(p: &ir.Program, n: &ir.Node, attr_name: str) -> []u8 {
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, attr_name) {
+            let ex = p.Exprs[a.ExprIdx as usize]
+            if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                let v = p.Values[ex.LitIdx as usize]
+                return ir.GetBytes(p, v.Text)
+            }
+            return ir.GetBytes(p, ex.Ident)
+        }
+    }
+    return b""
+}
+
+func write_step_cmd(p: &ir.Program, n: &ir.Node, mut dst: []mut u8, pos_in: usize) -> usize {
+    var pos = pos_in
+    let cmd = find_attr_str(p, n, "command")
+    if cmd.len > 0 {
+        return append_b(dst, pos, cmd)
+    }
+    let run_cmd = find_attr_str(p, n, "run")
+    if run_cmd.len > 0 {
+        return append_b(dst, pos, run_cmd)
+    }
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, "argv") {
+            let ex = p.Exprs[a.ExprIdx as usize]
+            if ex.Kind == ir.ExprKind.List {
+                for j in 0u32..ex.ArgCount {
+                    if j > 0 {
+                        pos = append_b(dst, pos, b" ")
+                    }
+                    let elem = p.Exprs[p.ExprArgs[(ex.ArgStart + j) as usize] as usize]
+                    if elem.Kind == ir.ExprKind.Literal && elem.LitIdx != ir.NONE_IDX {
+                        pos = append_b(dst, pos, ir.GetBytes(p, p.Values[elem.LitIdx as usize].Text))
+                    } else {
+                        pos = append_b(dst, pos, ir.GetBytes(p, elem.Ident))
+                    }
+                }
+                return pos
+            }
+        }
+    }
+    return pos
+}
+
+func emit_github_actions(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    pos = append_b(dst, pos, b"# Generated by eusocia (target: github-actions)\nname: ")
+    pos = append_b(dst, pos, ir.GetBytes(p, p.Metadata.Name))
+    pos = append_b(dst, pos, b"\non:\n  workflow_dispatch:\njobs:\n")
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        let kn = ir.GetStr(p, n.KindName)
+        if kn == "approve" || kn == "pause" || kn == "subscribe" {
+            continue
+        }
+        pos = append_b(dst, pos, b"  ")
+        pos = append_kebab(dst, pos, ir.GetBytes(p, n.ID))
+        pos = append_b(dst, pos, b":\n    runs-on: ubuntu-latest\n")
+        // Collect needs.
+        var has_needs = false
+        for ei in 0usize..p.EdgeCount {
+            let e = p.Edges[ei]
+            if e.Kind != ir.EdgeKind.Mention && ir.StrEq(p, e.To.Node, n.ID) {
+                if !has_needs {
+                    pos = append_b(dst, pos, b"    needs:\n")
+                    has_needs = true
+                }
+                pos = append_b(dst, pos, b"      - ")
+                pos = append_kebab(dst, pos, ir.GetBytes(p, e.From.Node))
+                pos = append_b(dst, pos, b"\n")
+            }
+        }
+        pos = append_b(dst, pos, b"    steps:\n      - uses: actions/checkout@v4\n      - name: ")
+        if n.Label.Len > 0 {
+            pos = append_b(dst, pos, ir.GetBytes(p, n.Label))
+        } else {
+            pos = append_b(dst, pos, ir.GetBytes(p, n.ID))
+        }
+        pos = append_b(dst, pos, b"\n        run: ")
+        pos = write_step_cmd(p, &n, dst, pos)
+        pos = append_b(dst, pos, b"\n")
+    }
+    return pos
+}
+
+func emit_slurm(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    pos = append_b(dst, pos, b"#!/usr/bin/env bash\n# Generated by eusocia (target: slurm)\nset -euo pipefail\n\n")
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        let kn = ir.GetStr(p, n.KindName)
+        if kn == "subscribe" {
+            continue
+        }
+        pos = append_b(dst, pos, b"#SBATCH --job-name=")
+        pos = append_kebab(dst, pos, ir.GetBytes(p, n.ID))
+        pos = append_b(dst, pos, b"\n")
+        if n.Controls.HasTimeout && n.Controls.TimeoutNs > 0 {
+            var dbuf: [32]u8
+            let dn = units.FormatDurationNs(n.Controls.TimeoutNs, dbuf[0..32])
+            pos = append_b(dst, pos, b"# timeout: ")
+            pos = append_b(dst, pos, dbuf[0..dn])
+            pos = append_b(dst, pos, b"\n")
+        }
+        pos = write_step_cmd(p, &n, dst, pos)
+        pos = append_b(dst, pos, b"\n\n")
+    }
+    return pos
+}
+
+func emit_ax(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    var hbuf: [64]u8
+    let hlen = ir.SemanticHash(p, hbuf[0..64])
+    pos = append_b(dst, pos, b"apiVersion: ax.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: ")
+    pos = append_kebab(dst, pos, ir.GetBytes(p, p.Metadata.Name))
+    pos = append_b(dst, pos, b"\n  annotations:\n    eusocia.io/semantic-hash: \"")
+    pos = append_b(dst, pos, hbuf[0..hlen])
+    pos = append_b(dst, pos, b"\"\nspec:\n  steps:\n")
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        pos = append_b(dst, pos, b"    - id: ")
+        pos = append_b(dst, pos, ir.GetBytes(p, n.ID))
+        pos = append_b(dst, pos, b"\n      name: ")
+        if n.Label.Len > 0 {
+            pos = append_kebab(dst, pos, ir.GetBytes(p, n.Label))
+        } else {
+            pos = append_kebab(dst, pos, ir.GetBytes(p, n.ID))
+        }
+        pos = append_b(dst, pos, b"\n")
+        let img = find_attr_str(p, &n, "image")
+        if img.len > 0 {
+            pos = append_b(dst, pos, b"      image: ")
+            pos = append_b(dst, pos, img)
+            pos = append_b(dst, pos, b"\n")
+        }
+        let cmd_start = pos
+        var tmp: [1024]u8
+        let cn = write_step_cmd(p, &n, tmp[0..1024], 0)
+        let _ = cmd_start
+        if cn > 0 {
+            pos = append_b(dst, pos, b"      command: ")
+            pos = append_b(dst, pos, tmp[0..cn])
+            pos = append_b(dst, pos, b"\n")
+        }
+        var has_deps = false
+        for ei in 0usize..p.EdgeCount {
+            let e = p.Edges[ei]
+            if e.Kind != ir.EdgeKind.Mention && ir.StrEq(p, e.To.Node, n.ID) {
+                if !has_deps {
+                    pos = append_b(dst, pos, b"      dependsOn:\n")
+                    has_deps = true
+                }
+                pos = append_b(dst, pos, b"        - ")
+                pos = append_b(dst, pos, ir.GetBytes(p, e.From.Node))
+                pos = append_b(dst, pos, b"\n")
+            }
+        }
+    }
+    return pos
+}
+
+func node_in_race_region(p: &ir.Program, n: &ir.Node) -> bool {
+    if n.RegionID.Len == 0 { return false }
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if r.Kind == ir.RegionKind.Race && ir.StrEq(p, r.ID, n.RegionID) {
+            return true
+        }
+    }
+    return false
+}
+
+func find_node_attr_expr(p: &ir.Program, n: &ir.Node, attr_name: str) -> u32 {
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, attr_name) {
+            return a.ExprIdx
+        }
+    }
+    return ir.NONE_IDX
+}
+
+func emit_bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func format_u32_dec(v: u32, mut out: []mut u8) -> usize {
+    if v == 0u32 {
+        if out.len > 0 { out[0] = 48u8; return 1 }
+        return 0
+    }
+    var tmp: [16]u8
+    var n = 0usize
+    var cur = v
+    while cur > 0u32 && n < 16 {
+        tmp[n] = (48u8 + ((cur % 10u32) as u8))
+        n = n + 1
+        cur = cur / 10u32
+    }
+    var p = 0usize
+    while p < n && p < out.len {
+        out[p] = tmp[n - 1 - p]
+        p = p + 1
+    }
+    return p
+}
+
+// Returns the region index (>= 0) if node n belongs to a static-list for_each/scatter region.
+func find_static_scatter_region(p: &ir.Program, n: &ir.Node) -> i32 {
+    if n.RegionID.Len == 0 { return -1 }
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        if !ir.StrEq(p, r.ID, n.RegionID) { continue }
+        if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
+            let cex = p.Exprs[r.CollectionIdx as usize]
+            if cex.Kind == ir.ExprKind.List && cex.ArgCount > 0u32 {
+                return ri as i32
+            }
+        }
+    }
+    return -1
+}
+
+func scatter_elem_bytes(p: &ir.Program, reg_idx: usize, elem_idx: u32) -> []u8 {
+    let r = p.Regions[reg_idx]
+    let cex = p.Exprs[r.CollectionIdx as usize]
+    let ae = p.Exprs[p.ExprArgs[(cex.ArgStart + elem_idx) as usize] as usize]
+    if ae.Kind == ir.ExprKind.Literal && ae.LitIdx != ir.NONE_IDX {
+        return ir.GetBytes(p, p.Values[ae.LitIdx as usize].Text)
+    }
+    return ir.GetBytes(p, ae.Ident)
+}
+
+func subst_var_bytes(raw: []u8, bind_var: []u8, elem_val: []u8, mut out: []mut u8) -> usize {
+    if bind_var.len == 0 {
+        return append_b(out, 0, raw)
+    }
+    if emit_bytes_eq(raw, bind_var) {
+        return append_b(out, 0, elem_val)
+    }
+    var pos = 0usize
+    var i = 0usize
+    while i < raw.len && pos < out.len {
+        if raw[i] == 36u8 && i + 1 < raw.len && raw[i + 1] == 123u8 {
+            let start = i + 2
+            if start + bind_var.len < raw.len && raw[start + bind_var.len] == 125u8 && emit_bytes_eq(raw[start..start + bind_var.len], bind_var) {
+                pos = append_b(out, pos, elem_val)
+                i = start + bind_var.len + 1
+                continue
+            }
+        }
+        out[pos] = raw[i]
+        pos = pos + 1
+        i = i + 1
+    }
+    return pos
+}
+
+func emit_k8d_expanded_id(base_id: []u8, idx: u32, mut out: []mut u8) -> usize {
+    var pos = append_b(out, 0, base_id)
+    pos = append_b(out, pos, b"__")
+    var db: [16]u8
+    let dn = format_u32_dec(idx, db[0..16])
+    pos = append_b(out, pos, db[0..dn])
+    return pos
+}
+
+func emit_k8d_after_refs(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    json.Key(w, dst, b"after")
+    json.ArrBegin(w, dst)
+    for ei in 0usize..p.EdgeCount {
+        let e = p.Edges[ei]
+        if e.Kind == ir.EdgeKind.Mention || !ir.StrEq(p, e.To.Node, n.ID) {
+            continue
+        }
+        let fb = ir.GetBytes(p, e.From.Node)
+        let fidx = ir.FindNodeByID(p, fb)
+        if fidx != ir.NONE_IDX {
+            let fn_node = p.Nodes[fidx as usize]
+            let sri = find_static_scatter_region(p, &fn_node)
+            if sri >= 0 {
+                let sr = p.Regions[sri as usize]
+                let cex = p.Exprs[sr.CollectionIdx as usize]
+                for si in 0u32..cex.ArgCount {
+                    var eid_b: [256]u8
+                    let eid_n = emit_k8d_expanded_id(fb, si, eid_b[0..256])
+                    json.StrVal(w, dst, eid_b[0..eid_n])
+                }
+            } else {
+                json.StrVal(w, dst, fb)
+            }
+            continue
+        }
+        // Also fan in if edge references a static-list scatter/for_each region ID directly.
+        for ri in 0usize..p.RegionCount {
+            let r = p.Regions[ri]
+            if !ir.StrEq(p, r.ID, e.From.Node) { continue }
+            if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
+                let cex = p.Exprs[r.CollectionIdx as usize]
+                if cex.Kind == ir.ExprKind.List && cex.ArgCount > 0u32 {
+                    for ni in 0usize..p.NodeCount {
+                        if ir.StrEq(p, p.Nodes[ni].RegionID, r.ID) {
+                            let cnb = ir.GetBytes(p, p.Nodes[ni].ID)
+                            for si in 0u32..cex.ArgCount {
+                                var eid_b: [256]u8
+                                let eid_n = emit_k8d_expanded_id(cnb, si, eid_b[0..256])
+                                json.StrVal(w, dst, eid_b[0..eid_n])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    json.ArrEnd(w, dst)
+}
+
+func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool, scatter_idx: u32, bind_var: []u8, elem_val: []u8, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"id")
+    json.StrVal(w, dst, step_id)
+
+    if has_scatter {
+        json.Key(w, dst, b"scatter_index")
+        json.I64Val(w, dst, scatter_idx as i64)
+        json.Key(w, dst, b"scatter_item")
+        json.StrVal(w, dst, elem_val)
+    }
+
+    var step_cost = 0i64
+    let cost_ex = find_node_attr_expr(p, n, "cost")
+    if cost_ex != ir.NONE_IDX {
+        let cex = p.Exprs[cost_ex as usize]
+        if cex.Kind == ir.ExprKind.Literal && cex.LitIdx != ir.NONE_IDX {
+            let cv = p.Values[cex.LitIdx as usize]
+            if cv.Kind == ir.ValueKind.Money {
+                step_cost = cv.MoneyMicros
+            }
+        }
+    }
+    json.Key(w, dst, b"cost_micros")
+    json.I64Val(w, dst, step_cost)
+
+    json.Key(w, dst, b"race")
+    json.BoolVal(w, dst, node_in_race_region(p, n))
+
+    if n.Controls.HasTimeout && n.Controls.TimeoutNs > 0 {
+        var tms = n.Controls.TimeoutNs / 1000000i64
+        if tms < 1i64 { tms = 1i64 }
+        json.Key(w, dst, b"timeout_ms")
+        json.I64Val(w, dst, tms)
+    }
+    if n.Controls.HasRetry && n.Controls.RetryAdditional > 0u32 {
+        json.Key(w, dst, b"retries")
+        json.I64Val(w, dst, n.Controls.RetryAdditional as i64)
+    }
+    let kn = ir.GetStr(p, n.KindName)
+    if kn == "approve" || kn == "pause" {
+        json.Key(w, dst, b"gate")
+        json.BoolVal(w, dst, true)
+    }
+    let tmpl_s = find_attr_str(p, n, "template")
+    if tmpl_s.len > 0 {
+        json.Key(w, dst, b"template")
+        json.StrVal(w, dst, tmpl_s)
+    }
+
+    let argv_ex = find_node_attr_expr(p, n, "argv")
+    let cmd_ex = find_node_attr_expr(p, n, "command")
+    if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
+        let lex = p.Exprs[argv_ex as usize]
+        json.Key(w, dst, b"argv")
+        json.ArrBegin(w, dst)
+        for j in 0u32..lex.ArgCount {
+            let ae = p.Exprs[p.ExprArgs[(lex.ArgStart + j) as usize] as usize]
+            var raw = ir.GetBytes(p, ae.Ident)
+            if ae.Kind == ir.ExprKind.Literal && ae.LitIdx != ir.NONE_IDX {
+                raw = ir.GetBytes(p, p.Values[ae.LitIdx as usize].Text)
+            }
+            if has_scatter {
+                var sb: [512]u8
+                let sn = subst_var_bytes(raw, bind_var, elem_val, sb[0..512])
+                json.StrVal(w, dst, sb[0..sn])
+            } else {
+                json.StrVal(w, dst, raw)
+            }
+        }
+        json.ArrEnd(w, dst)
+    } else if cmd_ex != ir.NONE_IDX {
+        let ce = p.Exprs[cmd_ex as usize]
+        var raw = ir.GetBytes(p, ce.Ident)
+        if ce.Kind == ir.ExprKind.Literal && ce.LitIdx != ir.NONE_IDX {
+            raw = ir.GetBytes(p, p.Values[ce.LitIdx as usize].Text)
+        }
+        json.Key(w, dst, b"command")
+        if has_scatter {
+            var sb: [1024]u8
+            let sn = subst_var_bytes(raw, bind_var, elem_val, sb[0..1024])
+            json.StrVal(w, dst, sb[0..sn])
+        } else {
+            json.StrVal(w, dst, raw)
+        }
+    } else if ir.StrEqLit(p, n.KindDialect, "kuda") {
+        // Pure lowering of built-in kuda.* steps to structured argv.
+        json.Key(w, dst, b"argv")
+        json.ArrBegin(w, dst)
+        json.StrVal(w, dst, b"kuda")
+        json.StrVal(w, dst, ir.GetBytes(p, n.KindName))
+        let plat_s = find_attr_str(p, n, "platform")
+        if plat_s.len > 0 {
+            var pflag: [128]u8
+            var pf = append_b(pflag[0..128], 0, b"--platform=")
+            pf = append_b(pflag[0..128], pf, plat_s)
+            json.StrVal(w, dst, pflag[0..pf])
+        }
+        let out_s = find_attr_str(p, n, "output")
+        let out_s2 = find_attr_str(p, n, "out")
+        if out_s.len > 0 {
+            json.StrVal(w, dst, b"-o")
+            json.StrVal(w, dst, out_s)
+        } else if out_s2.len > 0 {
+            json.StrVal(w, dst, b"-o")
+            json.StrVal(w, dst, out_s2)
+        }
+        let pkg_s = find_attr_str(p, n, "package")
+        let file_s = find_attr_str(p, n, "file")
+        if pkg_s.len > 0 {
+            json.StrVal(w, dst, pkg_s)
+        } else if file_s.len > 0 {
+            json.StrVal(w, dst, file_s)
+        }
+        json.ArrEnd(w, dst)
+    }
+
+    emit_k8d_after_refs(p, n, w, dst)
+    json.ObjEnd(w, dst)
+}
+
+func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
+    var hbuf: [64]u8
+    let hlen = ir.SemanticHash(p, hbuf[0..64])
+    var pipe_name = ir.GetBytes(p, p.Metadata.Name)
+    if pipe_name.len == 0 { pipe_name = b"pipeline" }
+    var budget = 0i64
+    if p.RootRegion != ir.NONE_IDX && (p.RootRegion as usize) < p.RegionCount {
+        let rr = p.Regions[p.RootRegion as usize]
+        if rr.Controls.HasBudget {
+            budget = rr.Controls.BudgetMicros
+        }
+    }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"apiVersion")
+    json.StrVal(&mut w, dst, b"kudanetes.io/v1alpha1")
+    json.Key(&mut w, dst, b"kind")
+    json.StrVal(&mut w, dst, b"Job")
+    json.Key(&mut w, dst, b"name")
+    json.StrVal(&mut w, dst, pipe_name)
+    json.Key(&mut w, dst, b"plan_hash")
+    json.StrVal(&mut w, dst, hbuf[0..hlen])
+    json.Key(&mut w, dst, b"mode")
+    json.StrVal(&mut w, dst, b"dag")
+    json.Key(&mut w, dst, b"allowlist")
+    json.StrVal(&mut w, dst, b"*")
+    json.Key(&mut w, dst, b"budget_micros")
+    json.I64Val(&mut w, dst, budget)
+
+    // Emit top-level isolation if any node specifies isolation = "...".
+    for i in 0usize..p.NodeCount {
+        let iso = find_attr_str(p, &p.Nodes[i], "isolation")
+        if iso.len > 0 {
+            json.Key(&mut w, dst, b"isolation")
+            json.StrVal(&mut w, dst, iso)
+            break
+        }
+    }
+
+    json.Key(&mut w, dst, b"steps")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        let sri = find_static_scatter_region(p, &n)
+        if sri >= 0 {
+            let sr = p.Regions[sri as usize]
+            let cex = p.Exprs[sr.CollectionIdx as usize]
+            let bind_v = ir.GetBytes(p, sr.BindVar)
+            let base_id = ir.GetBytes(p, n.ID)
+            for si in 0u32..cex.ArgCount {
+                var eid_b: [256]u8
+                let eid_n = emit_k8d_expanded_id(base_id, si, eid_b[0..256])
+                let elem_b = scatter_elem_bytes(p, sri as usize, si)
+                emit_k8d_step(p, &n, eid_b[0..eid_n], true, si, bind_v, elem_b, &mut w, dst)
+            }
+        } else {
+            emit_k8d_step(p, &n, ir.GetBytes(p, n.ID), false, 0u32, b"", b"", &mut w, dst)
+        }
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func Emit(target_name: str, p: &ir.Program, mut dst: []mut u8) -> i64 {
+    if target_name == "" || target_name == TargetIRJSON {
+        let n = ir.WriteIRJSON(p, dst, false)
+        if n == 0 { return -1 }
+        return n as i64
+    }
+    if target_name == TargetGHA {
+        return emit_github_actions(p, dst) as i64
+    }
+    if target_name == TargetSlurm {
+        return emit_slurm(p, dst) as i64
+    }
+    if target_name == TargetAX {
+        return emit_ax(p, dst) as i64
+    }
+    if target_name == TargetKudanetes {
+        let n = EmitKudanetesJobJSON(p, dst)
+        if n == 0 { return -1 }
+        return n as i64
+    }
+    return -1
+}

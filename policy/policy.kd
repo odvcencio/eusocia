@@ -1,0 +1,27 @@
+// Pure-Kuda policy evaluator replacing policy/arbiter.go.
+pkg policy
+
+import eusocia.ir
+
+struct Decision {
+    Allowed: bool,
+    Code: str,
+    Reason: str,
+}
+
+func EvaluateBudget(p: &ir.Program, spent_micros: i64) -> Decision {
+    if p.RootRegion != ir.NONE_IDX {
+        let root = p.Regions[p.RootRegion as usize]
+        if root.Controls.HasBudget && spent_micros > root.Controls.BudgetMicros {
+            return Decision.{ Allowed: false, Code: "EUS5101", Reason: "run budget ceiling exceeded" }
+        }
+    }
+    return Decision.{ Allowed: true, Code: "", Reason: "" }
+}
+
+func EvaluateLifecycle(p: &ir.Program, allow_sunset: bool) -> Decision {
+    if p.Lifecycle.Present && p.Lifecycle.Status == ir.LifecycleStatus.Sunset && !allow_sunset {
+        return Decision.{ Allowed: false, Code: "EUS1702", Reason: "pipeline configuration is sunset" }
+    }
+    return Decision.{ Allowed: true, Code: "", Reason: "" }
+}

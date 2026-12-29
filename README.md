@@ -8,15 +8,37 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 
 ## Run your first recipe
 
-Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With Go 1.26.11 or later, you can also install from source.
+Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.16.0** (`deltadb@v0.6.0`), build from source with zero Go and zero CGO:
 
 ```sh
-go install github.com/odvcencio/eusocia/cmd/eusocia@v0.9.0
-eusocia version
-eusocia init
-eusocia check pipeline.eus
-eusocia explain pipeline.eus
-eusocia run --format json pipeline.eus
+kuda run build.kd -- build
+dist/eusocia version
+dist/eusocia init
+dist/eusocia check pipeline.eus
+dist/eusocia explain pipeline.eus
+dist/eusocia run --format json pipeline.eus
+
+# Durable ops, adapters & persistent DeltaDB history
+dist/eusocia adapters pin --dialect kuda_eval --name kuda-eval --command ./dist/kuda-eval --schema examples/adapters/kuda-eval/adapter.json
+dist/eusocia recover --resume
+dist/eusocia backfill --param day --range 1..3 --dry-run pipeline.eus
+dist/eusocia cron install --every 1h --name my-job pipeline.eus
+dist/eusocia history list --format json
+dist/eusocia history search ok
+dist/eusocia history compact --keep 10
+
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.4.0
+dist/eusocia emit --target kudanetes pipeline.eus > job.json
+dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
+dist/prbot demo clean                           # pure-Kuda pr-bot demo (zero Go, zero sh)
+
+# Multi-arch static release packaging (linux/amd64 + linux/arm64 + SHA256SUMS)
+kuda run build.kd -- release
+
+# Built-in `eusocia cluster` commands backed by kudanetes.cluster
+dist/eusocia cluster self-check
+dist/eusocia cluster doctor
+dist/eusocia cluster submit pipeline.eus
 ```
 
 `init` creates [pipeline.eus](examples/pipeline.eus) in the current directory and refuses to overwrite a file. The example runs `echo` from your path. On Windows, use a shell environment with an `echo` executable or change `argv` to a command on your path.
@@ -66,7 +88,7 @@ pipeline "orders" {
 }
 ```
 
-Run `go run ./cmd/eusocia run examples/partitions.eus` from the repository root.
+Run `./dist/eusocia run examples/partitions.eus` from the repository root.
 
 `after [prepare, validate]` is equivalent to `after prepare, validate`.
 
@@ -100,6 +122,10 @@ Open the private loopback URL printed in your terminal. Select **Run workflow**.
 Anyone with the session URL can run the selected workflow and decide its approvals. Keep it private. The URL expires when the process stops. Use one operator process per workspace.
 
 Open **WebMCP** to inspect the session's `webmcp.json` manifest. Supporting browsers can register the tools directly. A client can also send JSON-RPC to `mcp` relative to the same session URL with `Content-Type: application/json`.
+
+The manifest includes argument examples, required result fields and write
+preconditions for your role. Replace placeholders with fields from a live
+read. Keep the manifest private because its endpoint includes the session path.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_workflow","arguments":{"environment":"local"}}}
@@ -137,6 +163,16 @@ Jobs run with your user permissions in the installation directory, using the ins
 
 Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotreesitter's `LoadLanguage` and pass the language and query to `NewHighlighter`. In Go, `compile.GrammarBlob()` and `grammar.Highlights()` provide the same pair. After changing the grammar, regenerate the embedded blob and [EBNF](grammar/eusocia.ebnf) with `go run ./cmd/eusocia-gen`. The grammar tests check for conflicts and stale output.
 
+### Native Kuda parser
+
+Run `kuda run build.kd -- build` to build `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` with zero Go, zero Python, and zero shell scripts.
+
+```sh
+dist/eusocia-kuda parse --format json examples/pipeline.eus
+```
+
+Use `--format sexpr` for a syntax tree or `--format units` for exact unit values. Parsing does not execute the recipe.
+
 ## Stop, crash and resume
 
 A run survives its engine. If you press Ctrl-C, restart the service, or lose the process to `kill -9` or a power cut, continue the run where it was:
@@ -149,9 +185,26 @@ eusocia resume <run-id>
 
 Finished steps are not run again, including each item of a `for_each` and each round of a `loop`. A step that was cut off runs again by default. Use [`on_interrupt`](docs/language.md#interrupted-steps) when that is not safe. `eusocia stop <run-id>` ends a run for good.
 
-A resume needs the same secrets in its environment as the first run.
+Resume as the same user with the original secrets. Linux and macOS check
+for surviving workers before retrying an interrupted step. On macOS, keep
+`~/Library/Caches/eusocia/workers` intact until the run ends. A retry
+can repeat an external write, so pass `EUSOCIA_IDEMPOTENCY_KEY` to services
+that accept one.
 
 Only one engine can work on a run at a time. A second `resume` is refused while the first is active.
+
+Use `eusocia status --follow <run-id>` to watch the run from a second
+terminal. Ctrl-C stops the watcher and leaves the run alone. Add
+`--format json` for one compact JSON summary per observed change. Use
+`status --events` separately when you need the full event history.
+
+Inside Rex, `run`, `resume` and the watcher send OSC 7501 status to terminal
+stderr when `REX_BLOCK` is set. The watcher reports pending approvals as
+permission requests. It omits commands, reasons and signal payloads.
+`status --format osc` explicitly writes the terminal protocol to stdout.
+
+Run `eusocia guide recovery` or `eusocia guide adapters` for instructions
+and examples bundled with your installed version.
 
 ## Five Invariants
 

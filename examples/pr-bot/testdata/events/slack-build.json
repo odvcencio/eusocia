@@ -1,0 +1,12 @@
+{
+  "type": "event_callback",
+  "event_id": "Ev0PAY2",
+  "event": {
+    "type": "app_mention",
+    "user": "U0DANA",
+    "text": "<@U0PAYBOT> can you pick up PAY-142?",
+    "channel": "C0PAYMENTS",
+    "ts": "1797980500.000200",
+    "thread_ts": "1797980450.000150"
+  }
+}

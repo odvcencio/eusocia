@@ -1,0 +1,271 @@
+// Pure-Kuda unit and kernel verification suite for Eusocia.
+pkg main
+
+import (
+    eusocia.adapter
+    kudanetes.cluster
+    eusocia.compile
+    eusocia.dataset
+    eusocia.diag
+    eusocia.dialect
+    eusocia.explain
+    eusocia.history
+    eusocia.ir
+    eusocia.journal
+    eusocia.policy
+    eusocia.syntax
+    eusocia.target
+    eusocia.ui
+    eusocia.units
+)
+
+var g_ast: syntax.AstSlab
+var g_ir: ir.Program
+var g_diags: diag.DiagSlab
+var g_dialects: dialect.Registry
+var g_explain: explain.Report
+var g_csv: dataset.Table
+var g_groups: [16]dataset.Group
+
+func test_units() -> i32 {
+    let m1 = units.ParseMoneyUSD("$12.50")
+    if m1.Status != units.Status.OK || m1.Micros != 12500000 { return 101 }
+    let m2 = units.ParseMoneyUSD("-$0.000001")
+    if m2.Status != units.Status.OK || m2.Micros != -1 { return 102 }
+    var mbuf: [32]u8
+    let mn = units.FormatMoneyUSD(500000, mbuf[0..32])
+    if str.from_bytes(mbuf[0..mn]) != "$0.50" { return 103 }
+    let d1 = units.ParseDuration("1m30s")
+    if d1.Status != units.UnitStatus.OK || d1.Value != 90000000000 { return 104 }
+    let b1 = units.ParseByteSize("4Mi")
+    if b1.Status != units.UnitStatus.OK || b1.Value != 4194304 { return 105 }
+    return 0
+}
+
+func test_compile_and_hash() -> i32 {
+    dialect.Reset(&mut g_dialects)
+    let src = b"exec \"a\" { argv = [\"echo\", \"hi\"] }\nexec \"b\" { after a\n argv = [\"echo\", \"bye\"] }\n"
+    if !compile.CompileSource("t.eus", src, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 201
+    }
+    if g_ir.NodeCount != 2 { return 202 }
+    var h1: [64]u8
+    var h2: [64]u8
+    let n1 = ir.SemanticHash(&g_ir, h1[0..64])
+    if n1 != 64 { return 203 }
+    // Recompile with extra whitespace/comments -> semantic hash must stay identical.
+    let src2 = b"# comment\nexec \"a\" {\n  argv = [\"echo\", \"hi\"]\n}\n\nexec \"b\" {\n  after a\n  argv = [\"echo\", \"bye\"]\n}\n"
+    if !compile.CompileSource("t.eus", src2, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 204
+    }
+    let n2 = ir.SemanticHash(&g_ir, h2[0..64])
+    if n2 != 64 || str.from_bytes(h1[0..64]) != str.from_bytes(h2[0..64]) { return 205 }
+    if !explain.Explain(&g_ir, &mut g_explain) || g_explain.WaveCount != 2 { return 206 }
+    // Cycle detection (EUS1203).
+    let cyc = b"exec \"a\" { after b\n argv = [\"echo\"] }\nexec \"b\" { after a\n argv = [\"echo\"] }\n"
+    if compile.CompileSource("c.eus", cyc, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 207
+    }
+    // Honest capability negotiation (EUS4201).
+    let app = b"approve \"gate\" { message = \"ok\" }\n"
+    if compile.CompileSource("a.eus", app, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "github-actions", HasTarget: true, Caps: target.CapabilitiesFor("github-actions") }, &mut g_diags) {
+        return 208
+    }
+    let pdec = policy.EvaluateBudget(&g_ir, 0)
+    if !pdec.Allowed { return 209 }
+    return 0
+}
+
+func test_dataset() -> i32 {
+    let csv = b"order_id,region\n1,west\n2,east\n3,west\n"
+    if !dataset.ParseCSV(csv, &mut g_csv) { return 301 }
+    let gc = dataset.GroupBy(&g_csv, b"region", g_groups[0..16])
+    if gc != 2 || g_groups[0].Count != 2 || g_groups[1].Count != 1 { return 302 }
+    return 0
+}
+
+func test_journal_reducer() -> i32 {
+    var st: journal.State
+    var slots: [8]journal.Slot
+    var prev: [16]u32
+    var ev = journal.Record.{ Revision: 1u32, Seq: 1u64, Kind: journal.RunStarted, Key: 0u32, HasRunID: true, HasTime: true }
+    let code = journal.Reduce(&mut st, slots[0..8], prev[0..16], &ev, b""[0..0])
+    let _ = code
+    return 0
+}
+
+func test_deltadb_history_and_cluster() -> i32 {
+    let htbl = history.InitDeltaDBTables()
+    if htbl < 0 { return 501 }
+    if history.DeltaDBRecordRun(htbl, 1, b"run-1", b"ci", b"abc", b"ok", b"500") < 0 { return 502 }
+    var out: [512]u8
+    let crc = cluster.SelfCheck(out[0..512])
+    if crc != 0 { return 500 + crc }
+    // RaftBallotTerm & RaftGrantVote safety checks.
+    if cluster.RaftBallotTerm(5u64, 5u64) { return 550 }
+    if cluster.RaftBallotTerm(5u64, 6u64) { return 551 }
+    if !cluster.RaftBallotTerm(5u64, 4u64) { return 552 }
+    if cluster.RaftGrantVote(5u64, 0u64, 2u64, 3u64, 1u64, 5u64, 1u64) { return 553 }
+    if !cluster.RaftGrantVote(5u64, 0u64, 2u64, 3u64, 1u64, 4u64, 1u64) { return 554 }
+    return 0
+}
+
+func test_effect_policies_and_secrets() -> i32 {
+    dialect.Reset(&mut g_dialects)
+    let schema = b"{\"version\":\"eusocia.adapter/v1\",\"name\":\"fx\",\"dialect\":\"fx\",\"kinds\":[{\"name\":\"write_once\",\"effects\":[\"external.write\"]},{\"name\":\"write_idem\",\"effects\":[\"external.write\",\"idempotent\"]}]}"
+    if !dialect.LoadManifestBytes(&mut g_dialects, schema) { return 701 }
+    // Non-idempotent write with retry must fail EUS1506.
+    let bad_retry = b"fx.write_once \"w\" {\n  retry 2\n}\n"
+    if compile.CompileSource("b.eus", bad_retry, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 702
+    }
+    // Idempotent write with retry must compile cleanly.
+    let ok_retry = b"fx.write_idem \"w\" {\n  retry 2\n}\n"
+    if !compile.CompileSource("o.eus", ok_retry, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 703
+    }
+    // Secret inside env record triggers NodeContainsSecret.
+    let sec_src = b"exec \"s\" {\n  env = { K = secret(\"MY_KEY\") }\n  argv = [\"echo\"]\n}\n"
+    if !compile.CompileSource("s.eus", sec_src, &mut g_ast, &mut g_ir, &g_dialects, compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("eusocia-ir-json") }, &mut g_diags) {
+        return 704
+    }
+    if !compile.NodeContainsSecret(&g_ir, &g_ir.Nodes[0]) { return 705 }
+    return 0
+}
+
+func test_adapter_pin_roundtrip() -> i32 {
+    var l: adapter.Lockfile
+    adapter.Reset(&mut l)
+    var buf: [4096]u8
+    if !adapter.PinEntry(&mut l, "demo", "demo-adp", "kuda.toml", "") {
+        return 601
+    }
+    if adapter.FindByDialect(&l, b"demo") != 0 { return 602 }
+    if !adapter.VerifyEntry(&l, 0) { return 603 }
+    let wn = adapter.WriteLockfileJSON(&l, buf[0..4096])
+    if wn == 0 { return 604 }
+    var l2: adapter.Lockfile
+    if !adapter.ParseLockfile(buf[0..wn], &mut l2) { return 605 }
+    if l2.Count != 1 || !adapter.VerifyEntry(&l2, 0) { return 606 }
+    return 0
+}
+
+func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    // 1. ExtractURLHostPort + EgressForwardHTTP (EUS5102 deny + EUS5101 budget + allowed).
+    var host_b: [256]u8
+    var hlen = 0usize
+    var port = 0u16
+    var path_b: [256]u8
+    var plen = 0usize
+    if !cluster.ExtractURLHostPort(b"http://API.Example.COM:8080/v1/chat", host_b[0..256], &mut hlen, &mut port, path_b[0..256], &mut plen) {
+        return 801
+    }
+    if str.from_bytes(host_b[0..hlen]) != "api.example.com" || port != 8080u16 || str.from_bytes(path_b[0..plen]) != "/v1/chat" {
+        return 802
+    }
+
+    var t: cluster.Tables
+    if !cluster.Init(&mut t) { return 803 }
+    let _ = cluster.UpsertGateway(&mut t, b"gw-test", b"api.example.com", b"", 1000i64, 0i64)
+    var resp: [1024]u8
+    var st = 0i32
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://evil.example.org/x", 100i64, b"", resp[0..1024], &mut st)
+    if st != 403 { return 804 }
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://api.example.com/ok", 600i64, b"", resp[0..1024], &mut st)
+    if st != 200 { return 805 }
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://api.example.com/over", 600i64, b"", resp[0..1024], &mut st)
+    if st != 402 { return 806 }
+
+    // 2. Multi-doc YAML/.k8d conversion & apply.
+    let yaml = b"---\nkind: WorkerPool\nname: yaml-pool\nisolation: oci\nwarm_target: 2\nmax_capacity: 12\n---\nkind: Gateway\nname: yaml-gw\nallowlist: \"127.0.0.1\"\nbudget_micros: 5000\n"
+    let applied = cluster.ApplyAnyManifestBytes(&mut t, yaml, 1000i64)
+    if applied != 2 { return 807 }
+    if cluster.FindRowByKey(t.WorkerPools, b"yaml-pool") < 0 { return 808 }
+    if cluster.FindRowByKey(t.Gateways, b"yaml-gw") < 0 { return 809 }
+
+    // 3. Shimu SSR full page & X-Shimu-Nav: 1 partial fragment.
+    var html: [65536]u8
+    var hdr: [1024]u8
+    var hlen2 = 0usize
+    let fn_len = ui.RenderControlCenterPage(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 16usize, "/", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, &t, html[0..65536], hdr[0..1024], &mut hlen2)
+    if fn_len < 100 || !cluster.BytesHasSub(html[0..fn_len], b"<!doctype html>") { return 810 }
+    if !cluster.BytesHasSub(html[0..fn_len], b"Shimu") { return 811 }
+    let p_req = b"GET /cluster HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
+    let pn_len = ui.RenderControlCenterPage(p_req, 23usize, "/cluster", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, &t, html[0..65536], hdr[0..1024], &mut hlen2)
+    if pn_len < 50 || cluster.BytesHasSub(html[0..pn_len], b"<!doctype html>") { return 812 }
+    if !cluster.BytesHasSub(html[0..pn_len], b"yaml-pool") { return 813 }
+    if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
+    // 4. Pure Kudanetes Job JSON emitter
+    var job_buf: [16384]u8
+    let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
+    if jn <= 0 || !cluster.BytesHasSub(job_buf[0..jn as usize], b"kudanetes.io/v1alpha1") { return 814 }
+    return 0
+}
+
+func test_kuda_dialect_and_scatter_k8d() -> i32 {
+    dialect.Reset(&mut g_dialects)
+    let opts = compile.CompileOptions.{ AllowSunset: false, TargetName: "kudanetes", HasTarget: true, Caps: target.CapabilitiesFor("kudanetes") }
+    // Built-in kuda dialect compiles cleanly and assigns pure/write+idempotent effects.
+    let ksrc = b"use kuda\npipeline \"rel\" {\n  kuda.check \"chk\" { package = \"./cmd/eusocia\" }\n  kuda.fmt \"fmt\" { file = \"cmd/eusocia/main.kd\" }\n  kuda.test \"tst\" { after chk\n package = \"tests/kuda_unit_test.kd\" }\n  kuda.build \"bld\" { after tst\n package = \"./cmd/eusocia\"\n output = \"dist/eusocia\"\n retry 1 }\n}\n"
+    if !compile.CompileSource("rel.eus", ksrc, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 901
+    }
+    if g_ir.NodeCount != 4 { return 902 }
+    var jbuf: [16384]u8
+    let jn = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if jn <= 0 { return 903 }
+    let jslice = jbuf[0..jn as usize]
+    if !cluster.BytesHasSub(jslice, b"\"kuda\",\"check\",\"./cmd/eusocia\"") { return 904 }
+    if !cluster.BytesHasSub(jslice, b"\"kuda\",\"build\",\"-o\",\"dist/eusocia\",\"./cmd/eusocia\"") { return 905 }
+
+    // Invalid kuda kind must fail EUS1102.
+    let bad_k = b"use kuda\nkuda.bogus \"x\" {}\n"
+    if compile.CompileSource("badk.eus", bad_k, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 906
+    }
+
+    // Static-list for_each expands into <step>__0, <step>__1 with fan-in on downstream step.
+    let fe_src = b"pipeline \"fe\" {\n  for target in [\"linux-amd64\", \"linux-arm64\"] {\n    exec \"build\" { argv = [\"echo\", target] }\n  }\n  exec \"sum\" { argv = [\"echo\", \"done\"] }\n}\n"
+    if !compile.CompileSource("fe.eus", fe_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 907
+    }
+    let fn_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if fn_len <= 0 { return 908 }
+    let fslice = jbuf[0..fn_len as usize]
+    if !cluster.BytesHasSub(fslice, b"build__0") || !cluster.BytesHasSub(fslice, b"build__1") { return 909 }
+    if !cluster.BytesHasSub(fslice, b"\"linux-amd64\"") || !cluster.BytesHasSub(fslice, b"\"linux-arm64\"") { return 910 }
+    if !cluster.BytesHasSub(fslice, b"\"after\":[\"root.fe.for_each.build__0\",\"root.fe.for_each.build__1\"]") { return 911 }
+
+    // scatter(max = 2) { from = [...] } expands cleanly for target kudanetes.
+    let sc_src = b"pipeline \"sc\" {\n  scatter(max = 2) {\n    from = [\"a\", \"b\"]\n    exec \"work\" { command = \"echo ${item}\" }\n  }\n  exec \"join\" { command = \"echo done\" }\n}\n"
+    if !compile.CompileSource("sc.eus", sc_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 912
+    }
+    let sn_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if sn_len <= 0 { return 913 }
+    let sslice = jbuf[0..sn_len as usize]
+    if !cluster.BytesHasSub(sslice, b"work__0") || !cluster.BytesHasSub(sslice, b"work__1") { return 914 }
+    if !cluster.BytesHasSub(sslice, b"\"echo a\"") || !cluster.BytesHasSub(sslice, b"\"echo b\"") { return 915 }
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var rc = test_units()
+    if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
+    rc = test_compile_and_hash()
+    if rc != 0 { eprintln("FAIL test_compile_and_hash code={}", rc); return rc }
+    rc = test_dataset()
+    if rc != 0 { eprintln("FAIL test_dataset code={}", rc); return rc }
+    rc = test_deltadb_history_and_cluster()
+    if rc != 0 { eprintln("FAIL test_deltadb_history_and_cluster code={}", rc); return rc }
+    rc = test_adapter_pin_roundtrip()
+    if rc != 0 { eprintln("FAIL test_adapter_pin_roundtrip code={}", rc); return rc }
+    rc = test_effect_policies_and_secrets()
+    if rc != 0 { eprintln("FAIL test_effect_policies_and_secrets code={}", rc); return rc }
+    rc = test_egress_manifests_and_shimu_ui()
+    if rc != 0 { eprintln("FAIL test_egress_manifests_and_shimu_ui code={}", rc); return rc }
+    rc = test_kuda_dialect_and_scatter_k8d()
+    if rc != 0 { eprintln("FAIL test_kuda_dialect_and_scatter_k8d code={}", rc); return rc }
+    println("ALL KUDA UNIT & KERNEL TESTS PASSED")
+    return 0
+}

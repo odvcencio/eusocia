@@ -1,0 +1,175 @@
+// Shimu-powered SSR + partial-navigation Control Center UI for Eusocia & Kudanetes (k8d).
+// Uses shimu.web.style, shimu.web.nav, and x.web escaping for safe CSP-clean HTML.
+pkg ui
+
+import (
+    kudanetes.cluster
+    eusocia.ir
+    shimu.web.nav
+    shimu.web.style
+    std.text
+    x.web
+)
+
+var g_shimu_css: [16384]u8
+var g_shimu_json: [32768]u8
+
+func ui_build_css() -> usize {
+    var n = style.Sheet(g_shimu_css[0..16384], b".k8d-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin:1.5rem 0}.k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem}.k8d-kpi{font:700 2rem/1.1 system-ui;color:#2354cc;margin:.25rem 0}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}.k8d-tbl{width:100%;border-collapse:collapse;margin:1rem 0;font-size:.95rem}.k8d-tbl th,.k8d-tbl td{padding:.55rem .75rem;border-bottom:1px solid #d5ddd6;text-align:left}.k8d-pill{display:inline-block;padding:.15rem .55rem;border-radius:99px;font:600 .78rem/1.3 ui-monospace,monospace;background:#e4edff;color:#183890}.k8d-pill-warn{background:#ffeed8;color:#9b3613}")
+    n = web.CssToken(g_shimu_css[0..16384], n, b"k8d", b"accent", b"#2354cc")
+    n = web.CssRule(g_shimu_css[0..16384], n, b"k8d", b"badge", b"letter-spacing", b"0.08em")
+    return n
+}
+
+func put_i64_html(mut out: []mut u8, pos: usize, v: i64) -> usize {
+    var nb: [32]u8
+    let s = text.FormatI64(v, nb[0..32]) ?? b"0"
+    return text.Put(out, pos, s)
+}
+
+func RenderControlCenterPage(
+    req_raw: []u8,
+    headers_off: usize,
+    route_path: str,
+    p: &ir.Program,
+    plan_hash: []u8,
+    runs_dir: str,
+    run_count: u64,
+    draining: bool,
+    ct: &cluster.Tables,
+    mut out: []mut u8,
+    mut hdr_out: []mut u8,
+    mut hdr_len: &mut usize,
+) -> usize {
+    let partial = nav.Partial(req_raw, headers_off)
+    *hdr_len = nav.NavHeaders(hdr_out, 0, partial, b"")
+
+    var title = b"Eusocia Control Center"
+    if route_path == "/cluster" { title = b"Kudanetes Cluster (k8d)" }
+    else if route_path == "/runs" { title = b"Eusocia Durable Runs" }
+
+    var n = 0usize
+    if partial {
+        n = text.Put(out, n, b"<title>")
+        n = web.Escaped(out, n, title)
+        n = text.Put(out, n, b"</title><main id='main' tabindex='-1'>")
+    } else {
+        let css_n = ui_build_css()
+        n = text.Put(out, n, b"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>")
+        n = web.Escaped(out, n, title)
+        n = text.Put(out, n, b"</title><style>")
+        n = text.Put(out, n, g_shimu_css[0..css_n])
+        n = text.Put(out, n, b"</style></head><body><header><a href='/' data-shimu-link class='brand'><svg width='26' height='26' viewBox='0 0 26 26' aria-hidden='true'><path fill='#2354cc' d='M13 0 26 13 13 26 0 13Z'/><path fill='#9bc8ff' d='M13 0 26 13 10 16Z'/></svg>Eusocia</a><nav aria-label='Primary'>")
+        n = nav.Link(out, n, b"/", b"Overview", route_path == "/", true)
+        n = nav.Link(out, n, b"/cluster", b"Cluster (k8d)", route_path == "/cluster", true)
+        n = nav.Link(out, n, b"/runs", b"Runs", route_path == "/runs", true)
+        n = nav.Link(out, n, b"/webmcp.json", b"WebMCP", false, false)
+        n = text.Put(out, n, b"</nav></header><main id='main' tabindex='-1'>")
+    }
+
+    if route_path == "/cluster" {
+        n = text.Put(out, n, b"<div class='eyebrow'>Kudanetes &middot; deltadb v0.6.0 &middot; pure Kuda 0.16.0</div><h1 style='font-size:2.6rem'>Cluster Topology</h1>")
+        n = text.Put(out, n, b"<div class='k8d-card'><strong>Status</strong><pre class='k8d-pre'>")
+        let sn = cluster.WriteStatusJSON(ct, g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..sn])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Nodes</strong><pre class='k8d-pre'>")
+        let nn = cluster.WriteResourceJSON(ct, "nodes", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..nn])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Worker Pools</strong><pre class='k8d-pre'>")
+        let pn = cluster.WriteResourceJSON(ct, "pools", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..pn])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Actors &amp; Sandboxes</strong><pre class='k8d-pre'>")
+        let an = cluster.WriteResourceJSON(ct, "actors", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..an])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Gateways (Egress &amp; Budgets)</strong><pre class='k8d-pre'>")
+        let gn = cluster.WriteResourceJSON(ct, "gateways", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..gn])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Watch Events</strong><pre class='k8d-pre'>")
+        let en = cluster.WriteEventsJSON(0u64, g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..en])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Job Steps</strong><pre class='k8d-pre'>")
+        let stn = cluster.WriteResourceJSON(ct, "steps", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..stn])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>CronJobs</strong><pre class='k8d-pre'>")
+        let crn = cluster.WriteResourceJSON(ct, "crons", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..crn])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Artifacts</strong><pre class='k8d-pre'>")
+        let arn = cluster.WriteResourceJSON(ct, "artifacts", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..arn])
+        n = text.Put(out, n, b"</pre></div>")
+
+        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Webhooks</strong><pre class='k8d-pre'>")
+        let whn = cluster.WriteResourceJSON(ct, "webhooks", g_shimu_json[0..g_shimu_json.len])
+        n = web.Escaped(out, n, g_shimu_json[0..whn])
+        n = text.Put(out, n, b"</pre></div>")
+    } else if route_path == "/runs" {
+        n = text.Put(out, n, b"<div class='eyebrow'>Durable Journal Plane</div><h1 style='font-size:2.6rem'>Workflow Runs</h1>")
+        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Persisted Runs</div><div class='k8d-kpi'>")
+        n = put_i64_html(out, n, run_count as i64)
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Runs Directory</div><p><code>")
+        n = web.Escaped(out, n, runs_dir.as_bytes())
+        n = text.Put(out, n, b"</code></p></div></div>")
+        n = text.Put(out, n, b"<p>Use <code>eusocia status --events &lt;run-id&gt;</code> or WebMCP <code>get_run_events</code> for full journal replay. Live SSE snapshots stream at <a href='/events'>/events</a>.</p>")
+    } else {
+        n = text.Put(out, n, b"<div class='eyebrow'>Pure Kuda 0.16.0 &middot; Shimu SSR Control Plane</div><h1 style='font-size:3rem'>")
+        let pname = ir.GetBytes(p, p.Metadata.Name)
+        if pname.len > 0 {
+            n = web.Escaped(out, n, pname)
+        } else {
+            n = text.Put(out, n, b"Workflow")
+        }
+        n = text.Put(out, n, b"</h1><p>Semantic Plan Hash: <code>")
+        n = web.Escaped(out, n, plan_hash)
+        n = text.Put(out, n, b"</code></p><div class='k8d-grid'>")
+        n = text.Put(out, n, b"<div class='k8d-card'><div>DAG Nodes</div><div class='k8d-kpi'>")
+        n = put_i64_html(out, n, p.NodeCount as i64)
+        n = text.Put(out, n, b"</div></div>")
+        n = text.Put(out, n, b"<div class='k8d-card'><div>Persisted Runs</div><div class='k8d-kpi'>")
+        n = put_i64_html(out, n, run_count as i64)
+        n = text.Put(out, n, b"</div></div>")
+        n = text.Put(out, n, b"<div class='k8d-card'><div>State</div><div class='k8d-kpi'>")
+        if draining {
+            n = text.Put(out, n, b"<span class='k8d-pill k8d-pill-warn'>draining</span>")
+        } else {
+            n = text.Put(out, n, b"<span class='k8d-pill'>ready</span>")
+        }
+        n = text.Put(out, n, b"</div></div></div>")
+
+        n = text.Put(out, n, b"<h2>Execution Graph</h2><table class='k8d-tbl'><thead><tr><th>Step ID</th><th>Kind</th><th>Label</th></tr></thead><tbody>")
+        for i in 0usize..p.NodeCount {
+            let nd = p.Nodes[i]
+            n = text.Put(out, n, b"<tr><td><code>")
+            n = web.Escaped(out, n, ir.GetBytes(p, nd.ID))
+            n = text.Put(out, n, b"</code></td><td><span class='k8d-pill'>")
+            n = web.Escaped(out, n, ir.GetBytes(p, nd.KindName))
+            n = text.Put(out, n, b"</span></td><td>")
+            n = web.Escaped(out, n, ir.GetBytes(p, nd.Label))
+            n = text.Put(out, n, b"</td></tr>")
+        }
+        n = text.Put(out, n, b"</tbody></table>")
+        n = text.Put(out, n, b"<p>WebMCP endpoint: <code>/mcp</code> &middot; Manifest: <a href='/webmcp.json'>/webmcp.json</a> &middot; Live SSE: <a href='/events'>/events</a> &middot; <a href='/cluster' data-shimu-link>Inspect Kudanetes Cluster</a></p>")
+    }
+
+    if partial {
+        n = text.Put(out, n, b"</main>")
+    } else {
+        n = text.Put(out, n, b"</main><footer><span>Eusocia + Kudanetes (k8d)</span><span>Rendered by Shimu v0.6.1 &middot; zero JS framework</span></footer></body></html>")
+    }
+    return n
+}

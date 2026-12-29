@@ -1,0 +1,163 @@
+// Built-in universal core@1 dialect registry and static adapter manifest schemas.
+pkg dialect
+
+struct KindInfo {
+    Dialect: str,
+    Name: str,
+    IsRegion: bool,
+    IsExecutable: bool,
+    RequiresLabel: bool,
+    RequiresMax: bool,
+    DefaultEffect: str,
+}
+
+func IsCoreRegionKind(name: str) -> bool {
+    return name == "pipeline" || name == "stage" || name == "group" ||
+        name == "parallel" || name == "matrix" || name == "scatter" ||
+        name == "race" || name == "loop" || name == "swarm" || name == "for" || name == "for_each"
+}
+
+func IsCoreExecKind(name: str) -> bool {
+    return name == "exec" || name == "shell" || name == "run" || name == "cell" ||
+        name == "container" || name == "verify" || name == "gate" || name == "worker" ||
+        name == "agent" || name == "task" || name == "step" || name == "job" ||
+        name == "join" || name == "route"
+}
+
+func IsCoreControlKind(name: str) -> bool {
+    return name == "approve" || name == "pause" || name == "subscribe"
+}
+
+func IsCoreKind(name: str) -> bool {
+    return IsCoreRegionKind(name) || IsCoreExecKind(name) || IsCoreControlKind(name) ||
+        name == "lifecycle" || name == "retention" || name == "telemetry"
+}
+
+func IsCoreLifecycleOrTelemetry(name: str) -> bool {
+    return name == "lifecycle" || name == "retention" || name == "telemetry"
+}
+
+func CoreDefaultEffect(name: str) -> str {
+    if name == "approve" { return "approval" }
+    if name == "pause" { return "pause" }
+    if name == "subscribe" { return "subscription" }
+    if name == "shell" || name == "exec" || name == "container" || name == "cell" || name == "run" {
+        return "execute"
+    }
+    return "pure"
+}
+
+func is_common_exec_attr(attr: str) -> bool {
+    return attr == "working_dir" || attr == "env" || attr == "inputs" || attr == "outputs" ||
+        attr == "artifacts" || attr == "cpu" || attr == "memory" || attr == "gpu" ||
+        attr == "partition" || attr == "account" || attr == "digest_mode" ||
+        attr == "when" || attr == "condition" || attr == "timeout" ||
+        attr == "retry" || attr == "cache" || attr == "budget" || attr == "on_interrupt"
+}
+
+// IsAllowedCoreAttr matches dialect/core/core.go KindSpec attributes.
+func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
+    if kind == "matrix" {
+        return true
+    }
+    if kind == "pipeline" {
+        return attr == "description" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when"
+    }
+    if kind == "stage" {
+        return attr == "description" || attr == "after" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when" || attr == "command" || attr == "argv" || attr == "working_dir"
+    }
+    if kind == "group" {
+        return attr == "description" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when"
+    }
+    if kind == "parallel" {
+        return attr == "description" || attr == "concurrency" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when"
+    }
+    if kind == "scatter" {
+        return attr == "max" || attr == "from" || attr == "concurrency" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when"
+    }
+    if kind == "race" {
+        return attr == "timeout" || attr == "budget"
+    }
+    if kind == "join" {
+        return attr == "ports" || attr == "outputs" || attr == "timeout" || attr == "condition" || attr == "when"
+    }
+    if kind == "route" {
+        return attr == "on" || attr == "yes" || attr == "no" || attr == "condition" || attr == "when"
+    }
+    if kind == "loop" {
+        return attr == "max" || attr == "seed" || attr == "until" || attr == "condition" || attr == "timeout" || attr == "budget" || attr == "retry"
+    }
+    if kind == "swarm" {
+        return attr == "description" || attr == "model" || attr == "concurrency" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when"
+    }
+    if kind == "worker" {
+        return is_common_exec_attr(attr) || attr == "description" || attr == "model" || attr == "command" || attr == "prompt" || attr == "notes"
+    }
+    if kind == "agent" {
+        return is_common_exec_attr(attr) || attr == "description" || attr == "model" || attr == "prompt" || attr == "instructions" || attr == "command" || attr == "tools"
+    }
+    if kind == "shell" || kind == "exec" {
+        return is_common_exec_attr(attr) || attr == "command" || attr == "argv"
+    }
+    if kind == "container" {
+        return is_common_exec_attr(attr) || attr == "image" || attr == "command" || attr == "argv"
+    }
+    if kind == "cell" {
+        return is_common_exec_attr(attr) || attr == "toolchain" || attr == "image" || attr == "workspace" ||
+            attr == "isolation" || attr == "multi_tenant" || attr == "network" || attr == "network_allowlist" ||
+            attr == "egress" || attr == "pids" || attr == "max_pids" || attr == "secrets" || attr == "command" || attr == "argv"
+    }
+    if kind == "verify" {
+        return attr == "command" || attr == "argv" || attr == "input" || attr == "inputs" || attr == "outputs" ||
+            attr == "working_dir" || attr == "env" || attr == "timeout" || attr == "retry" || attr == "cache" ||
+            attr == "budget" || attr == "when" || attr == "condition"
+    }
+    if kind == "gate" {
+        return attr == "require" || attr == "command" || attr == "argv" || attr == "evidence" || attr == "input" ||
+            attr == "inputs" || attr == "working_dir" || attr == "env" || attr == "timeout" || attr == "retry" ||
+            attr == "cache" || attr == "budget" || attr == "when" || attr == "condition"
+    }
+    if kind == "approve" {
+        return attr == "message" || attr == "evidence" || attr == "policy" || attr == "timeout" || attr == "when" || attr == "condition"
+    }
+    if kind == "subscribe" {
+        return attr == "run" || attr == "node" || attr == "when" || attr == "condition"
+    }
+    if kind == "pause" {
+        return attr == "message" || attr == "delay" || attr == "until" || attr == "signal" || attr == "evidence" ||
+            attr == "timeout" || attr == "when" || attr == "condition"
+    }
+    if kind == "lifecycle" {
+        return attr == "version" || attr == "status" || attr == "sunset_after" || attr == "sunset_at" || attr == "replaced_by" || attr == "reason"
+    }
+    if kind == "retention" {
+        return attr == "keep_detailed_runs" || attr == "keep_detailed_for" || attr == "rollup_by" || attr == "archive_source"
+    }
+    if kind == "telemetry" {
+        return attr == "capture_environment" || attr == "capture_step_timings" || attr == "capture_costs" || attr == "slow_step_warn" || attr == "tags"
+    }
+    return true
+}
+
+// First-class built-in kuda@1 dialect (kuda.check, kuda.fmt, kuda.build, kuda.test, kuda.run).
+func IsKudaKind(name: str) -> bool {
+    return name == "check" || name == "fmt" || name == "build" || name == "test" || name == "run"
+}
+
+func KudaDefaultEffects(name: str) -> []u8 {
+    if name == "check" || name == "fmt" {
+        return b"pure"
+    }
+    if name == "build" {
+        return b"filesystem.write,idempotent"
+    }
+    return b"execute"
+}
+
+func IsAllowedKudaAttr(kind: str, attr: str) -> bool {
+    let _ = kind
+    return is_common_exec_attr(attr) ||
+        attr == "package" || attr == "file" || attr == "target" || attr == "platform" ||
+        attr == "output" || attr == "out" || attr == "no_cache" || attr == "log_level" ||
+        attr == "seal" || attr == "args" || attr == "flags" || attr == "command" || attr == "argv"
+}
