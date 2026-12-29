@@ -27,9 +27,10 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.6.0
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.7.0
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
+dist/eusocia inspect .eusocia/runs/<run-id>/provenance.json
 dist/prbot demo clean                           # pure-Kuda pr-bot demo (zero Go, zero sh)
 
 # Multi-arch static release packaging (linux/amd64 + linux/arm64 + SHA256SUMS)
@@ -39,6 +40,8 @@ kuda run build.kd -- release
 dist/eusocia cluster self-check
 dist/eusocia cluster doctor
 dist/eusocia cluster submit pipeline.eus
+dist/eusocia cluster logs <job-id> --follow
+dist/eusocia cluster gc --dry-run
 ```
 
 `init` creates [pipeline.eus](examples/pipeline.eus) in the current directory and refuses to overwrite a file. The example runs `echo` from your path. On Windows, use a shell environment with an `echo` executable or change `argv` to a command on your path.

@@ -5,6 +5,7 @@ pkg history
 import (
     eusocia.journal
     std.crypto
+    std.fs as stdfs
     std.json
 )
 
@@ -16,7 +17,6 @@ var g_prov_steps: [32768]u8
 var g_prov_file: [65536]u8
 var g_prov_canon: [65536]u8
 var g_prov_path: [600]u8
-var g_prov_tmp: [620]u8
 
 func prov_bytes_to_hex(src: []u8, mut dst: []mut u8) -> usize {
     if dst.len < src.len * 2 { return 0 }
@@ -48,12 +48,7 @@ func prov_unquote(raw: []u8) -> []u8 {
 
 // ConstTimeHexEq compares two equal-length byte slices in constant time.
 func ConstTimeHexEq(a: []u8, b: []u8) -> bool {
-    if a.len != b.len { return false }
-    var diff = 0u8
-    for i in 0usize..a.len {
-        diff = diff | (a[i] ^ b[i])
-    }
-    return diff == 0u8
+    return crypto.ConstantTimeEq(a, b)
 }
 
 // Sha256Hex computes lowercase hex SHA-256 digest of data into hex_out (64 bytes).
@@ -64,39 +59,11 @@ func Sha256Hex(data: []u8, mut hex_out: []mut u8) -> usize {
     return prov_bytes_to_hex(dig.bytes[0..32], hex_out)
 }
 
-// HmacSha256Hex implements RFC 2104 HMAC-SHA256 using std.crypto.Sha256
-// (64-byte ipad 0x36 / opad 0x5c) and writes 64 lowercase hex characters.
+// HmacSha256Hex computes RFC 2104 HMAC-SHA256 via std.crypto.HmacSha256Hex
+// and writes 64 lowercase hex characters into hex_out.
 func HmacSha256Hex(key: []u8, msg: []u8, mut hex_out: []mut u8) -> usize {
     if hex_out.len < 64 { return 0 }
-    var kblock: [64]u8
-    for i in 0usize..64 { kblock[i] = 0u8 }
-    if key.len > 64 {
-        var kdig: crypto.Sha256Digest
-        crypto.Sha256Oneshot(key, &mut kdig)
-        for i in 0usize..32 { kblock[i] = kdig.bytes[i] }
-    } else {
-        for i in 0usize..key.len { kblock[i] = key[i] }
-    }
-    var ipad: [64]u8
-    var opad: [64]u8
-    for i in 0usize..64 {
-        ipad[i] = kblock[i] ^ 0x36u8
-        opad[i] = kblock[i] ^ 0x5cu8
-    }
-    var ist: crypto.Sha256State
-    crypto.Sha256Init(&mut ist)
-    crypto.Sha256Update(&mut ist, ipad[0..64])
-    crypto.Sha256Update(&mut ist, msg)
-    var idig: crypto.Sha256Digest
-    crypto.Sha256Final(&mut ist, &mut idig)
-
-    var ost: crypto.Sha256State
-    crypto.Sha256Init(&mut ost)
-    crypto.Sha256Update(&mut ost, opad[0..64])
-    crypto.Sha256Update(&mut ost, idig.bytes[0..32])
-    var odig: crypto.Sha256Digest
-    crypto.Sha256Final(&mut ost, &mut odig)
-    return prov_bytes_to_hex(odig.bytes[0..32], hex_out)
+    return crypto.HmacSha256Hex(key, msg, hex_out) ?? 0usize
 }
 
 // FileSha256Hex stream-hashes path into hex_out (returns 0 if missing or unreadable).
@@ -261,10 +228,8 @@ func WriteProvenanceForRun(
     let rdir = join_path(runs_dir, str.from_bytes(st.RunID[0..st.RunIDLen]), rdir_buf[0..512])
     let _ = fs.mkdir_all(rdir)
     let dst = join_path(rdir, "provenance.json", g_prov_path[0..600])
-    let tmp = join_path(rdir, "provenance.json.tmp", g_prov_tmp[0..620])
-    let wrote = fs.write_file(tmp, out_buf[0..n]) ?? 0usize
+    let wrote = stdfs.WriteFileAtomic(dst, out_buf[0..n]) ?? 0usize
     if wrote != n { return 0 }
-    let _ = fs.rename(tmp, dst)
     return n
 }
 
@@ -398,28 +363,14 @@ func VerifyProvenanceFile(path: str, hmac_key: []u8, mut msg_out: []mut u8) -> b
         let _ = copy_b(msg_out, b"provenance file not found")
         return false
     }
-    let fd = fs.open_ro(path) ?? -1i32
-    if fd < 0 {
-        let _ = copy_b(msg_out, b"cannot open provenance file")
+    let rr = stdfs.ReadFileAll(path, g_prov_file[0..g_prov_file.len])
+    if rr.err != 0 {
+        let _ = copy_b(msg_out, b"cannot read provenance file or file too large")
         return false
     }
-    let sz = fs.fsize(fd) ?? (g_prov_file.len as u64 + 1u64)
-    if sz == 0 || sz > (g_prov_file.len as u64) {
-        fs.close(fd)
+    if rr.val == 0 {
         let _ = copy_b(msg_out, b"provenance file empty or too large")
         return false
     }
-    let n = sz as usize
-    var off = 0usize
-    while off < n {
-        let got = fs.pread(fd, off as u64, g_prov_file[off..n]) ?? 0usize
-        if got == 0 {
-            fs.close(fd)
-            let _ = copy_b(msg_out, b"failed to read provenance file")
-            return false
-        }
-        off = off + got
-    }
-    fs.close(fd)
-    return VerifyProvenanceBytes(g_prov_file[0..n], hmac_key, msg_out)
+    return VerifyProvenanceBytes(g_prov_file[0..rr.val], hmac_key, msg_out)
 }
