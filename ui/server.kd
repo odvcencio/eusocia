@@ -448,6 +448,7 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
                 runs_dir,
                 count_runs(runs_dir),
                 g_draining,
+                cluster.CellProbeLandlockABI(),
                 &g_ui_cluster,
                 resp_buf[0..resp_buf.len],
                 hdr_b[0..1024],

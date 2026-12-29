@@ -24,20 +24,16 @@ jobs:
           SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
           test -n "$SEED"
           git clone --depth 1 https://github.com/odvcencio/kuda.git /tmp/kuda-src
-          if ! grep -q "proc_start_pipes" /tmp/kuda-src/kudac/standalone/runtime/process.kd 2>/dev/null; then
-            git -C /tmp/kuda-src fetch --depth 1 origin feat/native-proc-unix-cell
-            git -C /tmp/kuda-src checkout FETCH_HEAD
-          fi
           (cd /tmp/kuda-src && KUDA_BIN="$SEED" "$SEED" run build.kd -- build)
           install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch Kuda dependencies and build Kudanetes v0.4.0
+      - name: Fetch Kuda dependencies and build Kudanetes v0.5.0
         run: |
           kuda get github.com/odvcencio/deltadb@v0.6.0 --git
-          kuda get github.com/odvcencio/kudanetes@v0.4.0 --git
+          kuda get github.com/odvcencio/kudanetes@v0.5.0 --git
           kuda get github.com/odvcencio/shimu@v0.6.1 --git
-          git clone --depth 1 --branch v0.4.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
+          git clone --depth 1 --branch v0.5.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
           (cd /tmp/kudanetes && kuda run build.kd -- build)
 
       - name: Build, test, e2e, and verify zero Go/sh/py
