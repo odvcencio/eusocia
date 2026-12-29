@@ -181,7 +181,7 @@ def _run_e2e_in_tmp(tmp, b, oracle):
         # 8. DeltaDB cluster self-check & status (9 tables)
         run_cmd([b, "cluster", "self-check"], check=True)
         cs = json.loads(run_cmd([b, "cluster", "status"], check=True).stdout)
-        assert cs["ready"] is True and cs["tables"] == 9, cs
+        assert cs["ready"] is True and cs["tables"] == 12, cs
 
         # 8b. Frontier B: Persistent DeltaDB cluster orchestrator end-to-end
         cdir = os.path.join(tmp, "clust")
@@ -414,7 +414,7 @@ def _run_e2e_in_tmp(tmp, b, oracle):
                 return json.loads(urllib.request.urlopen(req, timeout=3.0).read().decode())
 
             ic = mcp_call("inspect_cluster")
-            assert ic["result"]["cluster"]["tables"] == 9, ic
+            assert ic["result"]["cluster"]["tables"] == 12, ic
 
             insp = mcp_call("inspect_workflow", {"environment": "local"})
             assert insp["result"]["node_count"] == 2, insp
@@ -682,6 +682,24 @@ def _run_e2e_in_tmp(tmp, b, oracle):
                 elapsed = time.time() - t_start
                 assert cr_out["target_id"] == "kudanetes" and cr_out["succeeded"] is True, cr_out
                 assert elapsed < 2.5, f"expected parallel race cancellation < 2.5s, took {elapsed:.2f}s"
+
+                # 16b. Enriched --target kudanetes lowering (timeout_ms, retries, gate)
+                rich_eus = os.path.join(tmp, "rich_k8d.eus")
+                open(rich_eus, "w").write(
+                    'exec "build" {\n'
+                    '  command = "echo build"\n'
+                    '  timeout = 5s\n'
+                    '  retry = 2\n'
+                    '}\n'
+                    'approve "ship" {\n'
+                    '  message = "ready to ship"\n'
+                    '}\n'
+                )
+                rich_j = json.loads(run_cmd([b, "emit", "--target", "kudanetes", rich_eus], check=True).stdout)
+                b_step = [s for s in rich_j["steps"] if "build" in s["id"]][0]
+                s_step = [s for s in rich_j["steps"] if "ship" in s["id"]][0]
+                assert b_step.get("timeout_ms") == 5000 and b_step.get("retries") == 2, b_step
+                assert s_step.get("gate") is True, s_step
             finally:
                 for pr in procs:
                     pr.terminate()

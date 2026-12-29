@@ -53,7 +53,7 @@ func CapabilitiesFor(name: str) -> ir.Capabilities {
         return ir.Capabilities.{
             StaticMatrix: true, BoundedScatter: true, TypedArtifacts: true, SecretHandles: true,
             Retry: true, Backoff: false, Race: true, BoundedLoop: false,
-            Approval: false, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: true,
+            Approval: true, EntityClaims: false, IsolatedWorkspace: true, CostAccounting: true,
             StructuredArgv: true, RunTelemetry: true, RetryFallback: false, InterruptPolicy: false,
         }
     }
@@ -321,6 +321,16 @@ func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
     json.Key(&mut w, dst, b"budget_micros")
     json.I64Val(&mut w, dst, budget)
 
+    // Emit top-level isolation if any node specifies isolation = "...".
+    for i in 0usize..p.NodeCount {
+        let iso = find_attr_str(p, &p.Nodes[i], "isolation")
+        if iso.len > 0 {
+            json.Key(&mut w, dst, b"isolation")
+            json.StrVal(&mut w, dst, iso)
+            break
+        }
+    }
+
     json.Key(&mut w, dst, b"steps")
     json.ArrBegin(&mut w, dst)
     for i in 0usize..p.NodeCount {
@@ -345,6 +355,27 @@ func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
 
         json.Key(&mut w, dst, b"race")
         json.BoolVal(&mut w, dst, node_in_race_region(p, &n))
+
+        if n.Controls.HasTimeout && n.Controls.TimeoutNs > 0 {
+            var tms = n.Controls.TimeoutNs / 1000000i64
+            if tms < 1i64 { tms = 1i64 }
+            json.Key(&mut w, dst, b"timeout_ms")
+            json.I64Val(&mut w, dst, tms)
+        }
+        if n.Controls.HasRetry && n.Controls.RetryAdditional > 0u32 {
+            json.Key(&mut w, dst, b"retries")
+            json.I64Val(&mut w, dst, n.Controls.RetryAdditional as i64)
+        }
+        let kn = ir.GetStr(p, n.KindName)
+        if kn == "approve" || kn == "pause" {
+            json.Key(&mut w, dst, b"gate")
+            json.BoolVal(&mut w, dst, true)
+        }
+        let tmpl_s = find_attr_str(p, &n, "template")
+        if tmpl_s.len > 0 {
+            json.Key(&mut w, dst, b"template")
+            json.StrVal(&mut w, dst, tmpl_s)
+        }
 
         let argv_ex = find_node_attr_expr(p, &n, "argv")
         let cmd_ex = find_node_attr_expr(p, &n, "command")

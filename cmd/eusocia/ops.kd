@@ -222,7 +222,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
         }
         let _ = journal.RecordEvent(opts.RunsDir, &mut g_run_state, "run_started", b"", b"running", b"")
         var http_st = 0i32
-        let rn = cluster.HttpCall(
+        let rn = cluster.HttpCallFollowRedirect(
             cluster_addr,
             b"POST",
             b"/api/v1/jobs/submit",

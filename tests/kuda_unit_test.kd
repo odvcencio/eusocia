@@ -150,7 +150,7 @@ func test_adapter_pin_roundtrip() -> i32 {
     return 0
 }
 
-func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /net:rw, /clock:ro {
+func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     // 1. ExtractURLHostPort + EgressForwardHTTP (EUS5102 deny + EUS5101 budget + allowed).
     var host_b: [256]u8
     var hlen = 0usize
@@ -194,6 +194,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /net:rw, /clock:ro
     let pn_len = ui.RenderControlCenterPage(p_req, 23usize, "/cluster", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, &t, html[0..65536], hdr[0..1024], &mut hlen2)
     if pn_len < 50 || cluster.BytesHasSub(html[0..pn_len], b"<!doctype html>") { return 812 }
     if !cluster.BytesHasSub(html[0..pn_len], b"yaml-pool") { return 813 }
+    if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
     // 4. Pure Kudanetes Job JSON emitter
     var job_buf: [16384]u8
     let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
@@ -201,7 +202,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /net:rw, /clock:ro
     return 0
 }
 
-func main() -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
     rc = test_compile_and_hash()
