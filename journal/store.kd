@@ -4,6 +4,7 @@ pkg journal
 import (
     std.json
     std.time
+    std.uuid
 )
 
 const (
@@ -135,7 +136,17 @@ func FindOrAddNode(s: &mut RunState, node_id: []u8) -> usize {
     return idx
 }
 
-func NewRunID(mut out: []mut u8) -> usize uses /clock:ro {
+func NewRunID(mut out: []mut u8) -> usize uses /clock:ro, /rand:ro {
+    let ur = uuid.V4()
+    if ur.err == 0 {
+        let pos = copy_fixed(out, b"run-")
+        if pos < out.len {
+            let fr = uuid.Format(ur.val, out[pos..out.len])
+            if fr.err == 0 {
+                return pos + fr.val
+            }
+        }
+    }
     let r1 = clock.mono_ns() ^ (clock.wall_ns() * 0x9e3779b97f4a7c15u64) ^ ((os.pid() as u64) << 16)
     let now_s = clock.wall_ns() / 1000000000u64
     let hex = b"0123456789abcdef"

@@ -159,6 +159,20 @@ func find_kuda_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
     return ""
 }
 
+func count_json_array_items(arr: []u8) -> i64 {
+    if arr.len < 2 || arr[0] != 91u8 { return 0i64 }
+    var cnt = 0i64
+    var pos = json.SkipWs(arr, 1)
+    while pos < arr.len && arr[pos] != 93u8 {
+        if arr[pos] == 44u8 { pos = json.SkipWs(arr, pos + 1); continue }
+        let rv = json.ReadValue(arr, pos)
+        if rv.err != 0 { break }
+        cnt = cnt + 1i64
+        pos = json.SkipWs(arr, rv.val.end)
+    }
+    return cnt
+}
+
 func json_bool_field(doc: []u8, key: []u8) -> bool {
     let f = json.Field(doc, key)
     if f.err != 0 { return false }
@@ -312,10 +326,36 @@ func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:ro, /proc:exec, /ne
     var tok_str = ""
     let has_ep = resolve_cluster_conn(dir, "auto", "", ep_buf[0..256], tok_buf[0..256], &mut ep_str, &mut tok_str)
     var reachable = false
+    var c_ver_b: [64]u8
+    var c_ver_n = 0usize
+    var c_repos = 0i64
+    var c_last_ev = 0u64
     if has_ep && ep_str.len > 0 {
         var hst = 0i32
-        let _ = cluster.HttpCall(ep_str, b"GET", b"/healthz", tok_str.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut hst)
+        let hn = cluster.HttpCall(ep_str, b"GET", b"/healthz", tok_str.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut hst)
         reachable = hst == 200
+        if reachable {
+            if hn > 0 {
+                c_ver_n = copy_bytes_into(c_ver_b[0..64], json_str_or_raw(g_ops_tmp[0..hn], b"version"))
+            }
+            var cst = 0i32
+            let cn = cluster.HttpCallFollowRedirect(ep_str, b"GET", b"/v2/_catalog", tok_str.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut cst)
+            if cst == 200 && cn > 0 {
+                let rf = json.Field(g_ops_tmp[0..cn], b"repositories")
+                if rf.err == 0 && g_ops_tmp[rf.val.start] == 91u8 {
+                    c_repos = count_json_array_items(g_ops_tmp[rf.val.start..rf.val.end])
+                }
+            }
+            var est = 0i32
+            let en = cluster.HttpCallFollowRedirect(ep_str, b"GET", b"/api/v1/events?limit=1", tok_str.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut est)
+            if est == 200 && en > 0 {
+                let lf = json.Field(g_ops_tmp[0..en], b"last_id")
+                if lf.err == 0 {
+                    let lv = text.ParseInt(g_ops_tmp[lf.val.start..lf.val.end]) ?? 0i64
+                    if lv > 0 { c_last_ev = lv as u64 }
+                }
+            }
+        }
     }
 
     if format == "json" {
@@ -337,6 +377,12 @@ func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:ro, /proc:exec, /ne
         json.StrVal(&mut w, g_out[0..g_out.len], ep_str.as_bytes())
         json.Key(&mut w, g_out[0..g_out.len], b"cluster_reachable")
         json.BoolVal(&mut w, g_out[0..g_out.len], reachable)
+        json.Key(&mut w, g_out[0..g_out.len], b"cluster_version")
+        json.StrVal(&mut w, g_out[0..g_out.len], c_ver_b[0..c_ver_n])
+        json.Key(&mut w, g_out[0..g_out.len], b"cluster_catalog_repos")
+        json.I64Val(&mut w, g_out[0..g_out.len], c_repos)
+        json.Key(&mut w, g_out[0..g_out.len], b"cluster_latest_event_id")
+        json.U64Val(&mut w, g_out[0..g_out.len], c_last_ev)
         json.ObjEnd(&mut w, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..w.pos]))
     } else {
@@ -348,6 +394,11 @@ func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:ro, /proc:exec, /ne
         println("adapter_lock:      {}", str.from_bytes(lock_status))
         println("cluster_endpoint:  {}", ep_str)
         println("cluster_reachable: {}", reachable)
+        if reachable {
+            println("cluster_version:   {}", str.from_bytes(c_ver_b[0..c_ver_n]))
+            println("cluster_repos:     {}", c_repos)
+            println("cluster_last_ev:   {}", c_last_ev)
+        }
     }
     return 0
 }
@@ -1190,7 +1241,7 @@ func cmd_cron(start_i: usize, argc: usize) -> i32 uses /fs:rw, /env:ro, /io/stdo
 
     if sub == "install" {
         if path.len == 0 { eprintln("eusocia cron install: missing <file.eus>"); return 2 }
-        let _ = fs.mkdir_all(unit_dir)
+        let _ = stdfs.EnsureDir(unit_dir)
         let svc_hdr = b"[Unit]\nDescription=Eusocia scheduled workflow\n\n[Service]\nType=oneshot\nExecStart=eusocia run "
         var sp = 0usize
         for k in 0usize..svc_hdr.len { g_ops_tmp[sp] = svc_hdr[k]; sp = sp + 1 }
@@ -1218,8 +1269,8 @@ func cmd_cron(start_i: usize, argc: usize) -> i32 uses /fs:rw, /env:ro, /io/stdo
         return 0
     }
     if sub == "remove" {
-        fs.unlink(svc_path)
-        fs.unlink(tmr_path)
+        let _ = stdfs.RemoveIfExists(svc_path)
+        let _ = stdfs.RemoveIfExists(tmr_path)
         println("removed {} and {}", svc_path, tmr_path)
         return 0
     }
@@ -1503,7 +1554,7 @@ func cmd_cache(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /io/std
     }
     if sub == "serve" { return cache.Serve(dir, listen, ro) }
     if sub == "gc" {
-        let _ = fs.mkdir_all(dir)
+        let _ = stdfs.EnsureDir(dir)
         println("cache gc complete: {}", dir)
         return 0
     }
@@ -1650,7 +1701,7 @@ func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec
     return ui.Serve(str.from_bytes(abuf[0..ap]), &g_ir, path, runs_dir, redact)
 }
 
-func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var addr = "127.0.0.1:7892"
     var secret = ""
@@ -1712,6 +1763,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "backup" { return cmd_cluster_backup(i, argc) }
     if sub == "restore" { return cmd_cluster_restore(i, argc) }
     if sub == "status" { return cmd_cluster_status(i, argc) }
+    if sub == "top" { return cmd_cluster_top(i, argc) }
     if sub == "gc" { return cmd_cluster_gc(i, argc) }
     if sub == "logs" { return cmd_cluster_logs(i, argc) }
     if sub == "events" { return cmd_cluster_events(i, argc) }
@@ -2150,16 +2202,13 @@ func pid_is_alive(pid: i32) -> bool uses /proc:exec {
 }
 
 func file_size_if_exists(path: str, mut exists_out: &mut bool) -> u64 uses /fs:ro {
-    if !fs.exists(path) {
+    let r = stdfs.FileSize(path)
+    if r.err != 0 {
         *exists_out = false
         return 0u64
     }
     *exists_out = true
-    let fd = fs.open_ro(path) ?? -1i32
-    if fd < 0 { return 0u64 }
-    let sz = fs.fsize(fd) ?? 0u64
-    fs.close(fd)
-    return sz
+    return r.val
 }
 
 func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
@@ -2244,8 +2293,8 @@ func cmd_cluster_down(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exe
     let ep_path = join_sub(dir, b".k8d/endpoint", ep_path_b[0..600])
     let pid = read_pid_file(dir)
     if pid <= 0 {
-        fs.unlink(pid_path)
-        fs.unlink(ep_path)
+        let _ = stdfs.RemoveIfExists(pid_path)
+        let _ = stdfs.RemoveIfExists(ep_path)
         println("eusocia cluster down: no running server found in {}", dir)
         return 0
     }
@@ -2267,8 +2316,8 @@ func cmd_cluster_down(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exe
             }
         }
     }
-    fs.unlink(pid_path)
-    fs.unlink(ep_path)
+    let _ = stdfs.RemoveIfExists(pid_path)
+    let _ = stdfs.RemoveIfExists(ep_path)
     println("stopped k8d server (pid={})", pid)
     return 0
 }
@@ -2601,6 +2650,201 @@ func cmd_cluster_status(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     println("nodes:           {}", nodes_v)
     println("jobs/runs:       {}", runs_v)
     println("registry_images: {}", imgs_v)
+    return 0
+}
+
+func cmd_cluster_top(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_only = false
+    var json_mode = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && arg == "--local" { local_only = true }
+        else if flags && arg == "--json" { json_mode = true }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster top: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster top: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster top: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster top: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else {
+            eprintln("eusocia cluster top: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster top: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    var mode = "local"
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var endpoint = cdir
+    var st_len = 0usize
+    var ev_len = 0usize
+    var cat_len = 0usize
+
+    if use_remote {
+        mode = "remote"
+        endpoint = r_addr
+        var st = 0i32
+        st_len = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/status", r_tok.as_bytes(), b"", b"", g_ops_tmp[0..g_ops_tmp.len], &mut st)
+        if st < 200 || st >= 300 || st_len == 0 {
+            eprintln("eusocia cluster top: status request failed (http {})", st)
+            return 1
+        }
+        var est = 0i32
+        ev_len = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/events?limit=5", r_tok.as_bytes(), b"", b"", g_run_out[0..g_run_out.len], &mut est)
+        if est < 200 || est >= 300 { ev_len = 0 }
+        var cst = 0i32
+        cat_len = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/v2/_catalog", r_tok.as_bytes(), b"", b"", g_prov_buf[0..g_prov_buf.len], &mut cst)
+        if cst < 200 || cst >= 300 { cat_len = 0 }
+    } else {
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster top: failed to open state in {}", cdir)
+            return 1
+        }
+        st_len = cluster.WriteStatusJSON(&t, g_ops_tmp[0..g_ops_tmp.len])
+        var last_id = 0u64
+        ev_len = cluster.WriteClusterEventsJSON(0u64, 5usize, g_run_out[0..g_run_out.len], &mut last_id)
+        cat_len = cluster.WriteRegistryCatalogJSON(&t, g_prov_buf[0..g_prov_buf.len])
+    }
+
+    let st_doc = g_ops_tmp[0..st_len]
+    let rev_v = text.ParseInt(json_str_or_raw(st_doc, b"revision")) ?? 0i64
+    var counts_raw = b"{}"
+    let cf = json.Field(st_doc, b"counts")
+    if cf.err == 0 && st_doc[cf.val.start] == 123u8 {
+        counts_raw = st_doc[cf.val.start..cf.val.end]
+    }
+    let nodes_v = text.ParseInt(json_str_or_raw(counts_raw, b"nodes")) ?? 0i64
+    let actors_v = text.ParseInt(json_str_or_raw(counts_raw, b"actors")) ?? 0i64
+    let jobs_v = text.ParseInt(json_str_or_raw(counts_raw, b"runs")) ?? 0i64
+    let imgs_v = text.ParseInt(json_str_or_raw(counts_raw, b"registry_images")) ?? 0i64
+
+    var repos_arr = b"[]"[0..2]
+    if cat_len > 0 {
+        let rf = json.Field(g_prov_buf[0..cat_len], b"repositories")
+        if rf.err == 0 && rf.val.start < cat_len && g_prov_buf[rf.val.start] == 91u8 {
+            repos_arr = g_prov_buf[rf.val.start..rf.val.end]
+        }
+    }
+
+    var ev_arr = b"[]"[0..2]
+    if ev_len > 0 {
+        let ef = json.Field(g_run_out[0..ev_len], b"events")
+        if ef.err == 0 && ef.val.start < ev_len && g_run_out[ef.val.start] == 91u8 {
+            ev_arr = g_run_out[ef.val.start..ef.val.end]
+        }
+    }
+
+    if json_mode {
+        var w = json.JsonInit(g_out.len)
+        json.ObjBegin(&mut w, g_out[0..g_out.len])
+        json.Key(&mut w, g_out[0..g_out.len], b"mode")
+        json.StrVal(&mut w, g_out[0..g_out.len], mode.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"endpoint")
+        json.StrVal(&mut w, g_out[0..g_out.len], endpoint.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"revision")
+        json.I64Val(&mut w, g_out[0..g_out.len], rev_v)
+        json.Key(&mut w, g_out[0..g_out.len], b"nodes")
+        json.I64Val(&mut w, g_out[0..g_out.len], nodes_v)
+        json.Key(&mut w, g_out[0..g_out.len], b"actors")
+        json.I64Val(&mut w, g_out[0..g_out.len], actors_v)
+        json.Key(&mut w, g_out[0..g_out.len], b"jobs")
+        json.I64Val(&mut w, g_out[0..g_out.len], jobs_v)
+        json.Key(&mut w, g_out[0..g_out.len], b"registry_images")
+        json.I64Val(&mut w, g_out[0..g_out.len], imgs_v)
+        json.Key(&mut w, g_out[0..g_out.len], b"repositories")
+        if w.pos + repos_arr.len < g_out.len {
+            w.pos = w.pos + copy_bytes_into(g_out[w.pos..g_out.len], repos_arr)
+        } else {
+            json.ArrBegin(&mut w, g_out[0..g_out.len])
+            json.ArrEnd(&mut w, g_out[0..g_out.len])
+        }
+        json.Key(&mut w, g_out[0..g_out.len], b"recent_events")
+        if w.pos + ev_arr.len < g_out.len {
+            w.pos = w.pos + copy_bytes_into(g_out[w.pos..g_out.len], ev_arr)
+        } else {
+            json.ArrBegin(&mut w, g_out[0..g_out.len])
+            json.ArrEnd(&mut w, g_out[0..g_out.len])
+        }
+        json.ObjEnd(&mut w, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..w.pos]))
+        return 0
+    }
+
+    println("cluster top  mode={}  endpoint={}  revision={}", mode, endpoint, rev_v)
+    println("nodes:           {}", nodes_v)
+    println("actors:          {}", actors_v)
+    println("jobs/runs:       {}", jobs_v)
+    println("registry_images: {}", imgs_v)
+    print("repositories:    ")
+    if repos_arr.len > 2 {
+        var rpos = json.SkipWs(repos_arr, 1)
+        var rfirst = true
+        while rpos < repos_arr.len && repos_arr[rpos] != 93u8 {
+            if repos_arr[rpos] == 44u8 { rpos = json.SkipWs(repos_arr, rpos + 1); continue }
+            let rv = json.ReadValue(repos_arr, rpos)
+            if rv.err != 0 { break }
+            var rraw = repos_arr[rv.val.start..rv.val.end]
+            if rraw.len >= 2 && rraw[0] == 34u8 && rraw[rraw.len - 1] == 34u8 {
+                rraw = rraw[1..rraw.len - 1]
+            }
+            if !rfirst { print(", ") }
+            print("{}", str.from_bytes(rraw))
+            rfirst = false
+            rpos = json.SkipWs(repos_arr, rv.val.end)
+        }
+        println("")
+    } else {
+        println("(none)")
+    }
+    println("recent_events:")
+    if ev_len > 0 && ev_arr.len > 2 {
+        let _ = print_cluster_events_human(g_run_out[0..ev_len])
+    } else {
+        println("  (none)")
+    }
     return 0
 }
 

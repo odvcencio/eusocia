@@ -42,7 +42,7 @@ func copy_s(mut dst: []mut u8, src: []u8) -> usize {
     return n
 }
 
-func Serve(listen_addr: str, secret: str, p: &ir.Program, source_path: str, runs_dir: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func Serve(listen_addr: str, secret: str, p: &ir.Program, source_path: str, runs_dir: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
         eprintln("eusocia serve: bind failed on {}", listen_addr)

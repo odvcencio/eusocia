@@ -27,7 +27,7 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.9.0
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.10.0
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
 dist/eusocia inspect .eusocia/runs/<run-id>/provenance.json
@@ -39,6 +39,7 @@ kuda run build.kd -- release
 # Built-in `eusocia cluster` commands backed by kudanetes.cluster
 dist/eusocia cluster up --detach
 dist/eusocia cluster status
+dist/eusocia cluster top
 dist/eusocia cluster backup state.bak.tbs1
 dist/eusocia cluster restore state.bak.tbs1
 dist/eusocia cluster down
