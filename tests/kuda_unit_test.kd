@@ -201,6 +201,11 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     if !cluster.BytesHasSub(html[0..pn_len], b"landlock_abi") || !cluster.BytesHasSub(html[0..pn_len], b"token-mint") { return 816 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Built-in OCI Registry") || !cluster.BytesHasSub(html[0..pn_len], b"demo:v1") { return 817 }
+    if !cluster.BytesHasSub(html[0..pn_len], b"Recent Cluster Events") { return 818 }
+    // 3b. WebMCP manifest contains get_cluster_events (16 tools total).
+    var man_buf: [8192]u8
+    let mn = ui.WriteWebMCPManifest(man_buf[0..8192], "/mcp")
+    if mn == 0 || !cluster.BytesHasSub(man_buf[0..mn], b"\"get_cluster_events\"") { return 819 }
     // 4. Pure Kudanetes Job JSON emitter
     var job_buf: [16384]u8
     let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
@@ -420,6 +425,24 @@ func test_provenance_and_warm_pool() -> i32 {
     let _ = cluster.UpsertNode(&mut ct, b"n-snap", b"127.0.0.1", 4, 0, b"local", 1000, b"Ready")
     let sn = cluster.EncodeSnapshotBytes(g_unit_snap[0..g_unit_snap.len])
     if sn < 14 || !cluster.HasTBS1Magic(g_unit_snap[0..sn]) { return 1035 }
+    // 9. std.hex-backed Sha256Hex / provenance hex64 validation.
+    var sha_hex: [64]u8
+    if history.Sha256Hex(b"", sha_hex[0..64]) != 64 { return 1036 }
+    if str.from_bytes(sha_hex[0..64]) != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" { return 1037 }
+    var bad_prov: [4096]u8
+    let bp_n = history.WriteProvenanceJSON(
+        b"run-b1", b"pipe", b"abc123", b"ok", b"envfp", b"", 0i64,
+        b"[]", b"", bad_prov[0..4096],
+    )
+    if bp_n == 0 { return 1038 }
+    let marker = b"payload_sha256\":\""
+    var flipped_hex = false
+    for i in 0usize..bp_n - marker.len {
+        var m = true
+        for j in 0usize..marker.len { if bad_prov[i + j] != marker[j] { m = false; break } }
+        if m { bad_prov[i + marker.len] = 103u8; flipped_hex = true; break }
+    }
+    if !flipped_hex || history.VerifyProvenanceBytes(bad_prov[0..bp_n], b"", msg[0..256]) { return 1039 }
     return 0
 }
 

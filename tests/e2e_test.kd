@@ -617,9 +617,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         return fail("webmcp.json", g_http[0..hn])
     }
     let tools_f = json.Field(g_http[0..hn], b"tools")
-    if tools_f.err != 0 || count_json_array_objects(g_http[tools_f.val.start..tools_f.val.end]) != 15 {
+    if tools_f.err != 0 || count_json_array_objects(g_http[tools_f.val.start..tools_f.val.end]) != 16 || !b_has(g_http[0..hn], b"\"get_cluster_events\"") {
         kill_bg(ui_pid)
-        return fail("expected 15 webmcp tools", g_http[0..hn])
+        return fail("expected 16 webmcp tools including get_cluster_events", g_http[0..hn])
     }
     hn = cluster.HttpCall(ui_addr, b"GET", b"/", b"", b"", b"", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"<!doctype html>") || !b_has(g_http[0..hn], b"Shimu") {
@@ -629,7 +629,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     hn = cluster.HttpCall(ui_addr, b"GET", b"/runs", b"", b"", b"", g_http[0..g_http.len], &mut hst)
     if hst != 200 { kill_bg(ui_pid); return fail("Shimu /runs", g_http[0..hn]) }
     hn = cluster.HttpCall(ui_addr, b"GET", b"/cluster", b"", b"", b"", g_http[0..g_http.len], &mut hst)
-    if hst != 200 || !b_has(g_http[0..hn], b"Cluster Topology") || !b_has(g_http[0..hn], b"landlock_abi") || !b_has(g_http[0..hn], b"token-mint") {
+    if hst != 200 || !b_has(g_http[0..hn], b"Cluster Topology") || !b_has(g_http[0..hn], b"landlock_abi") || !b_has(g_http[0..hn], b"token-mint") || !b_has(g_http[0..hn], b"Recent Cluster Events") {
         kill_bg(ui_pid)
         return fail("Shimu /cluster", g_http[0..hn])
     }
@@ -649,11 +649,16 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         kill_bg(ui_pid)
         return fail("X-Shimu-Nav partial /cluster", g_http[0..hn])
     }
-    // WebMCP JSON-RPC: inspect_cluster & -32009 revision conflict
+    // WebMCP JSON-RPC: inspect_cluster, get_cluster_events & -32009 revision conflict
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_cluster\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":14") {
         kill_bg(ui_pid)
         return fail("MCP inspect_cluster", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_cluster_events\",\"arguments\":{\"since\":0,\"limit\":10}}}", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"\"events\":[") || !b_has(g_http[0..hn], b"\"last_id\":") {
+        kill_bg(ui_pid)
+        return fail("MCP get_cluster_events", g_http[0..hn])
     }
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"start\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"\"status\":\"waiting\"") {
@@ -1118,6 +1123,83 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if !b_has(g_out[0..out_n], b"LIFECYCLE_OK") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("run --cluster auto missing LIFECYCLE_OK", g_out[0..out_n])
+        }
+
+        // 13j. v0.9.0 `eusocia cluster events` (JSON, --since filtering, human mode)
+        var cev: [5]str
+        cev[0] = "cluster"; cev[1] = "events"; cev[2] = "--dir"; cev[3] = lc_dir; cev[4] = "--json"
+        if !must_ok("cluster events --json", b, cev[0..5], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"job.submitted") || !b_has(g_out[0..out_n], b"job.completed") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster events expected job.submitted and job.completed", g_out[0..out_n])
+        }
+        var ev_last_b: [32]u8
+        let ev_last_n = b_copy(ev_last_b[0..32], json_str(g_out[0..out_n], b"last_id"))
+        if ev_last_n == 0 {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster events missing last_id", g_out[0..out_n])
+        }
+        var cev_since: [7]str
+        cev_since[0] = "cluster"; cev_since[1] = "events"; cev_since[2] = "--dir"; cev_since[3] = lc_dir
+        cev_since[4] = "--since"; cev_since[5] = str.from_bytes(ev_last_b[0..ev_last_n]); cev_since[6] = "--json"
+        if !must_ok("cluster events --since last_id", b, cev_since[0..7], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"events\":[]") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster events --since last_id expected empty events", g_out[0..out_n])
+        }
+
+        // 13k. v0.9.0 `eusocia cluster exec <actor_id> -- <cmd...>` (stdout + exit code propagation)
+        var lc_ep_b: [256]u8
+        let lc_ep_n = read_file_all(join_p(lc_dir, b".k8d/endpoint", g_tmp[0..256]), lc_ep_b[0..256])
+        var lc_tk_b: [256]u8
+        let lc_tk_n = read_file_all(join_p(lc_dir, b".k8d/token", g_tmp[0..256]), lc_tk_b[0..256])
+        if lc_ep_n <= 0 || lc_tk_n <= 0 {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("missing lifecycle .k8d/endpoint or token", b"")
+        }
+        var lc_ep_end = lc_ep_n as usize
+        while lc_ep_end > 0 && (lc_ep_b[lc_ep_end - 1] == 10u8 || lc_ep_b[lc_ep_end - 1] == 13u8 || lc_ep_b[lc_ep_end - 1] == 32u8) { lc_ep_end = lc_ep_end - 1 }
+        var lc_tk_end = lc_tk_n as usize
+        while lc_tk_end > 0 && (lc_tk_b[lc_tk_end - 1] == 10u8 || lc_tk_b[lc_tk_end - 1] == 13u8 || lc_tk_b[lc_tk_end - 1] == 32u8) { lc_tk_end = lc_tk_end - 1 }
+        let lc_ep = str.from_bytes(lc_ep_b[0..lc_ep_end])
+        let lc_tk = lc_tk_b[0..lc_tk_end]
+        let ex_manifest = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Template\",\"metadata\":{\"name\":\"exec-tmpl\"},\"spec\":{\"pool\":\"default\"}}"
+        var ex_st = 0i32
+        let _ = cluster.HttpCall(lc_ep, b"POST", b"/api/v1/apply", lc_tk, b"application/json", ex_manifest, g_http[0..g_http.len], &mut ex_st)
+        let ex_claim_n = cluster.HttpCall(lc_ep, b"POST", b"/api/v1/claims", lc_tk, b"application/json", b"{\"id\":\"exec-claim-1\",\"template\":\"exec-tmpl\",\"pool\":\"default\"}", g_http[0..g_http.len], &mut ex_st)
+        var ex_aid_b: [128]u8
+        let ex_aid_n = b_copy(ex_aid_b[0..128], json_str(g_http[0..ex_claim_n], b"actor_id"))
+        if ex_st != 200 || ex_aid_n == 0 {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("failed to claim actor for cluster exec test", g_http[0..ex_claim_n])
+        }
+        let ex_aid = str.from_bytes(ex_aid_b[0..ex_aid_n])
+        var cexec: [8]str
+        cexec[0] = "cluster"; cexec[1] = "exec"; cexec[2] = ex_aid
+        cexec[3] = "--dir"; cexec[4] = lc_dir; cexec[5] = "--"
+        cexec[6] = "/bin/echo"; cexec[7] = "eusocia-exec-ok"
+        if !must_ok("cluster exec echo", b, cexec[0..8], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"eusocia-exec-ok") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster exec missing eusocia-exec-ok", g_out[0..out_n])
+        }
+        var cexec_nz: [9]str
+        cexec_nz[0] = "cluster"; cexec_nz[1] = "exec"; cexec_nz[2] = ex_aid
+        cexec_nz[3] = "--dir"; cexec_nz[4] = lc_dir; cexec_nz[5] = "--"
+        cexec_nz[6] = "/bin/sh"; cexec_nz[7] = "-c"; cexec_nz[8] = "exit 7"
+        let nz_rc = run_cmd(b, cexec_nz[0..9], &mut out_n)
+        if nz_rc != 7 {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
         var cbak: [5]str

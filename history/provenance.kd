@@ -6,6 +6,7 @@ import (
     eusocia.journal
     std.crypto
     std.fs as stdfs
+    std.hex
     std.json
 )
 
@@ -19,24 +20,11 @@ var g_prov_canon: [65536]u8
 var g_prov_path: [600]u8
 
 func prov_bytes_to_hex(src: []u8, mut dst: []mut u8) -> usize {
-    if dst.len < src.len * 2 { return 0 }
-    let hex = b"0123456789abcdef"
-    for i in 0usize..src.len {
-        let b = src[i]
-        dst[i * 2] = hex[(b >> 4) as usize]
-        dst[i * 2 + 1] = hex[(b & 15u8) as usize]
-    }
-    return src.len * 2
+    return hex.Encode(src, dst) ?? 0usize
 }
 
 func prov_is_hex64(s: []u8) -> bool {
-    if s.len != 64 { return false }
-    for i in 0usize..64 {
-        let c = s[i]
-        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
-        if !ok { return false }
-    }
-    return true
+    return s.len == 64 && hex.IsValid(s)
 }
 
 func prov_unquote(raw: []u8) -> []u8 {

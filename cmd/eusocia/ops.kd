@@ -1714,6 +1714,8 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "status" { return cmd_cluster_status(i, argc) }
     if sub == "gc" { return cmd_cluster_gc(i, argc) }
     if sub == "logs" { return cmd_cluster_logs(i, argc) }
+    if sub == "events" { return cmd_cluster_events(i, argc) }
+    if sub == "exec" { return cmd_cluster_exec(i, argc) }
 
     var dir = "."
     var format = "text"
@@ -1885,11 +1887,6 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         }
         print("{}", str.from_bytes(g_out[0..n]))
         if g_out[n - 1] != 10u8 { println("") }
-        return 0
-    }
-    if sub == "events" {
-        let n = cluster.WriteEventsJSON(since_rev, g_out[0..g_out.len])
-        println("{}", str.from_bytes(g_out[0..n]))
         return 0
     }
     if sub == "fork" {
@@ -2096,7 +2093,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, backup, restore, gc, logs, images, apply, get, submit, self-check, doctor)", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, backup, restore, gc, logs, events, exec, images, apply, get, submit, self-check, doctor)", sub)
     return 2
 }
 
@@ -2945,6 +2942,343 @@ func cmd_cluster_logs(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
         clock.sleep_ms(300u32)
     }
     return 0
+}
+
+func print_cluster_events_human(doc: []u8) -> u64 uses /io/stdout:wo {
+    var last_id = 0u64
+    let lf = json.Field(doc, b"last_id")
+    if lf.err == 0 {
+        let lv = text.ParseInt(doc[lf.val.start..lf.val.end]) ?? 0i64
+        if lv > 0 { last_id = lv as u64 }
+    }
+    let ef = json.Field(doc, b"events")
+    if ef.err != 0 || doc[ef.val.start] != 91u8 {
+        return last_id
+    }
+    var sb: [1024]u8
+    var db: [1024]u8
+    var pos = json.SkipWs(doc, ef.val.start + 1)
+    while pos < ef.val.end && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let ev = doc[rv.val.start..rv.val.end]
+        var id_s = b"0"
+        let idf = json.Field(ev, b"id")
+        if idf.err == 0 {
+            id_s = ev[idf.val.start..idf.val.end]
+            let iv = text.ParseInt(id_s) ?? 0i64
+            if iv > 0 && (iv as u64) > last_id { last_id = iv as u64 }
+        }
+        let kind_s = json_str_or_raw(ev, b"kind")
+        let sn = unescape_json_str(json_str_or_raw(ev, b"subject"), sb[0..1024])
+        let dn = unescape_json_str(json_str_or_raw(ev, b"detail"), db[0..1024])
+        if dn > 0 {
+            println("#{}  {}  {}  {}", str.from_bytes(id_s), str.from_bytes(kind_s), str.from_bytes(sb[0..sn]), str.from_bytes(db[0..dn]))
+        } else {
+            println("#{}  {}  {}", str.from_bytes(id_s), str.from_bytes(kind_s), str.from_bytes(sb[0..sn]))
+        }
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+    return last_id
+}
+
+func cmd_cluster_events(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var since_id = 0u64
+    var limit = 0usize
+    var follow = false
+    var json_mode = false
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags && (arg == "--follow" || arg == "-f") { follow = true }
+        else if flags && arg == "--json" { json_mode = true }
+        else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster events: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--since" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster events: missing --since value"); return 2 }
+            let sv = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            if sv > 0 { since_id = sv as u64 }
+        } else if flags && str.starts_with(arg, "--since=") {
+            let sv = text.ParseInt(str.slice(arg, 8, arg.len).as_bytes()) ?? 0i64
+            if sv > 0 { since_id = sv as u64 }
+        } else if flags && arg == "--limit" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster events: missing --limit value"); return 2 }
+            let lv = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            if lv > 0 { limit = lv as usize }
+        } else if flags && str.starts_with(arg, "--limit=") {
+            let lv = text.ParseInt(str.slice(arg, 8, arg.len).as_bytes()) ?? 0i64
+            if lv > 0 { limit = lv as usize }
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster events: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster events: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster events: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else {
+            eprintln("eusocia cluster events: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if server_addr.len > 0 {
+        if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+            eprintln("eusocia cluster events: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+            return 1
+        }
+        use_remote = true
+    } else {
+        use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    }
+
+    var cursor = since_id
+    if !use_remote {
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster events: failed to open state in {}", cdir)
+            return 1
+        }
+        var last_id = cursor
+        let en = cluster.WriteClusterEventsJSON(cursor, limit, g_out[0..g_out.len], &mut last_id)
+        if json_mode {
+            println("{}", str.from_bytes(g_out[0..en]))
+        } else {
+            let _ = print_cluster_events_human(g_out[0..en])
+        }
+        return 0
+    }
+
+    var nb: [32]u8
+    var path_b: [256]u8
+    while true {
+        var pp = copy_bytes_into(path_b[0..256], b"/api/v1/events?since=")
+        pp = pp + copy_bytes_into(path_b[pp..256], text.FormatU64(cursor, nb[0..32]) ?? b"0")
+        if limit > 0 {
+            pp = pp + copy_bytes_into(path_b[pp..256], b"&limit=")
+            pp = pp + copy_bytes_into(path_b[pp..256], text.FormatU64(limit as u64, nb[0..32]) ?? b"0")
+        }
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", path_b[0..pp], r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 {
+            eprintln("eusocia cluster events: remote request failed (http {})", http_st)
+            return 1
+        }
+        let doc = g_out[0..rn]
+        if json_mode {
+            var next_cursor = cursor
+            let lf = json.Field(doc, b"last_id")
+            if lf.err == 0 {
+                let lv = text.ParseInt(doc[lf.val.start..lf.val.end]) ?? 0i64
+                if lv > 0 && (lv as u64) > next_cursor { next_cursor = lv as u64 }
+            }
+            if !follow || next_cursor > cursor {
+                println("{}", str.from_bytes(doc))
+            }
+            cursor = next_cursor
+        } else {
+            let next_cursor = print_cluster_events_human(doc)
+            if next_cursor > cursor { cursor = next_cursor }
+        }
+        if !follow { return 0 }
+        clock.sleep_ms(300u32)
+    }
+    return 0
+}
+
+func cmd_cluster_exec(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var actor_id = ""
+    var local_mode = false
+    var json_mode = false
+    var cmd_args: [32]str
+    var cmd_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if !flags {
+            if cmd_cnt < 32 { cmd_args[cmd_cnt] = arg; cmd_cnt = cmd_cnt + 1 }
+        } else if arg == "--" {
+            flags = false
+        } else if arg == "--local" {
+            local_mode = true
+        } else if arg == "--json" {
+            json_mode = true
+        } else if arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster exec: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster exec: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster exec: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster exec: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if actor_id.len == 0 && !str.starts_with(arg, "-") {
+            actor_id = arg
+        } else if actor_id.len > 0 {
+            if cmd_cnt < 32 { cmd_args[cmd_cnt] = arg; cmd_cnt = cmd_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster exec: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if actor_id.len == 0 || cmd_cnt == 0 {
+        eprintln("usage: eusocia cluster exec <actor_id> [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json] -- <cmd...>")
+        return 2
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_mode {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster exec: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    if !use_remote {
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster exec: failed to open state in {}", cdir)
+            return 1
+        }
+        let prev_rev = t.Revision
+        var slen = 0usize
+        let rc = cluster.ExecInActor(cdir, &mut t, actor_id.as_bytes(), cmd_args[0..cmd_cnt], 0i64, b"", g_run_out[0..g_run_out.len], &mut slen)
+        if t.Revision != prev_rev {
+            let _ = cluster.Save(cdir)
+        }
+        if json_mode {
+            var w = json.JsonInit(g_out.len)
+            json.ObjBegin(&mut w, g_out[0..g_out.len])
+            json.Key(&mut w, g_out[0..g_out.len], b"actor_id")
+            json.StrVal(&mut w, g_out[0..g_out.len], actor_id.as_bytes())
+            json.Key(&mut w, g_out[0..g_out.len], b"exit_code")
+            json.I64Val(&mut w, g_out[0..g_out.len], rc as i64)
+            json.Key(&mut w, g_out[0..g_out.len], b"stdout")
+            json.StrVal(&mut w, g_out[0..g_out.len], g_run_out[0..slen])
+            json.Key(&mut w, g_out[0..g_out.len], b"stderr")
+            json.StrVal(&mut w, g_out[0..g_out.len], b"")
+            json.ObjEnd(&mut w, g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else if slen > 0 {
+            print("{}", str.from_bytes(g_run_out[0..slen]))
+        }
+        return rc
+    }
+
+    var w = json.JsonInit(g_ops_tmp.len)
+    json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"actor_id")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], actor_id.as_bytes())
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"argv")
+    json.ArrBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    for k in 0usize..cmd_cnt {
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], cmd_args[k].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+
+    var http_st = 0i32
+    let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/actors/exec", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+    if http_st <= 0 {
+        eprintln("eusocia cluster exec: remote request to {} failed", r_addr)
+        return 1
+    }
+    let resp = g_out[0..rn]
+    var exit_code = 1i32
+    let ef = json.Field(resp, b"exit_code")
+    if ef.err == 0 {
+        exit_code = (text.ParseInt(resp[ef.val.start..ef.val.end]) ?? 1i64) as i32
+    } else if http_st >= 200 && http_st < 300 {
+        exit_code = 0i32
+    }
+    if json_mode {
+        println("{}", str.from_bytes(resp))
+        if http_st < 200 || http_st >= 300 { return 1 }
+        return exit_code
+    }
+    if http_st < 200 || http_st >= 300 {
+        let er_raw = json_str_or_raw(resp, b"stderr")
+        if er_raw.len > 0 {
+            let en = unescape_json_str(er_raw, g_run_out[0..g_run_out.len])
+            if en > 0 { eprintln("{}", str.from_bytes(g_run_out[0..en])) }
+            else { eprintln("{}", str.from_bytes(resp)) }
+        } else {
+            eprintln("{}", str.from_bytes(resp))
+        }
+        return 1
+    }
+    let out_raw = json_str_or_raw(resp, b"stdout")
+    if out_raw.len > 0 {
+        let sn = unescape_json_str(out_raw, g_run_out[0..g_run_out.len])
+        if sn > 0 { print("{}", str.from_bytes(g_run_out[0..sn])) }
+    }
+    let er_raw = json_str_or_raw(resp, b"stderr")
+    if er_raw.len > 0 {
+        let en = unescape_json_str(er_raw, g_run_out[0..g_run_out.len])
+        if en > 0 { eprint("{}", str.from_bytes(g_run_out[0..en])) }
+    }
+    return exit_code
 }
 
 func cmd_inspect(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
