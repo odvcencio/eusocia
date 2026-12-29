@@ -227,6 +227,25 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     var job_buf: [16384]u8
     let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
     if jn <= 0 || !cluster.BytesHasSub(job_buf[0..jn as usize], b"kudanetes.io/v1alpha1") { return 814 }
+
+    // 5. v0.12.0 scoped workload secrets metadata + redaction integration.
+    if cluster.UpsertSecret(&mut t, b"EUS_UT_KEY", b"prod", b"eus-unit-secret-42", 2000i64) < 0 { return 821 }
+    if cluster.UpsertSecret(&mut t, b"bad secret!", b"prod", b"x", 2000i64) >= 0 { return 822 }
+    var sec_meta: [2048]u8
+    let smn = cluster.WriteSecretsMetadataJSON(&t, sec_meta[0..2048])
+    if smn == 0 || !cluster.BytesHasSub(sec_meta[0..smn], b"\"name\":\"EUS_UT_KEY\"") { return 823 }
+    if !cluster.BytesHasSub(sec_meta[0..smn], b"\"namespace\":\"prod\"") { return 824 }
+    if !cluster.BytesHasSub(sec_meta[0..smn], b"\"value_sha256\":\"") { return 825 }
+    if cluster.BytesHasSub(sec_meta[0..smn], b"eus-unit-secret-42") { return 826 }
+    var scrub_buf: [256]u8
+    let raw_out = b"prefix eus-unit-secret-42 suffix eus-unit-secret-42!"
+    for k in 0usize..raw_out.len { scrub_buf[k] = raw_out[k] }
+    var svals: [1]str
+    svals[0] = "eus-unit-secret-42"
+    let sln = cluster.ScrubSecretsInPlace(scrub_buf[0..256], raw_out.len, svals[0..1])
+    if str.from_bytes(scrub_buf[0..sln]) != "prefix [REDACTED] suffix [REDACTED]!" { return 827 }
+    if !cluster.DeleteSecret(&mut t, b"EUS_UT_KEY") { return 828 }
+    if cluster.DeleteSecret(&mut t, b"EUS_UT_KEY") { return 829 }
     return 0
 }
 
