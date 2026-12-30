@@ -21,10 +21,12 @@ import (
     std.base64
     std.env
     std.fs as stdfs
+    std.hex
     std.json
     std.plan9 as p9
     std.text
     std.url
+    std.uuid
 )
 
 var g_run_state: journal.RunState
@@ -1776,6 +1778,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "secret" { return cmd_cluster_secret(i, argc) }
     if sub == "factotum" { return cmd_cluster_factotum(i, argc) }
     if sub == "9p" { return cmd_cluster_9p(i, argc) }
+    if sub == "cpu" { return cmd_cluster_cpu(i, argc) }
 
     var dir = "."
     var format = "text"
@@ -2153,7 +2156,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, secret, factotum, 9p, images, apply, get, submit, self-check, doctor)", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, secret, factotum, 9p, cpu, images, apply, get, submit, self-check, doctor)", sub)
     return 2
 }
 
@@ -4298,9 +4301,336 @@ func cmd_cluster_9p(start_i: usize, argc: usize) -> i32 uses /fs:ro, /net:rw, /e
     return 2
 }
 
-func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+struct CpuP9Conn {
+    Fd: i32,
+    RxLen: usize,
+    RxBuf: [32768]u8,
+    State: p9.ExportDirState,
+}
+
+var g_cpu_conns: [4]CpuP9Conn
+var g_cpu_resp: [32768]u8
+var g_cpu_http_req: [65536]u8
+var g_cpu_http_resp: [262144]u8
+var g_fact_bin: [65536]u8
+var g_fact_hex: [131072]u8
+var g_fact_nonce: [64]u8
+
+func cpu_absolutize_path(path: str, mut dst: []mut u8) -> str uses /env:ro {
+    if path.len > 0 && path.as_bytes()[0] == 47u8 {
+        return path
+    }
+    let pwd = env.GetOr("PWD", ".")
+    var rel = path
+    if str.starts_with(rel, "./") { rel = str.slice(rel, 2, rel.len) }
+    if rel == "." || rel.len == 0 { return pwd }
+    return join_sub(pwd, rel.as_bytes(), dst)
+}
+
+func cpu_close_conn(idx: usize) uses /net:rw {
+    if g_cpu_conns[idx].Fd >= 0 {
+        net.close(g_cpu_conns[idx].Fd)
+        g_cpu_conns[idx].Fd = -1i32
+    }
+    g_cpu_conns[idx].RxLen = 0
+    p9.ExportDirInit(&mut g_cpu_conns[idx].State)
+}
+
+func cpu_service_p9(lfd: i32, root_dir: str, read_only: bool) -> bool uses /fs:rw, /net:rw, /clock:ro {
+    var did = false
+    for _ in 0usize..4 {
+        let cfd = net.accept_timeout(lfd, 0u32) ?? -1i32
+        if cfd < 0 { break }
+        var slot = -1i32
+        for i in 0usize..4 {
+            if g_cpu_conns[i].Fd < 0 { slot = i as i32; break }
+        }
+        if slot < 0 { net.close(cfd); break }
+        let idx = slot as usize
+        g_cpu_conns[idx].Fd = cfd
+        g_cpu_conns[idx].RxLen = 0
+        p9.ExportDirInit(&mut g_cpu_conns[idx].State)
+        did = true
+    }
+    for i in 0usize..4 {
+        let fd = g_cpu_conns[i].Fd
+        if fd < 0 { continue }
+        for _ in 0usize..16 {
+            let rx_len = g_cpu_conns[i].RxLen
+            if rx_len < 32768 {
+                let rr = net.try_read(fd, g_cpu_conns[i].RxBuf[rx_len..32768])
+                if rr.err == 0 {
+                    if rr.val == 0 {
+                        cpu_close_conn(i)
+                        break
+                    }
+                    g_cpu_conns[i].RxLen = rx_len + rr.val
+                } else if rr.err != 11 {
+                    cpu_close_conn(i)
+                    break
+                }
+            }
+            let avail = g_cpu_conns[i].RxLen
+            if avail < 4 { break }
+            var pos: usize = 0
+            let fsize_r = p9.GetU32(g_cpu_conns[i].RxBuf[0..avail], 0, &mut pos)
+            if fsize_r.err != 0 { cpu_close_conn(i); break }
+            let fsize = fsize_r.val as usize
+            if fsize < p9.P9_HDR_SIZE || fsize > 32768 { cpu_close_conn(i); break }
+            if avail < fsize { break }
+            let hr = p9.ExportDirHandleFrame(
+                root_dir,
+                read_only,
+                &mut g_cpu_conns[i].State,
+                g_cpu_conns[i].RxBuf[0..fsize],
+                g_cpu_resp[0..32768],
+            )
+            let rem = avail - fsize
+            for k in 0usize..rem {
+                g_cpu_conns[i].RxBuf[k] = g_cpu_conns[i].RxBuf[fsize + k]
+            }
+            g_cpu_conns[i].RxLen = rem
+            if hr.err == 0 && hr.val > 0 {
+                let wr = p9.WriteFrame(fd, g_cpu_resp[0..hr.val], 5000u32)
+                if wr.err != 0 { cpu_close_conn(i); break }
+            }
+            did = true
+        }
+    }
+    return did
+}
+
+func cpu_http_body(raw: []u8, mut status_out: &mut i32) -> []u8 {
+    *status_out = 0i32
+    var hdr_end = 0usize
+    var found = false
+    for i in 0usize..raw.len {
+        if i + 3 < raw.len && raw[i] == 13u8 && raw[i + 1] == 10u8 && raw[i + 2] == 13u8 && raw[i + 3] == 10u8 {
+            hdr_end = i + 4
+            found = true
+            break
+        }
+    }
+    if raw.len >= 12 && bytes_equal(raw[0..5], b"HTTP/") {
+        *status_out = (text.ParseInt(raw[9..12]) ?? 0i64) as i32
+    }
+    if !found { return b"" }
+    return raw[hdr_end..raw.len]
+}
+
+func cmd_cluster_cpu(start_i: usize, argc: usize) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = "auto"
+    var token = ""
+    var mount_dir = ""
+    var isolation = "local"
+    var rw = false
+    var cmd_args: [64]str
+    var cmd_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--rw" {
+            rw = true
+        } else if flags && arg == "--mount" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cpu: missing --mount value"); return 2 }
+            mount_dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--mount=") {
+            mount_dir = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cpu: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cpu: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cpu: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--isolation" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster cpu: missing --isolation value"); return 2 }
+            isolation = os.argv(i)
+        } else if flags && str.starts_with(arg, "--isolation=") {
+            isolation = str.slice(arg, 12, arg.len)
+        } else if flags && str.starts_with(arg, "-") {
+            eprintln("eusocia cluster cpu: unexpected flag {}", arg)
+            return 2
+        } else {
+            if cmd_cnt < 64 { cmd_args[cmd_cnt] = arg; cmd_cnt = cmd_cnt + 1 }
+        }
+        i = i + 1
+    }
+    if mount_dir.len == 0 || cmd_cnt == 0 {
+        eprintln("usage: eusocia cluster cpu --mount <dir> [--rw] [--server <addr>] [--token <tok>] [--dir <dir>] [--isolation <mode>] -- <cmd...>")
+        return 2
+    }
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+        eprintln("eusocia cluster cpu: no running server found (pass --server <addr> or run eusocia cluster up)")
+        return 1
+    }
+    var abs_mount_b: [512]u8
+    let abs_mount = cpu_absolutize_path(mount_dir, abs_mount_b[0..512])
+    if !fs.exists(abs_mount) {
+        eprintln("eusocia cluster cpu: mount directory does not exist: {}", abs_mount)
+        return 1
+    }
+    let lr = net.listen("127.0.0.1:0")
+    if lr.err != 0 || lr.val < 0 {
+        eprintln("eusocia cluster cpu: failed to bind ephemeral 9P listener (err={})", lr.err)
+        return 1
+    }
+    let lfd = lr.val
+    defer {
+        for ci in 0usize..4 { cpu_close_conn(ci) }
+        net.close(lfd)
+    }
+    let pr = net.local_port(lfd)
+    if pr.err != 0 || pr.val == 0u16 {
+        eprintln("eusocia cluster cpu: failed to query local port (err={})", pr.err)
+        return 1
+    }
+    for ci in 0usize..4 {
+        g_cpu_conns[ci].Fd = -1i32
+        g_cpu_conns[ci].RxLen = 0
+        p9.ExportDirInit(&mut g_cpu_conns[ci].State)
+    }
+
+    var nb: [16]u8
+    var maddr_b: [64]u8
+    var mp = copy_bytes_into(maddr_b[0..64], b"127.0.0.1:")
+    mp = mp + copy_bytes_into(maddr_b[mp..64], text.FormatU64(pr.val as u64, nb[0..16]) ?? b"0")
+    let maddr = maddr_b[0..mp]
+
+    var eff_iso = isolation
+    if eff_iso.len == 0 || eff_iso == "oci" || eff_iso == "auto" { eff_iso = "local" }
+
+    var w = json.JsonInit(g_ops_tmp.len)
+    json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"apiVersion")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"kudanetes.io/v1alpha1")
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"kind")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"Job")
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"name")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"cpu-mount")
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"isolation")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_iso.as_bytes())
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"allowlist")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"*")
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"p9_mount")
+    json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"addr")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], maddr)
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"rw")
+    json.BoolVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], rw)
+    json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"steps")
+    json.ArrBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"id")
+    json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"cpu")
+    json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"argv")
+    json.ArrBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    for ci in 0usize..cmd_cnt {
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], cmd_args[ci].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.ArrEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+    if w.overflow {
+        eprintln("eusocia cluster cpu: command payload too large")
+        return 1
+    }
+
+    let cfd_r = net.dial_timeout(r_addr, 5000u32)
+    if cfd_r.err != 0 || cfd_r.val < 0 {
+        eprintln("eusocia cluster cpu: failed to connect to server {}", r_addr)
+        return 1
+    }
+    let hfd = cfd_r.val
+    defer net.close(hfd)
+
+    var cl_b: [32]u8
+    let cl_s = text.FormatU64(w.pos as u64, cl_b[0..32]) ?? b"0"
+    var hp = copy_bytes_into(g_cpu_http_req[0..g_cpu_http_req.len], b"POST /api/v1/jobs/submit HTTP/1.1\r\nHost: ")
+    hp = hp + copy_bytes_into(g_cpu_http_req[hp..g_cpu_http_req.len], r_addr.as_bytes())
+    hp = hp + copy_bytes_into(g_cpu_http_req[hp..g_cpu_http_req.len], b"\r\nContent-Type: application/json\r\nContent-Length: ")
+    hp = hp + copy_bytes_into(g_cpu_http_req[hp..g_cpu_http_req.len], cl_s)
+    if r_tok.len > 0 {
+        hp = hp + copy_bytes_into(g_cpu_http_req[hp..g_cpu_http_req.len], b"\r\nX-Kudanetes-Token: ")
+        hp = hp + copy_bytes_into(g_cpu_http_req[hp..g_cpu_http_req.len], r_tok.as_bytes())
+    }
+    hp = hp + copy_bytes_into(g_cpu_http_req[hp..g_cpu_http_req.len], b"\r\nConnection: close\r\n\r\n")
+    hp = hp + copy_bytes_into(g_cpu_http_req[hp..g_cpu_http_req.len], g_ops_tmp[0..w.pos])
+    let wn = net.write_timeout(hfd, g_cpu_http_req[0..hp], 5000u32) ?? 0usize
+    if wn != hp {
+        eprintln("eusocia cluster cpu: failed to send job request")
+        return 1
+    }
+
+    var hlen = 0usize
+    var eof = false
+    for _ in 0usize..12000 {
+        let did_p9 = cpu_service_p9(lfd, abs_mount, !rw)
+        if hlen < g_cpu_http_resp.len {
+            let rr = net.try_read(hfd, g_cpu_http_resp[hlen..g_cpu_http_resp.len])
+            if rr.err == 0 {
+                if rr.val == 0 { eof = true; break }
+                hlen = hlen + rr.val
+            } else if rr.err != 11 {
+                eof = true
+                break
+            }
+        } else {
+            break
+        }
+        if !did_p9 { clock.sleep_ms(5u32) }
+    }
+    if !eof && hlen == 0 {
+        eprintln("eusocia cluster cpu: timed out waiting for job completion")
+        return 124
+    }
+    var http_st = 0i32
+    let resp = cpu_http_body(g_cpu_http_resp[0..hlen], &mut http_st)
+    if http_st < 200 || http_st >= 300 {
+        eprintln("eusocia cluster cpu: server returned status={} {}", http_st, str.from_bytes(resp))
+        return 1
+    }
+    let sf = json.Field(resp, b"stdout")
+    if sf.err == 0 && sf.val.end - sf.val.start >= 2 {
+        let raw_so = resp[sf.val.start + 1..sf.val.end - 1]
+        let sn = unescape_json_str(raw_so, g_out[0..g_out.len])
+        if sn > 0 { print("{}", str.from_bytes(g_out[0..sn])) }
+    }
+    let stf = json.Field(resp, b"status")
+    if stf.err == 0 && stf.val.end - stf.val.start >= 2 {
+        if bytes_equal(resp[stf.val.start + 1..stf.val.end - 1], b"ok") {
+            return 0
+        }
+    }
+    return 1
+}
+
+func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if start_i >= argc {
-        eprintln("usage: eusocia cluster factotum sign <secret> <payload> [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+        eprintln("usage: eusocia cluster factotum <sign|verify|seal|open> [args...] [--ns <ns>] [--nonce-hex <hex>] [--aad <aad>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
         return 2
     }
     let action = os.argv(start_i)
@@ -4309,6 +4639,8 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
     var server_addr = ""
     var token = ""
     var ns_arg = ""
+    var nonce_hex_arg = ""
+    var aad_arg = ""
     var local_only = false
     var json_mode = false
     var pos_args: [8]str
@@ -4354,6 +4686,20 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
             ns_arg = str.slice(arg, 5, arg.len)
         } else if flags && str.starts_with(arg, "--namespace=") {
             ns_arg = str.slice(arg, 12, arg.len)
+        } else if flags && (arg == "--nonce-hex" || arg == "--nonce") {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster factotum: missing --nonce-hex value"); return 2 }
+            nonce_hex_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--nonce-hex=") {
+            nonce_hex_arg = str.slice(arg, 12, arg.len)
+        } else if flags && str.starts_with(arg, "--nonce=") {
+            nonce_hex_arg = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--aad" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster factotum: missing --aad value"); return 2 }
+            aad_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--aad=") {
+            aad_arg = str.slice(arg, 6, arg.len)
         } else if !(flags && str.starts_with(arg, "-")) {
             if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
         } else {
@@ -4362,18 +4708,17 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
         }
         i = i + 1
     }
-    if action != "sign" {
-        eprintln("eusocia cluster factotum: unknown action {} (want sign)", action)
+    if action != "sign" && action != "verify" && action != "seal" && action != "open" {
+        eprintln("eusocia cluster factotum: unknown action {} (want sign, verify, seal, or open)", action)
         return 2
     }
-    if pos_cnt < 2 {
-        eprintln("usage: eusocia cluster factotum sign <secret> <payload> [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+    if pos_cnt < 1 {
+        eprintln("usage: eusocia cluster factotum <sign|verify|seal|open> <secret> ...")
         return 2
     }
     let sname = pos_args[0]
-    let payload = pos_args[1]
     if !cluster.IsValidSecretName(sname.as_bytes()) {
-        eprintln("eusocia cluster factotum sign: invalid secret name")
+        eprintln("eusocia cluster factotum {}: invalid secret name", action)
         return 2
     }
     var eff_ns = ns_arg
@@ -4387,7 +4732,7 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
     if !local_only {
         if server_addr.len > 0 {
             if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
-                eprintln("eusocia cluster factotum sign: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                eprintln("eusocia cluster factotum {}: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", action, dir)
                 return 1
             }
             use_remote = true
@@ -4396,6 +4741,271 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
         }
     }
 
+    if action == "sign" {
+        if pos_cnt < 2 {
+            eprintln("usage: eusocia cluster factotum sign <secret> <payload> [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+            return 2
+        }
+        let payload = pos_args[1]
+        if use_remote {
+            var w = json.JsonInit(g_ops_tmp.len)
+            json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"secret")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"payload")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], payload.as_bytes())
+            json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+            if w.overflow {
+                eprintln("eusocia cluster factotum sign: payload too large")
+                return 1
+            }
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/factotum/sign", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster factotum sign: remote request failed (http {})", http_st)
+                return 1
+            }
+            if json_mode {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                let sig = json_str_or_raw(g_out[0..rn], b"hmac_sha256")
+                if sig.len != 64 {
+                    eprintln("eusocia cluster factotum sign: missing signature in remote response")
+                    return 1
+                }
+                println("{}", str.from_bytes(sig))
+            }
+            return 0
+        }
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster factotum sign: failed to open state in {}", cdir)
+            return 1
+        }
+        var sig_hex: [64]u8
+        let hn = cluster.FactotumSignHMAC(&t, sname.as_bytes(), eff_ns.as_bytes(), payload.as_bytes(), sig_hex[0..64])
+        if hn != 64 {
+            eprintln("eusocia cluster factotum sign: secret not found")
+            return 1
+        }
+        if json_mode {
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_out[0..512])
+            json.Key(&mut w, g_out[0..512], b"secret")
+            json.StrVal(&mut w, g_out[0..512], sname.as_bytes())
+            json.Key(&mut w, g_out[0..512], b"namespace")
+            json.StrVal(&mut w, g_out[0..512], eff_ns.as_bytes())
+            json.Key(&mut w, g_out[0..512], b"hmac_sha256")
+            json.StrVal(&mut w, g_out[0..512], sig_hex[0..64])
+            json.ObjEnd(&mut w, g_out[0..512])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else {
+            println("{}", str.from_bytes(sig_hex[0..64]))
+        }
+        return 0
+    }
+
+    if action == "verify" {
+        if pos_cnt < 3 {
+            eprintln("usage: eusocia cluster factotum verify <secret> <payload> <hmac_sha256> [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+            return 2
+        }
+        let payload = pos_args[1]
+        let sig_in = pos_args[2]
+        if sig_in.len != 64 {
+            eprintln("eusocia cluster factotum verify: expected 64-char hex hmac_sha256")
+            return 2
+        }
+        if use_remote {
+            var w = json.JsonInit(g_ops_tmp.len)
+            json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"secret")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"payload")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], payload.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"hmac_sha256")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sig_in.as_bytes())
+            json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+            if w.overflow {
+                eprintln("eusocia cluster factotum verify: payload too large")
+                return 1
+            }
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/factotum/verify", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster factotum verify: remote request failed (http {})", http_st)
+                return 1
+            }
+            let valid = json_bool_field(g_out[0..rn], b"valid")
+            if json_mode {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else if valid {
+                println("valid")
+            } else {
+                println("invalid")
+            }
+            if valid { return 0 }
+            return 1
+        }
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster factotum verify: failed to open state in {}", cdir)
+            return 1
+        }
+        if cluster.FindRowByKey(t.Secrets, sname.as_bytes()) < 0 {
+            eprintln("eusocia cluster factotum verify: secret not found")
+            return 1
+        }
+        let valid = cluster.FactotumVerifyHMAC(&t, sname.as_bytes(), eff_ns.as_bytes(), payload.as_bytes(), sig_in.as_bytes())
+        if json_mode {
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_out[0..512])
+            json.Key(&mut w, g_out[0..512], b"secret")
+            json.StrVal(&mut w, g_out[0..512], sname.as_bytes())
+            json.Key(&mut w, g_out[0..512], b"namespace")
+            json.StrVal(&mut w, g_out[0..512], eff_ns.as_bytes())
+            json.Key(&mut w, g_out[0..512], b"valid")
+            json.BoolVal(&mut w, g_out[0..512], valid)
+            json.ObjEnd(&mut w, g_out[0..512])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else if valid {
+            println("valid")
+        } else {
+            println("invalid")
+        }
+        if valid { return 0 }
+        return 1
+    }
+
+    if action == "seal" {
+        if pos_cnt < 2 {
+            eprintln("usage: eusocia cluster factotum seal <secret> <plaintext> [--nonce-hex <hex>] [--aad <aad>] [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+            return 2
+        }
+        let plaintext = pos_args[1]
+        var nhex_b: [128]u8
+        var nhex_n = 0usize
+        if nonce_hex_arg.len > 0 {
+            nhex_n = copy_bytes_into(nhex_b[0..128], nonce_hex_arg.as_bytes())
+        } else {
+            let ur = uuid.V4()
+            if ur.err != 0 {
+                eprintln("eusocia cluster factotum seal: failed to generate random nonce")
+                return 1
+            }
+            var rn12: [12]u8
+            for k in 0usize..6 { rn12[k] = ur.val.bytes[k] }
+            for k in 0usize..6 { rn12[6 + k] = ur.val.bytes[9 + k] }
+            let er = hex.Encode(rn12[0..12], nhex_b[0..128])
+            if er.err != 0 || er.val != 24 {
+                eprintln("eusocia cluster factotum seal: failed to encode nonce")
+                return 1
+            }
+            nhex_n = er.val
+        }
+        let nhex = nhex_b[0..nhex_n]
+        if use_remote {
+            var w = json.JsonInit(g_ops_tmp.len)
+            json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"secret")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"nonce_hex")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], nhex)
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"aad")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], aad_arg.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"plaintext")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], plaintext.as_bytes())
+            json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+            if w.overflow {
+                eprintln("eusocia cluster factotum seal: payload too large")
+                return 1
+            }
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/factotum/seal", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster factotum seal: remote request failed (http {})", http_st)
+                return 1
+            }
+            if json_mode {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                let shex = json_str_or_raw(g_out[0..rn], b"sealed_hex")
+                if shex.len == 0 {
+                    eprintln("eusocia cluster factotum seal: missing sealed_hex in remote response")
+                    return 1
+                }
+                println("{}:{}", str.from_bytes(nhex), str.from_bytes(shex))
+            }
+            return 0
+        }
+        let ndr = hex.Decode(nhex, g_fact_nonce[0..64])
+        if ndr.err != 0 || ndr.val == 0 {
+            eprintln("eusocia cluster factotum seal: invalid nonce_hex")
+            return 2
+        }
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster factotum seal: failed to open state in {}", cdir)
+            return 1
+        }
+        if cluster.FindRowByKey(t.Secrets, sname.as_bytes()) < 0 {
+            eprintln("eusocia cluster factotum seal: secret not found")
+            return 1
+        }
+        let sn = cluster.FactotumSealAEAD(&t, sname.as_bytes(), eff_ns.as_bytes(), g_fact_nonce[0..ndr.val], aad_arg.as_bytes(), plaintext.as_bytes(), g_fact_bin[0..g_fact_bin.len])
+        if sn == 0 {
+            eprintln("eusocia cluster factotum seal: aead seal failed")
+            return 1
+        }
+        let er = hex.Encode(g_fact_bin[0..sn], g_fact_hex[0..g_fact_hex.len])
+        if er.err != 0 {
+            eprintln("eusocia cluster factotum seal: failed to hex-encode ciphertext")
+            return 1
+        }
+        if json_mode {
+            var w = json.JsonInit(g_out.len)
+            json.ObjBegin(&mut w, g_out[0..g_out.len])
+            json.Key(&mut w, g_out[0..g_out.len], b"secret")
+            json.StrVal(&mut w, g_out[0..g_out.len], sname.as_bytes())
+            json.Key(&mut w, g_out[0..g_out.len], b"namespace")
+            json.StrVal(&mut w, g_out[0..g_out.len], eff_ns.as_bytes())
+            json.Key(&mut w, g_out[0..g_out.len], b"nonce_hex")
+            json.StrVal(&mut w, g_out[0..g_out.len], nhex)
+            json.Key(&mut w, g_out[0..g_out.len], b"sealed_hex")
+            json.StrVal(&mut w, g_out[0..g_out.len], g_fact_hex[0..er.val])
+            json.ObjEnd(&mut w, g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else {
+            println("{}:{}", str.from_bytes(nhex), str.from_bytes(g_fact_hex[0..er.val]))
+        }
+        return 0
+    }
+
+    // action == "open"
+    var nhex_open = ""
+    var shex_open = ""
+    if pos_cnt >= 3 {
+        nhex_open = pos_args[1]
+        shex_open = pos_args[2]
+    } else if pos_cnt == 2 && nonce_hex_arg.len > 0 {
+        nhex_open = nonce_hex_arg
+        shex_open = pos_args[1]
+    } else {
+        eprintln("usage: eusocia cluster factotum open <secret> <nonce_hex> <sealed_hex> [--aad <aad>] [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+        return 2
+    }
     if use_remote {
         var w = json.JsonInit(g_ops_tmp.len)
         json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
@@ -4403,58 +5013,71 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
         json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
         json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
         json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
-        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"payload")
-        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], payload.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"nonce_hex")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], nhex_open.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"aad")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], aad_arg.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"sealed_hex")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], shex_open.as_bytes())
         json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
         if w.overflow {
-            eprintln("eusocia cluster factotum sign: payload too large")
+            eprintln("eusocia cluster factotum open: payload too large")
             return 1
         }
         var http_st = 0i32
-        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/factotum/sign", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/factotum/open", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
         if http_st < 200 || http_st >= 300 {
-            eprintln("eusocia cluster factotum sign: remote request failed (http {})", http_st)
+            eprintln("eusocia cluster factotum open: remote request failed (http {})", http_st)
             return 1
         }
         if json_mode {
             println("{}", str.from_bytes(g_out[0..rn]))
         } else {
-            let sig = json_str_or_raw(g_out[0..rn], b"hmac_sha256")
-            if sig.len != 64 {
-                eprintln("eusocia cluster factotum sign: missing signature in remote response")
+            let pf = json.Field(g_out[0..rn], b"plaintext")
+            if pf.err != 0 || pf.val.end - pf.val.start < 2 {
+                eprintln("eusocia cluster factotum open: missing plaintext in remote response")
                 return 1
             }
-            println("{}", str.from_bytes(sig))
+            let pn = unescape_json_str(g_out[pf.val.start + 1..pf.val.end - 1], g_fact_bin[0..g_fact_bin.len])
+            println("{}", str.from_bytes(g_fact_bin[0..pn]))
         }
         return 0
     }
-
+    let ndr = hex.Decode(nhex_open.as_bytes(), g_fact_nonce[0..64])
+    let sdr = hex.Decode(shex_open.as_bytes(), g_fact_bin[0..g_fact_bin.len])
+    if ndr.err != 0 || ndr.val == 0 || sdr.err != 0 || sdr.val == 0 {
+        eprintln("eusocia cluster factotum open: invalid hex input")
+        return 2
+    }
     var cdbuf: [512]u8
     let cdir = default_cluster_dir(dir, cdbuf[0..512])
     var t: cluster.Tables
     if !cluster.LoadOrInit(cdir, &mut t) {
-        eprintln("eusocia cluster factotum sign: failed to open state in {}", cdir)
+        eprintln("eusocia cluster factotum open: failed to open state in {}", cdir)
         return 1
     }
-    var sig_hex: [64]u8
-    let hn = cluster.FactotumSignHMAC(&t, sname.as_bytes(), eff_ns.as_bytes(), payload.as_bytes(), sig_hex[0..64])
-    if hn != 64 {
-        eprintln("eusocia cluster factotum sign: secret not found")
+    if cluster.FindRowByKey(t.Secrets, sname.as_bytes()) < 0 {
+        eprintln("eusocia cluster factotum open: secret not found")
+        return 1
+    }
+    let pn = cluster.FactotumOpenAEAD(&t, sname.as_bytes(), eff_ns.as_bytes(), g_fact_nonce[0..ndr.val], aad_arg.as_bytes(), g_fact_bin[0..sdr.val], g_ops_tmp[0..g_ops_tmp.len])
+    if pn < 0 {
+        eprintln("eusocia cluster factotum open: aead open failed")
         return 1
     }
     if json_mode {
-        var w = json.JsonInit(512)
-        json.ObjBegin(&mut w, g_out[0..512])
-        json.Key(&mut w, g_out[0..512], b"secret")
-        json.StrVal(&mut w, g_out[0..512], sname.as_bytes())
-        json.Key(&mut w, g_out[0..512], b"namespace")
-        json.StrVal(&mut w, g_out[0..512], eff_ns.as_bytes())
-        json.Key(&mut w, g_out[0..512], b"hmac_sha256")
-        json.StrVal(&mut w, g_out[0..512], sig_hex[0..64])
-        json.ObjEnd(&mut w, g_out[0..512])
+        var w = json.JsonInit(g_out.len)
+        json.ObjBegin(&mut w, g_out[0..g_out.len])
+        json.Key(&mut w, g_out[0..g_out.len], b"secret")
+        json.StrVal(&mut w, g_out[0..g_out.len], sname.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"namespace")
+        json.StrVal(&mut w, g_out[0..g_out.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"plaintext")
+        json.StrVal(&mut w, g_out[0..g_out.len], g_ops_tmp[0..pn as usize])
+        json.ObjEnd(&mut w, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..w.pos]))
     } else {
-        println("{}", str.from_bytes(sig_hex[0..64]))
+        println("{}", str.from_bytes(g_ops_tmp[0..pn as usize]))
     }
     return 0
 }
