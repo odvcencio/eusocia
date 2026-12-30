@@ -1,5 +1,7 @@
 # Run unattended maintenance on Eusocia
 
+> **Legacy note**: This document describes the pre-pure-Kuda Go-era `Reeve`/`Tiller`/`Buckley` maintenance controller. The `.go` files referenced below were removed when Eusocia moved to pure Kuda (`0.21.0`), and `maintenance/run` is a legacy POSIX shell wrapper invoking `go build`. For current pure-Kuda builds and tests, use `kuda run build.kd -- build|test|e2e|all`.
+
 From the root of a trusted Eusocia checkout, run one pass.
 
 ```sh
@@ -133,7 +135,7 @@ The [recipe](improve.eus) records observations in `observed.json`. Its `arbiter_
 | Astra finishes | Authorize the two Luna workers only if the directive passes validation and both requests fit. |
 | Workers finish | Send a passing proposal to the independent final checks. Allow one retry for an ordinary repair with feedback and enough quota. |
 
-Inspect `policy-*.json` in the pass directory for each event's reference, facts, rule, action and policy digest. The [Go adapter](../policy/arbiter.go) evaluates one snapshot per call. It expects one decision per event and stops on missing or ambiguous results. Tiller still controls dispatch. The controller locks the usage ledger before reserving requests. Only the final local proof checks can publish changes.
+Inspect `policy-*.json` in the pass directory for each event's reference, facts, rule, action and policy digest. The legacy Go adapter (`policy/arbiter.go`, removed in the pure-Kuda rewrite) evaluates one snapshot per call. It expects one decision per event and stops on missing or ambiguous results. Tiller still controls dispatch. The controller locks the usage ledger before reserving requests. Only the final local proof checks can publish changes.
 
 Run `go test ./policy ./maintenance` to exercise policy transitions and reservations without contacting a model.
 
@@ -142,7 +144,7 @@ Run `go test ./policy ./maintenance` to exercise policy transitions and reservat
 The [improvement recipe](improve.eus) runs `go test` with statement coverage across the Go module. Reeve ranks eligible failures first, then runtime behavior, language diagnostics, recurring design problems and measurable performance costs. Coverage-only work is opt-in. It weighs both the number and the fraction of uncovered statements. It deduplicates candidate signals. Each pass can publish one local change, which may span several files.
 
 - **Failing tests.** Eligible standalone-function failures can trigger a proposed function replacement. The controller checks the signature, preserves surrounding code and checks the replacement in an overlay. The scheduler’s graph assignment function has a separate typed check.
-- **Behavior probes.** When the ordinary suite is green, the controller runs `go test -tags=reeve -run ^TestReeve ./...`. The [retry](../target/local/reeve_test.go), [parser](../internal/parser/reeve_test.go) and [compiler](../internal/compiler/reeve_test.go) probes check overflow, precise diagnostics and allocations. A worker proposes a function replacement. The selected probe must fail before dispatch and pass against the proposed code before normal checks can accept it.
+- **Behavior probes.** When the ordinary suite is green, the controller runs `go test -tags=reeve -run ^TestReeve ./...`. The legacy retry (`target/local/reeve_test.go`), parser (`internal/parser/reeve_test.go`), and compiler (`internal/compiler/reeve_test.go`) probes check overflow, precise diagnostics and allocations. A worker proposes a function replacement. The selected probe must fail before dispatch and pass against the proposed code before normal checks can accept it.
 - **Automatic allocation checks.** The controller finds eligible helpers in `internal/`, `execution/` and `target/local/` that take one or two strings and return a scalar. It samples them with `testing.AllocsPerRun` in Go overlays. A proposal must reduce the measured total across the corpus and reproduce the original digest of all sampled outputs, including Unicode and invalid bytes. This checks sampled inputs only; it does not prove equivalence or measure wall-clock speed.
 - **New features.** Reeve can propose a standard string predicate when three or more public recipe guards compare stdout to the same known marker. Workers choose the name and a small set of related values. The controller validates the data and generates a registry entry. The compiler expands it into ordinary comparisons; no new grammar or target syntax is required.
 - **Architecture.** When compiler or runtime blocks repeat initialization and loops, workers can propose a shared helper interface. The controller moves existing code, checks that the source shrinks and runs the verification suite. The scanned blocks may be inside methods. In modified files the matching block must also exist in `HEAD`.

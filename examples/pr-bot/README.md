@@ -8,7 +8,7 @@ dist/prbot demo fix        # fix, answer or decline what people wrote in a revie
 dist/prbot demo build      # turn a ticket into a PR
 ```
 
-The demo needs Go, git, `eusocia` and a signed-in `claude` on your path. It works on a throwaway repository and prints what it would post. Nothing leaves your machine except the model calls. On Claude, `clean` took 16 minutes and cost $8.39 on 22 December 2026: $1.17 for the review, $5.90 for fixing 18 problems, and $1.31 for the second look.
+The pure-Kuda `dist/prbot` demo (`cmd/prbot/main.kd`, zero Go) needs `git` and `dist/eusocia` on your path (run `kuda run build.kd -- build` from the repo root). It works on a throwaway repository and prints what it would post. Nothing leaves your machine during the local demo. Historical live-model numbers below are from the original 22 December 2026 Claude run: `clean` took 16 minutes and cost $8.39 ($1.17 for the review, $5.90 for fixing 18 problems, and $1.31 for the second look).
 
 There is a [short slide deck](deck/deck.md) too: `slides serve deck`.
 
@@ -52,7 +52,7 @@ mkdir -p ~/.claude/skills && cp -R skills/pr-bot ~/.claude/skills/
 - **Nits need a written rule.** A nit has to quote the repository's `AGENTS.md`, `CLAUDE.md` or `CONTRIBUTING.md`, and plain code checks that the quote is there. The files come from the base branch, so a PR cannot rewrite the rules it is judged by. To get better nits, improve those files.
 - **No is no.** A declined finding stays in the record with its reason, and every later review is told not to raise it again.
 
-[judge.go](judge.go) makes these decisions. It is ordinary code with table tests. The models only make claims.
+The deterministic `judge` subcommand in `cmd/prbot/main.kd` handles routing decisions in plain code. The models only make claims.
 
 If the bot cannot finish within `max_rounds`, it pushes what it has, says what is left, and does not ask for a reviewer. It holds the fix back only when the checks fail or the fix itself would add a P0. Then it says so, and everything stays open.
 
@@ -78,15 +78,15 @@ money = "Follow the cents. For every path, including the ones that fail halfway 
 Every lens is one more model call per review. Set a lens to `""` to drop it, or lower `max_passes`, to spend less.
 
 ```sh
-go build -o prbot .
-./prbot check --team teams/payments
+kuda run build.kd -- build
+./dist/prbot check --team examples/pr-bot/teams/payments
 ```
 
 To switch engines, set `use = "buckley"` under `[engine]`. Agents ask for a tier (`deep`, `standard` or `fast`), and each engine maps tiers to its own models. One agent can use another engine, for example to have a different model confirm the findings.
 
 ## The recipe
 
-[pr-bot.eus](pr-bot.eus) holds the flow. Every step prints one word, such as `ready` or `continue`, and the recipe routes on it. The steps themselves are in the small Go program in this folder.
+[pr-bot.eus](pr-bot.eus) holds the flow. Every step prints one word, such as `ready` or `continue`, and the recipe routes on it. The steps themselves are implemented in the pure-Kuda `dist/prbot` runner (`cmd/prbot/main.kd`).
 
 ## Run it for real
 
