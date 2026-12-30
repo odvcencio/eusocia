@@ -336,7 +336,7 @@ func cmd_new(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io
     return 0
 }
 
-func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:ro, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var format = "text"
