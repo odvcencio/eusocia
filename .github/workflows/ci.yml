@@ -29,12 +29,12 @@ jobs:
           install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch Kuda dependencies and build Kudanetes v0.16.0
+      - name: Fetch Kuda dependencies and build Kudanetes v0.17.0
         run: |
           kuda get github.com/odvcencio/deltadb@v0.6.0 --git
-          kuda get github.com/odvcencio/kudanetes@v0.16.0 --git
+          kuda get github.com/odvcencio/kudanetes@v0.17.0 --git
           kuda get github.com/odvcencio/shimu@v0.6.1 --git
-          git clone --depth 1 --branch v0.16.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
+          git clone --depth 1 --branch v0.17.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
           (cd /tmp/kudanetes && kuda run build.kd -- build)
 
       - name: Build, test, e2e, and verify zero Go/sh/py

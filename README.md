@@ -27,7 +27,7 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.16.0
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.17.0
 # Note: committing kuda.lock is deferred pending upstream Kuda fixes for *_test.kd KD5010 and .eusocia dir exclusion.
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
@@ -75,6 +75,13 @@ dist/eusocia cluster factotum open API_KEY <nonce_hex> <sealed_hex> --aad ctx --
 dist/eusocia cluster 9p ls /
 dist/eusocia cluster 9p cat /status
 dist/eusocia cluster cpu --mount ./workspace --rw -- /bin/sh -c "ls -la"
+dist/eusocia cluster ingress routes --json
+dist/eusocia cluster ingress set /api 127.0.0.1:9000 --json
+dist/eusocia cluster ingress serve --listen 127.0.0.1:8443 --upstream 127.0.0.1:6443
+dist/eusocia cluster mesh keygen --dir . --json
+dist/eusocia cluster mesh status --json
+dist/eusocia cluster mesh listen --addr 127.0.0.1:8444 --peer-pub ./peer.pub
+dist/eusocia cluster mesh ping --peer 127.0.0.1:8444 --peer-pub ./peer.pub --msg hello --json
 dist/eusocia cluster gc --dry-run
 ```
 

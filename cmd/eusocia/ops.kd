@@ -1742,7 +1742,7 @@ func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:e
     return serve.Serve(addr, secret, &g_ir, path, runs_dir)
 }
 
-func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var sub = "status"
     var i = start_i
     if i < argc && !str.starts_with(os.argv(i), "-") {
@@ -1781,6 +1781,8 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "rollout" { return cmd_cluster_rollout(i, argc) }
     if sub == "9p" { return cmd_cluster_9p(i, argc) }
     if sub == "cpu" { return cmd_cluster_cpu(i, argc) }
+    if sub == "ingress" { return cmd_cluster_ingress(i, argc) }
+    if sub == "mesh" { return cmd_cluster_mesh(i, argc) }
 
     var dir = "."
     var format = "text"
@@ -2158,7 +2160,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, secret, factotum, 9p, cpu, images, apply, get, submit, self-check, doctor)", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, secret, factotum, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor)", sub)
     return 2
 }
 
@@ -6086,6 +6088,388 @@ func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env
     }
     eprintln("FAIL: {} ({})", path, str.from_bytes(msg_buf[0..mlen]))
     return 1
+}
+
+func cmd_cluster_ingress(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster ingress <routes|set|serve> [options]")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_only = false
+    var json_mode = false
+    var listen = "127.0.0.1:8443"
+    var upstream = "127.0.0.1:6443"
+    var cn = "localhost"
+    var rpm = 60u32
+    var cert_out = ""
+    var p9_sock = ""
+    var factotum_sock = ""
+    var max_conns = 0i64
+    var pos_args: [8]str
+    var pos_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--local" {
+            local_only = true
+        } else if flags && arg == "--json" {
+            json_mode = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--listen" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --listen value"); return 2 }
+            listen = os.argv(i)
+        } else if flags && str.starts_with(arg, "--listen=") {
+            listen = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--upstream" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --upstream value"); return 2 }
+            upstream = os.argv(i)
+        } else if flags && str.starts_with(arg, "--upstream=") {
+            upstream = str.slice(arg, 11, arg.len)
+        } else if flags && arg == "--cn" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --cn value"); return 2 }
+            cn = os.argv(i)
+        } else if flags && str.starts_with(arg, "--cn=") {
+            cn = str.slice(arg, 5, arg.len)
+        } else if flags && arg == "--rpm" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --rpm value"); return 2 }
+            let rv = text.ParseInt(os.argv(i).as_bytes()) ?? 60i64
+            if rv > 0 { rpm = rv as u32 }
+        } else if flags && str.starts_with(arg, "--rpm=") {
+            let rv = text.ParseInt(str.slice(arg, 6, arg.len).as_bytes()) ?? 60i64
+            if rv > 0 { rpm = rv as u32 }
+        } else if flags && arg == "--cert-out" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --cert-out value"); return 2 }
+            cert_out = os.argv(i)
+        } else if flags && str.starts_with(arg, "--cert-out=") {
+            cert_out = str.slice(arg, 11, arg.len)
+        } else if flags && arg == "--p9-sock" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --p9-sock value"); return 2 }
+            p9_sock = os.argv(i)
+        } else if flags && str.starts_with(arg, "--p9-sock=") {
+            p9_sock = str.slice(arg, 10, arg.len)
+        } else if flags && arg == "--factotum-sock" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --factotum-sock value"); return 2 }
+            factotum_sock = os.argv(i)
+        } else if flags && str.starts_with(arg, "--factotum-sock=") {
+            factotum_sock = str.slice(arg, 16, arg.len)
+        } else if flags && arg == "--max-conns" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --max-conns value"); return 2 }
+            max_conns = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        } else if flags && str.starts_with(arg, "--max-conns=") {
+            max_conns = text.ParseInt(str.slice(arg, 12, arg.len).as_bytes()) ?? 0i64
+        } else if !(flags && str.starts_with(arg, "-")) {
+            if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster ingress: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    if action == "serve" {
+        return cluster.ServeTlsIngress(listen, upstream, cn, rpm, cert_out, p9_sock, factotum_sock, max_conns)
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster ingress {}: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", action, dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    if action == "routes" {
+        var rn = 0usize
+        if use_remote {
+            var http_st = 0i32
+            rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/ingress/routes", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster ingress routes: remote request failed (http {})", http_st)
+                return 1
+            }
+        } else {
+            rn = cluster.IngressRouteListGlobalJSON(g_out[0..g_out.len])
+        }
+        let arr = g_out[0..rn]
+        if json_mode {
+            if rn == 0 { println("[]") } else { println("{}", str.from_bytes(arr)) }
+            return 0
+        }
+        println("prefix\tupstream")
+        if arr.len >= 2 && arr[0] == 91u8 {
+            var pos = json.SkipWs(arr, 1)
+            while pos < arr.len && arr[pos] != 93u8 {
+                if arr[pos] == 44u8 { pos = json.SkipWs(arr, pos + 1); continue }
+                let rv = json.ReadValue(arr, pos)
+                if rv.err != 0 { break }
+                let obj = arr[rv.val.start..rv.val.end]
+                println("{}\t{}", str.from_bytes(json_str_or_raw(obj, b"prefix")), str.from_bytes(json_str_or_raw(obj, b"upstream")))
+                pos = json.SkipWs(arr, rv.val.end)
+            }
+        }
+        return 0
+    }
+
+    if action == "set" {
+        if pos_cnt < 2 {
+            eprintln("usage: eusocia cluster ingress set <prefix> <upstream> [--dir DIR] [--server ADDR] [--token TOK] [--json]")
+            return 2
+        }
+        let prefix = pos_args[0]
+        let up = pos_args[1]
+        if !use_remote {
+            eprintln("eusocia cluster ingress set: no cluster endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+            return 1
+        }
+        var w = json.JsonInit(g_ops_tmp.len)
+        json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"prefix")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], prefix.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"upstream")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], up.as_bytes())
+        json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        if w.overflow {
+            eprintln("eusocia cluster ingress set: route payload too large")
+            return 1
+        }
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/ingress/routes", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 {
+            eprintln("eusocia cluster ingress set: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        if json_mode {
+            if rn == 0 { println("[]") } else { println("{}", str.from_bytes(g_out[0..rn])) }
+        } else {
+            println("ingress route set: {} -> {}", prefix, up)
+        }
+        return 0
+    }
+
+    eprintln("eusocia cluster ingress: unknown action {} (want routes, set, or serve)", action)
+    return 2
+}
+
+func cmd_cluster_mesh(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster mesh <status|keygen|listen|ping> [options]")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_only = false
+    var json_mode = false
+    var addr = "127.0.0.1:8444"
+    var peer = ""
+    var peer_pub = ""
+    var msg = ""
+    var count = 0i64
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--local" {
+            local_only = true
+        } else if flags && arg == "--json" {
+            json_mode = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--addr" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --addr value"); return 2 }
+            addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--addr=") {
+            addr = str.slice(arg, 7, arg.len)
+        } else if flags && arg == "--peer" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --peer value"); return 2 }
+            peer = os.argv(i)
+        } else if flags && str.starts_with(arg, "--peer=") {
+            peer = str.slice(arg, 7, arg.len)
+        } else if flags && arg == "--peer-pub" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --peer-pub value"); return 2 }
+            peer_pub = os.argv(i)
+        } else if flags && str.starts_with(arg, "--peer-pub=") {
+            peer_pub = str.slice(arg, 11, arg.len)
+        } else if flags && arg == "--msg" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --msg value"); return 2 }
+            msg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--msg=") {
+            msg = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--count" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster mesh: missing --count value"); return 2 }
+            count = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        } else if flags && str.starts_with(arg, "--count=") {
+            count = text.ParseInt(str.slice(arg, 8, arg.len).as_bytes()) ?? 0i64
+        } else {
+            eprintln("eusocia cluster mesh: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    if action == "keygen" {
+        var fp: [64]u8
+        let fpn = cluster.MeshKeygen(dir, fp[0..64])
+        if fpn == 0 {
+            eprintln("eusocia cluster mesh keygen: failed to generate identity in {}", dir)
+            return 1
+        }
+        if json_mode {
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_out[0..512])
+            json.Key(&mut w, g_out[0..512], b"fingerprint")
+            json.StrVal(&mut w, g_out[0..512], fp[0..fpn])
+            json.Key(&mut w, g_out[0..512], b"proto")
+            json.StrVal(&mut w, g_out[0..512], cluster.MESH_PROTO_NAME.as_bytes())
+            json.ObjEnd(&mut w, g_out[0..512])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else {
+            println("{}", str.from_bytes(fp[0..fpn]))
+        }
+        return 0
+    }
+
+    if action == "listen" {
+        if peer_pub.len == 0 {
+            eprintln("usage: eusocia cluster mesh listen --addr ADDR --peer-pub FILE [--dir DIR] [--count N]")
+            return 2
+        }
+        return cluster.MeshListen(dir, addr, peer_pub, count)
+    }
+
+    if action == "ping" {
+        if peer.len == 0 || peer_pub.len == 0 {
+            eprintln("usage: eusocia cluster mesh ping --peer ADDR --peer-pub FILE --msg TEXT [--dir DIR] [--json]")
+            return 2
+        }
+        return cluster.MeshPing(dir, peer, peer_pub, msg, json_mode)
+    }
+
+    if action == "status" {
+        var a_buf: [256]u8
+        var t_buf: [256]u8
+        var r_addr = ""
+        var r_tok = ""
+        var use_remote = false
+        if !local_only {
+            if server_addr.len > 0 {
+                if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                    eprintln("eusocia cluster mesh status: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                    return 1
+                }
+                use_remote = true
+            } else {
+                use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+            }
+        }
+        var mn = 0usize
+        if use_remote {
+            var http_st = 0i32
+            mn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/mesh/status", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 || mn == 0 {
+                eprintln("eusocia cluster mesh status: remote request failed (http {})", http_st)
+                return 1
+            }
+        } else {
+            mn = cluster.WriteMeshStatusJSON(dir, g_out[0..g_out.len])
+            if mn == 0 {
+                eprintln("eusocia cluster mesh status: failed to read mesh status in {}", dir)
+                return 1
+            }
+        }
+        let doc = g_out[0..mn]
+        if json_mode {
+            println("{}", str.from_bytes(doc))
+            return 0
+        }
+        let enabled = json_bool_field(doc, b"enabled")
+        let fp_b = json_str_or_raw(doc, b"fingerprint")
+        let proto_b = json_str_or_raw(doc, b"proto")
+        println("enabled:     {}", enabled)
+        println("fingerprint: {}", str.from_bytes(fp_b))
+        println("proto:       {}", str.from_bytes(proto_b))
+        return 0
+    }
+
+    eprintln("eusocia cluster mesh: unknown action {} (want status, keygen, listen, or ping)", action)
+    return 2
 }
 
 func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> usize {
