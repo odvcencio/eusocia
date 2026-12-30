@@ -1775,8 +1775,10 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "exec" { return cmd_cluster_exec(i, argc) }
     if sub == "cron" { return cmd_cluster_cron(i, argc) }
     if sub == "artifacts" { return cmd_cluster_artifacts(i, argc) }
+    if sub == "vault" { return cmd_cluster_vault(i, argc) }
     if sub == "secret" { return cmd_cluster_secret(i, argc) }
     if sub == "factotum" { return cmd_cluster_factotum(i, argc) }
+    if sub == "rollout" { return cmd_cluster_rollout(i, argc) }
     if sub == "9p" { return cmd_cluster_9p(i, argc) }
     if sub == "cpu" { return cmd_cluster_cpu(i, argc) }
 
@@ -3769,9 +3771,372 @@ func cmd_cluster_cron(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     return 2
 }
 
-func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func zero_buf(mut buf: []mut u8) {
+    for zi in 0usize..buf.len { buf[zi] = 0u8 }
+}
+
+func cmd_cluster_vault(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if start_i >= argc {
-        eprintln("usage: eusocia cluster secret <set|list|delete> ...")
+        eprintln("usage: eusocia cluster vault <init|unseal|seal|status> [args...] [--shares N] [--threshold M] [--dir] [--server] [--token] [--local] [--json]")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var shares_arg = 0i64
+    var threshold_arg = 0i64
+    var local_only = false
+    var json_mode = false
+    var pos_args: [8]str
+    var pos_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--local" {
+            local_only = true
+        } else if flags && arg == "--json" {
+            json_mode = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster vault: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster vault: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster vault: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster vault: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--shares" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster vault: missing --shares value"); return 2 }
+            shares_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        } else if flags && str.starts_with(arg, "--shares=") {
+            shares_arg = text.ParseInt(str.slice(arg, 9, arg.len).as_bytes()) ?? 0i64
+        } else if flags && arg == "--threshold" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster vault: missing --threshold value"); return 2 }
+            threshold_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        } else if flags && str.starts_with(arg, "--threshold=") {
+            threshold_arg = text.ParseInt(str.slice(arg, 12, arg.len).as_bytes()) ?? 0i64
+        } else if !(flags && str.starts_with(arg, "-")) {
+            if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster vault: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster vault: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    if action == "status" {
+        var rn = 0usize
+        if use_remote {
+            var http_st = 0i32
+            rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/vault/status", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster vault status: failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+        } else {
+            let _ = cluster.LoadVaultConfig(cdir)
+            rn = cluster.WriteVaultStatusJSON(g_out[0..g_out.len])
+        }
+        let raw = g_out[0..rn]
+        if json_mode {
+            println("{}", str.from_bytes(raw))
+        } else {
+            let init_s = str.from_bytes(json_str_or_raw(raw, b"initialized"))
+            let seal_s = str.from_bytes(json_str_or_raw(raw, b"sealed"))
+            let thr = str.from_bytes(json_str_or_raw(raw, b"threshold"))
+            let sh = str.from_bytes(json_str_or_raw(raw, b"shares"))
+            var prog = str.from_bytes(json_str_or_raw(raw, b"progress"))
+            if prog.len == 0 { prog = "0" }
+            println("initialized={} sealed={} threshold={}/{} progress={}", init_s, seal_s, thr, sh, prog)
+        }
+        return 0
+    }
+
+    if action == "init" {
+        var shares = shares_arg
+        var threshold = threshold_arg
+        if shares <= 0 { shares = 5 }
+        if threshold <= 0 { threshold = 3 }
+        var rn = 0usize
+        if use_remote {
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_ops_tmp[0..256])
+            json.Key(&mut w, g_ops_tmp[0..256], b"shares")
+            json.I64Val(&mut w, g_ops_tmp[0..256], shares)
+            json.Key(&mut w, g_ops_tmp[0..256], b"threshold")
+            json.I64Val(&mut w, g_ops_tmp[0..256], threshold)
+            json.ObjEnd(&mut w, g_ops_tmp[0..256])
+            var http_st = 0i32
+            rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/vault/init", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster vault init: failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+        } else {
+            var t: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t) {
+                eprintln("eusocia cluster vault init: failed to open state in {}", cdir)
+                return 1
+            }
+            let _ = cluster.LoadVaultConfig(cdir)
+            let _ = cluster.LoadSecretVersions(cdir)
+            let vst = cluster.VaultInit(cdir, &mut t, shares, threshold, now_ms, g_out[0..g_out.len], &mut rn)
+            if vst != 200 {
+                eprintln("eusocia cluster vault init: failed (status {}): {}", vst, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+        }
+        println("{}", str.from_bytes(g_out[0..rn]))
+        return 0
+    }
+
+    if action == "unseal" {
+        if pos_cnt < 1 {
+            eprintln("usage: eusocia cluster vault unseal <share_hex> [--dir] [--server] [--token] [--json]")
+            return 2
+        }
+        if !use_remote {
+            eprintln("eusocia cluster vault unseal: requires running server (--server or .k8d/endpoint)")
+            return 1
+        }
+        var w = json.JsonInit(512)
+        json.ObjBegin(&mut w, g_ops_tmp[0..512])
+        json.Key(&mut w, g_ops_tmp[0..512], b"share")
+        json.StrVal(&mut w, g_ops_tmp[0..512], pos_args[0].as_bytes())
+        json.ObjEnd(&mut w, g_ops_tmp[0..512])
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/vault/unseal", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+        zero_buf(g_ops_tmp[0..w.pos])
+        if http_st < 200 || http_st >= 300 {
+            eprintln("eusocia cluster vault unseal: failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        let raw = g_out[0..rn]
+        if json_mode {
+            println("{}", str.from_bytes(raw))
+        } else {
+            let init_s = str.from_bytes(json_str_or_raw(raw, b"initialized"))
+            let seal_s = str.from_bytes(json_str_or_raw(raw, b"sealed"))
+            let thr = str.from_bytes(json_str_or_raw(raw, b"threshold"))
+            let sh = str.from_bytes(json_str_or_raw(raw, b"shares"))
+            var prog = str.from_bytes(json_str_or_raw(raw, b"progress"))
+            if prog.len == 0 { prog = "0" }
+            println("initialized={} sealed={} threshold={}/{} progress={}", init_s, seal_s, thr, sh, prog)
+        }
+        return 0
+    }
+
+    if action == "seal" {
+        if !use_remote {
+            eprintln("eusocia cluster vault seal: requires running server (--server or .k8d/endpoint)")
+            return 1
+        }
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/vault/seal", r_tok.as_bytes(), b"application/json", b"{}", g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 {
+            eprintln("eusocia cluster vault seal: failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        let raw = g_out[0..rn]
+        if json_mode {
+            println("{}", str.from_bytes(raw))
+        } else {
+            let init_s = str.from_bytes(json_str_or_raw(raw, b"initialized"))
+            let seal_s = str.from_bytes(json_str_or_raw(raw, b"sealed"))
+            let thr = str.from_bytes(json_str_or_raw(raw, b"threshold"))
+            let sh = str.from_bytes(json_str_or_raw(raw, b"shares"))
+            var prog = str.from_bytes(json_str_or_raw(raw, b"progress"))
+            if prog.len == 0 { prog = "0" }
+            println("initialized={} sealed={} threshold={}/{} progress={}", init_s, seal_s, thr, sh, prog)
+        }
+        return 0
+    }
+
+    eprintln("eusocia cluster vault: unknown action {} (want init, unseal, seal, or status)", action)
+    return 2
+}
+
+func cmd_cluster_rollout(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var image_arg = ""
+    var local_only = false
+    var json_mode = false
+    var pos_args: [8]str
+    var pos_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--local" {
+            local_only = true
+        } else if flags && arg == "--json" {
+            json_mode = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster rollout: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster rollout: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster rollout: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster rollout: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--image" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster rollout: missing --image value"); return 2 }
+            image_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--image=") {
+            image_arg = str.slice(arg, 8, arg.len)
+        } else if !(flags && str.starts_with(arg, "-")) {
+            if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster rollout: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if pos_cnt < 1 || image_arg.len == 0 {
+        eprintln("usage: eusocia cluster rollout <service> --image <img_ref> [--dir] [--server] [--token] [--local] [--json]")
+        return 2
+    }
+    let svc = pos_args[0]
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster rollout: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    if use_remote {
+        var w = json.JsonInit(1024)
+        json.ObjBegin(&mut w, g_ops_tmp[0..1024])
+        json.Key(&mut w, g_ops_tmp[0..1024], b"name")
+        json.StrVal(&mut w, g_ops_tmp[0..1024], svc.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..1024], b"image")
+        json.StrVal(&mut w, g_ops_tmp[0..1024], image_arg.as_bytes())
+        json.ObjEnd(&mut w, g_ops_tmp[0..1024])
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/services/rollout", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 {
+            eprintln("eusocia cluster rollout: failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        if json_mode && rn > 0 {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else {
+            let replaced = str.from_bytes(json_str_or_raw(g_out[0..rn], b"replaced"))
+            println("rolled out {} -> {} (replaced={})", svc, image_arg, replaced)
+        }
+        return 0
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+    var t: cluster.Tables
+    if !cluster.LoadOrInit(cdir, &mut t) {
+        eprintln("eusocia cluster rollout: failed to open state in {}", cdir)
+        return 1
+    }
+    let rc = cluster.ServiceRollout(cdir, &mut t, svc.as_bytes(), image_arg.as_bytes(), now_ms)
+    if rc < 0 {
+        eprintln("eusocia cluster rollout: failed (rc={}) for service {}", rc, svc)
+        return 1
+    }
+    let _ = cluster.Save(cdir)
+    if json_mode {
+        var w = json.JsonInit(1024)
+        json.ObjBegin(&mut w, g_out[0..1024])
+        json.Key(&mut w, g_out[0..1024], b"ok")
+        json.BoolVal(&mut w, g_out[0..1024], true)
+        json.Key(&mut w, g_out[0..1024], b"service")
+        json.StrVal(&mut w, g_out[0..1024], svc.as_bytes())
+        json.Key(&mut w, g_out[0..1024], b"image")
+        json.StrVal(&mut w, g_out[0..1024], image_arg.as_bytes())
+        json.Key(&mut w, g_out[0..1024], b"replaced")
+        json.I64Val(&mut w, g_out[0..1024], rc as i64)
+        json.ObjEnd(&mut w, g_out[0..1024])
+        println("{}", str.from_bytes(g_out[0..w.pos]))
+    } else {
+        println("rolled out {} -> {} (replaced={})", svc, image_arg, rc)
+    }
+    return 0
+}
+
+func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster secret <set|list|delete|rotate|transit> ...")
         return 2
     }
     let action = os.argv(start_i)
@@ -3781,6 +4146,7 @@ func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     var token = ""
     var from_env_arg = ""
     var ns_arg = ""
+    var aad_arg = ""
     var local_only = false
     var json_mode = false
     var pos_args: [8]str
@@ -3832,6 +4198,12 @@ func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
             ns_arg = str.slice(arg, 5, arg.len)
         } else if flags && str.starts_with(arg, "--namespace=") {
             ns_arg = str.slice(arg, 12, arg.len)
+        } else if flags && arg == "--aad" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster secret: missing --aad value"); return 2 }
+            aad_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--aad=") {
+            aad_arg = str.slice(arg, 6, arg.len)
         } else if !(flags && str.starts_with(arg, "-")) {
             if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
         } else {
@@ -3941,6 +4313,7 @@ func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
         if use_remote {
             var http_st = 0i32
             let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/secrets", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            zero_buf(g_ops_tmp[0..w.pos])
             if http_st < 200 || http_st >= 300 {
                 eprintln("eusocia cluster secret set: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
                 return 1
@@ -3952,6 +4325,7 @@ func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
             }
             return 0
         }
+        zero_buf(g_ops_tmp[0..w.pos])
         var t: cluster.Tables
         if !cluster.LoadOrInit(cdir, &mut t) {
             eprintln("eusocia cluster secret set: failed to open state in {}", cdir)
@@ -4019,7 +4393,155 @@ func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
         return 0
     }
 
-    eprintln("eusocia cluster secret: unknown action {} (want set, list, or delete)", action)
+    if action == "rotate" {
+        if pos_cnt < 1 {
+            eprintln("usage: eusocia cluster secret rotate <name> [<val>] [--from-env <VAR>] [--ns <ns>] [--dir] [--server] [--token] [--local] [--json]")
+            return 2
+        }
+        let sname = pos_args[0]
+        var sval = ""
+        if from_env_arg.len > 0 {
+            sval = env.GetOr(from_env_arg, "")
+            if sval.len == 0 {
+                eprintln("eusocia cluster secret rotate: env var {} is empty or unset", from_env_arg)
+                return 1
+            }
+        } else if pos_cnt >= 2 {
+            sval = pos_args[1]
+        } else {
+            eprintln("eusocia cluster secret rotate: value or --from-env <VAR> is required")
+            return 2
+        }
+        var eff_ns = ns_arg
+        if eff_ns.len == 0 { eff_ns = "default" }
+        var w = json.JsonInit(g_ops_tmp.len)
+        json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"name")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"value")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sval.as_bytes())
+        json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        if w.overflow {
+            zero_buf(g_ops_tmp[0..g_ops_tmp.len])
+            eprintln("eusocia cluster secret rotate: payload too large")
+            return 1
+        }
+        if use_remote {
+            var http_st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/secrets/rotate", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            zero_buf(g_ops_tmp[0..w.pos])
+            if http_st < 200 || http_st >= 300 {
+                eprintln("eusocia cluster secret rotate: remote request failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if json_mode && rn > 0 {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                let ver = str.from_bytes(json_str_or_raw(g_out[0..rn], b"version"))
+                println("rotated secret {} (namespace={}, version={})", sname, eff_ns, ver)
+            }
+            return 0
+        }
+        zero_buf(g_ops_tmp[0..w.pos])
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) {
+            eprintln("eusocia cluster secret rotate: failed to open state in {}", cdir)
+            return 1
+        }
+        let _ = cluster.LoadVaultConfig(cdir)
+        let _ = cluster.LoadSecretVersions(cdir)
+        let nv = cluster.RotateSecret(cdir, &mut t, sname.as_bytes(), eff_ns.as_bytes(), sval.as_bytes(), now_ms)
+        if nv <= 0 {
+            eprintln("eusocia cluster secret rotate: failed (rc={})", nv)
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        if json_mode {
+            var rw = json.JsonInit(512)
+            json.ObjBegin(&mut rw, g_out[0..512])
+            json.Key(&mut rw, g_out[0..512], b"ok")
+            json.BoolVal(&mut rw, g_out[0..512], true)
+            json.Key(&mut rw, g_out[0..512], b"name")
+            json.StrVal(&mut rw, g_out[0..512], sname.as_bytes())
+            json.Key(&mut rw, g_out[0..512], b"namespace")
+            json.StrVal(&mut rw, g_out[0..512], eff_ns.as_bytes())
+            json.Key(&mut rw, g_out[0..512], b"version")
+            json.I64Val(&mut rw, g_out[0..512], nv)
+            json.ObjEnd(&mut rw, g_out[0..512])
+            println("{}", str.from_bytes(g_out[0..rw.pos]))
+        } else {
+            println("rotated secret {} (namespace={}, version={})", sname, eff_ns, nv)
+        }
+        return 0
+    }
+
+    if action == "transit" {
+        if pos_cnt < 3 {
+            eprintln("usage: eusocia cluster secret transit <encrypt|decrypt|rewrap> <name> <data> [--aad <aad>] [--ns <ns>] [--dir] [--server] [--token] [--json]")
+            return 2
+        }
+        let op = pos_args[0]
+        let sname = pos_args[1]
+        let data = pos_args[2]
+        var eff_ns = ns_arg
+        if eff_ns.len == 0 { eff_ns = "default" }
+        var route: []u8 = b""
+        var field: []u8 = b""
+        if op == "encrypt" {
+            route = b"/api/v1/factotum/transit/encrypt"
+            field = b"plaintext"
+        } else if op == "decrypt" {
+            route = b"/api/v1/factotum/transit/decrypt"
+            field = b"token"
+        } else if op == "rewrap" {
+            route = b"/api/v1/factotum/transit/rewrap"
+            field = b"token"
+        } else {
+            eprintln("eusocia cluster secret transit: op must be encrypt, decrypt, or rewrap")
+            return 2
+        }
+        if !use_remote {
+            eprintln("eusocia cluster secret transit: requires running server (--server or .k8d/endpoint)")
+            return 1
+        }
+        var w = json.JsonInit(g_ops_tmp.len)
+        json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"name")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], field)
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], data.as_bytes())
+        if aad_arg.len > 0 {
+            json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"aad")
+            json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], aad_arg.as_bytes())
+        }
+        json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        if w.overflow {
+            zero_buf(g_ops_tmp[0..g_ops_tmp.len])
+            eprintln("eusocia cluster secret transit: payload too large")
+            return 1
+        }
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", route, r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+        zero_buf(g_ops_tmp[0..w.pos])
+        if http_st < 200 || http_st >= 300 {
+            eprintln("eusocia cluster secret transit {}: failed (http {}): {}", op, http_st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        if json_mode && rn > 0 {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else if op == "decrypt" {
+            println("{}", str.from_bytes(json_str_or_raw(g_out[0..rn], b"plaintext")))
+        } else {
+            println("{}", str.from_bytes(json_str_or_raw(g_out[0..rn], b"token")))
+        }
+        return 0
+    }
+
+    eprintln("eusocia cluster secret: unknown action {} (want set, list, delete, rotate, or transit)", action)
     return 2
 }
 
