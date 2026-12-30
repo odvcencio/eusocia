@@ -8,7 +8,7 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 
 ## Run your first recipe
 
-Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.16.0** (`deltadb@v0.6.0`), build from source with zero Go and zero CGO:
+Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.21.0** (`deltadb@v0.8.0`, `kudanetes@v0.21.0`, `shimu@v0.8.1`), build from source with zero Go and zero CGO:
 
 ```sh
 kuda run build.kd -- build
@@ -27,8 +27,10 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.20.0
+# Standalone Kudanetes (k8d) lives in github.com/odvcencio/kudanetes@v0.21.0
 # Lockfile kuda.lock is committed and verified with `kuda lock --verify`.
+dist/eusocia import k8s deploy.yaml             # pure zero-capability K8s YAML translation
+dist/eusocia import k8s deploy.yaml --apply --skip-secrets
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
 dist/eusocia emit --target kudanetes --fed-region us-west --fed-tier gpu --fed-max-cost-micros 1000 --fed-spillover pipeline.eus > job-fed.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
@@ -94,6 +96,22 @@ dist/eusocia cluster fed probe --dir .
 dist/eusocia cluster fed dispatch job.json --region us-west --tier gpu --max-cost-micros 1000 --spillover --dir .
 dist/eusocia cluster fed pull-artifact --peer west --key out.txt --run-id <run-id> --dir .
 dist/eusocia cluster fed remove --id west --dir .
+dist/eusocia cluster fn deploy --name echo-fn -- /bin/echo hi
+dist/eusocia cluster fn list
+dist/eusocia cluster fn invoke echo-fn --data '{"ok":true}'
+dist/eusocia cluster fn traffic echo-fn --split r1=80,r2=20
+dist/eusocia cluster fn stats echo-fn
+dist/eusocia cluster fn rm echo-fn
+dist/eusocia cluster vol create data
+dist/eusocia cluster vol put data hello.txt "hello"
+dist/eusocia cluster vol get data hello.txt
+dist/eusocia cluster vol snapshot data s1
+dist/eusocia cluster vol clone data s1 data-copy
+dist/eusocia cluster vol list
+dist/eusocia cluster svc-mesh register --name api --kind http --target 127.0.0.1:9000 --require-mtls
+dist/eusocia cluster svc-mesh list
+dist/eusocia cluster svc-mesh rm api
+dist/eusocia cluster gpu
 dist/eusocia cluster mesh keygen --dir . --json
 dist/eusocia cluster mesh status --json
 dist/eusocia cluster mesh listen --addr 127.0.0.1:8444 --peer-pub ./peer.pub

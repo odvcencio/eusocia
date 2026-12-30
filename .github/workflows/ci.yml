@@ -16,25 +16,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Bootstrap Kuda compiler
+      - name: Install Kuda v0.21.0 compiler
         run: |
-          mkdir -p "$HOME/.local/bin" /tmp/kuda-seed
-          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.20.0/kuda-selfhost-linux-amd64.tar.gz \
-            | tar -xz -C /tmp/kuda-seed
-          SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
-          test -n "$SEED"
-          git clone --depth 1 https://github.com/odvcencio/kuda.git /tmp/kuda-src
-          (cd /tmp/kuda-src && "$SEED" build --bundle kudac/standalone/native.libs -o /tmp/kuda-stage1 kudac/standalone)
-          (cd /tmp/kuda-src && KUDA_BIN=/tmp/kuda-stage1 /tmp/kuda-stage1 run build.kd -- build)
-          install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
+          mkdir -p "$HOME/.local/bin" /tmp/kuda-dl
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.21.0/kuda-selfhost-linux-amd64.tar.gz -o /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.21.0/kuda-selfhost-linux-amd64.tar.gz.sha256 -o /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz.sha256
+          (cd /tmp/kuda-dl && sha256sum -c kuda-selfhost-linux-amd64.tar.gz.sha256)
+          tar -xzf /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz -C /tmp/kuda-dl
+          KUDA_BIN="$(find /tmp/kuda-dl -type f -name kuda -perm -u+x | head -n1)"
+          test -n "$KUDA_BIN"
+          install -m 0755 "$KUDA_BIN" "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch Kuda dependencies and build Kudanetes v0.20.0
+      - name: Fetch Kuda dependencies and build Kudanetes v0.21.0
         run: |
-          kuda get github.com/odvcencio/deltadb@v0.6.0 --git
-          kuda get github.com/odvcencio/kudanetes@v0.20.0 --git
-          kuda get github.com/odvcencio/shimu@v0.6.1 --git
-          git clone --depth 1 --branch v0.20.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
+          kuda get github.com/odvcencio/deltadb@v0.8.0 --git
+          kuda get github.com/odvcencio/kudanetes@v0.21.0 --git
+          kuda get github.com/odvcencio/shimu@v0.8.1 --git
+          git clone --depth 1 --branch v0.21.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
           (cd /tmp/kudanetes && kuda run build.kd -- build)
 
       - name: Verify lockfile, build, test, e2e, and zero Go/sh/py

@@ -202,7 +202,8 @@ func hist_upsert(tid: i32, key: []u8) -> i32 {
     if storage.TblSelectEq(tid, 0, key, rows[0..4]) > 0 {
         return rows[0] as i32
     }
-    let row = storage.TblInsertAuto(tid)
+    let pk = storage.TxHashBytes(key) as i64
+    let row = storage.TblInsert(tid, pk)
     if row < 0 { return row }
     let _ = storage.TblSetCell(row, 0, key)
     return row
