@@ -602,7 +602,15 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if !b_has(g_out[0..out_n], b"----- build") { return fail("prbot demo build missing stage", g_out[0..out_n]) }
     }
 
-    // 11. Shimu SSR/partial-nav UI, 15-tool WebMCP, SSE /events, -32009 revision check
+    // 11. Shimu SSR/partial-nav UI, 19-tool WebMCP, SSE /events, -32009 revision check
+    var mcp_sec_set: [7]str
+    mcp_sec_set[0] = "cluster"; mcp_sec_set[1] = "secret"; mcp_sec_set[2] = "set"
+    mcp_sec_set[3] = "MCP_UI_KEY"; mcp_sec_set[4] = "mcp-raw-secret-99"
+    mcp_sec_set[5] = "--dir"; mcp_sec_set[6] = tmp
+    var mcp_sec_set8: [8]str
+    for mi in 0usize..7 { mcp_sec_set8[mi] = mcp_sec_set[mi] }
+    mcp_sec_set8[7] = "--local"
+    if !must_ok("seed local secret for MCP list_cluster_secrets", b, mcp_sec_set8[0..8], &mut out_n) { return 1 }
     var ui_addr_b: [64]u8
     let ui_addr = next_addr(ui_addr_b[0..64])
     var ui_port_s = str.slice(ui_addr, 10, ui_addr.len)
@@ -617,12 +625,13 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         return fail("webmcp.json", g_http[0..hn])
     }
     let tools_f = json.Field(g_http[0..hn], b"tools")
-    if tools_f.err != 0 || count_json_array_objects(g_http[tools_f.val.start..tools_f.val.end]) != 18 ||
+    if tools_f.err != 0 || count_json_array_objects(g_http[tools_f.val.start..tools_f.val.end]) != 19 ||
        !b_has(g_http[0..hn], b"\"get_cluster_events\"") ||
        !b_has(g_http[0..hn], b"\"list_cluster_cron\"") ||
-       !b_has(g_http[0..hn], b"\"list_cluster_artifacts\"") {
+       !b_has(g_http[0..hn], b"\"list_cluster_artifacts\"") ||
+       !b_has(g_http[0..hn], b"\"list_cluster_secrets\"") {
         kill_bg(ui_pid)
-        return fail("expected 18 webmcp tools including list_cluster_cron and list_cluster_artifacts", g_http[0..hn])
+        return fail("expected 19 webmcp tools including list_cluster_secrets", g_http[0..hn])
     }
     hn = cluster.HttpCall(ui_addr, b"GET", b"/", b"", b"", b"", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"<!doctype html>") || !b_has(g_http[0..hn], b"Shimu") {
@@ -654,7 +663,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     }
     // WebMCP JSON-RPC: inspect_cluster, get_cluster_events & -32009 revision conflict
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_cluster\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
-    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":15") || !b_has(g_http[0..hn], b"\"secrets\":0") {
+    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":15") || !b_has(g_http[0..hn], b"\"secrets\":1") {
         kill_bg(ui_pid)
         return fail("MCP inspect_cluster", g_http[0..hn])
     }
@@ -672,6 +681,14 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if hst != 200 || !b_has(g_http[0..hn], b"\"artifacts\":[") {
         kill_bg(ui_pid)
         return fail("MCP list_cluster_artifacts", g_http[0..hn])
+    }
+    hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_cluster_secrets\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"\"secrets\":[") ||
+       !b_has(g_http[0..hn], b"\"name\":\"MCP_UI_KEY\"") ||
+       !b_has(g_http[0..hn], b"\"value_sha256\":\"") ||
+       b_has(g_http[0..hn], b"mcp-raw-secret-99") {
+        kill_bg(ui_pid)
+        return fail("MCP list_cluster_secrets metadata/redaction check", g_http[0..hn])
     }
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"start\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"\"status\":\"waiting\"") {
@@ -871,11 +888,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.12.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.13.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.12.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable v0.13.0 cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1229,28 +1246,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
-        // 13l. v0.12.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        // 13l. v0.13.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
         var lc_doc_j: [4]str
         lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
-        if !must_ok("doctor v0.12.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+        if !must_ok("doctor v0.13.0 live json", b, lc_doc_j[0..4], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.12.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.13.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.12.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor v0.13.0 json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.12.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor v0.13.0 live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.12.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.13.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.12.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor v0.13.0 text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -1432,6 +1449,23 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if b_has(g_out[0..out_n], b"DEMO_EUS_KEY") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("cluster secret DEMO_EUS_KEY should be deleted", g_out[0..out_n])
+        }
+
+        // 13p. v0.13.0 live `cell` isolation with `nofile = 64` rlimit via `eusocia run --cluster auto`
+        var lim_wf_b: [512]u8
+        let lim_wf = join_p(tmp, b"cell_limit_probe.eus", lim_wf_b[0..512])
+        let lim_src = b"pipeline \"cell_lim\" {\n  cell \"ulim\" {\n    isolation = \"cell\"\n    nofile = 64\n    argv = [\"/bin/sh\", \"-c\", \"ulimit -n\"]\n  }\n}\n"
+        let _ = fs.write_file(lim_wf, lim_src)
+        var lim_run: [6]str
+        lim_run[0] = "run"; lim_run[1] = "--dir"; lim_run[2] = lc_dir
+        lim_run[3] = "--cluster"; lim_run[4] = "auto"; lim_run[5] = lim_wf
+        if !must_ok("run --cluster auto cell nofile=64", b, lim_run[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"64") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("run --cluster auto cell nofile=64 missing 64 in ulimit -n output", g_out[0..out_n])
         }
 
         var cbak: [5]str

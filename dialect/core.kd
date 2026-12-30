@@ -52,7 +52,8 @@ func is_common_exec_attr(attr: str) -> bool {
         attr == "artifacts" || attr == "cpu" || attr == "memory" || attr == "gpu" ||
         attr == "partition" || attr == "account" || attr == "digest_mode" ||
         attr == "when" || attr == "condition" || attr == "timeout" ||
-        attr == "retry" || attr == "cache" || attr == "budget" || attr == "on_interrupt"
+        attr == "retry" || attr == "cache" || attr == "budget" || attr == "on_interrupt" ||
+        attr == "cpu_sec" || attr == "mem_mb" || attr == "nofile" || attr == "fsize_mb"
 }
 
 // IsAllowedCoreAttr matches dialect/core/core.go KindSpec attributes.
@@ -61,7 +62,8 @@ func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
         return true
     }
     if kind == "pipeline" {
-        return attr == "description" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when"
+        return attr == "description" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when" ||
+            attr == "isolation" || attr == "cpu_sec" || attr == "mem_mb" || attr == "nofile" || attr == "fsize_mb"
     }
     if kind == "stage" {
         return attr == "description" || attr == "after" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when" || attr == "command" || attr == "argv" || attr == "working_dir"

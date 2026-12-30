@@ -204,15 +204,16 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Built-in OCI Registry") || !cluster.BytesHasSub(html[0..pn_len], b"demo:v1") { return 817 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Recent Cluster Events") { return 818 }
-    // 3b. WebMCP manifest contains get_cluster_events, list_cluster_cron, list_cluster_artifacts (18 tools total).
+    // 3b. WebMCP manifest contains get_cluster_events, list_cluster_cron, list_cluster_artifacts, list_cluster_secrets (19 tools total).
     var man_buf: [8192]u8
     let mn = ui.WriteWebMCPManifest(man_buf[0..8192], "/mcp")
     if mn == 0 || !cluster.BytesHasSub(man_buf[0..mn], b"\"get_cluster_events\"") ||
        !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_cron\"") ||
-       !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_artifacts\"") {
+       !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_artifacts\"") ||
+       !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_secrets\"") {
         return 819
     }
-    // Count tools in manifest == 18.
+    // Count tools in manifest == 19.
     var tool_cnt = 0usize
     let t_needle = b"\"outputSchema\""
     for ti in 0usize..mn - t_needle.len + 1 {
@@ -222,7 +223,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
         }
         if matched { tool_cnt = tool_cnt + 1 }
     }
-    if tool_cnt != 18 { return 820 }
+    if tool_cnt != 19 { return 820 }
     // 4. Pure Kudanetes Job JSON emitter
     var job_buf: [16384]u8
     let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
@@ -348,14 +349,33 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     if img_len <= 0 { return 945 }
     if !cluster.BytesHasSub(jbuf[0..img_len as usize], b"\"image\":\"local://demo:v1\"") { return 946 }
 
-    // 5. Pure-compilation secret("NAME") declaration emits deduplicated top-level "secrets":[...] (never values).
+    // 5. Pure-compilation secret("NAME") declaration emits deduplicated top-level "secrets":[...] (never values)
+    //    and per-step declarative Plan 9 "namespace":{"binds":[...],"out":"/out","factotum":[...]}.
     let sec_k8d = b"pipeline \"sec\" {\n  exec \"a\" {\n    env = { T = secret(\"API_TOKEN\"), U = secret(\"OTHER_KEY\") }\n    argv = [\"echo\", \"hi\"]\n  }\n  exec \"b\" {\n    after a\n    env = { T2 = secret(\"API_TOKEN\") }\n    argv = [\"echo\", \"bye\"]\n  }\n}\n"
     if !compile.CompileSource("sec.eus", sec_k8d, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
         return 947
     }
     let sec_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
     if sec_len <= 0 { return 948 }
-    if !cluster.BytesHasSub(jbuf[0..sec_len as usize], b"\"secrets\":[\"API_TOKEN\",\"OTHER_KEY\"]") { return 949 }
+    let sec_slice = jbuf[0..sec_len as usize]
+    if !cluster.BytesHasSub(sec_slice, b"\"secrets\":[\"API_TOKEN\",\"OTHER_KEY\"]") { return 949 }
+    // Verify "limits" is omitted when unset.
+    if cluster.BytesHasSub(sec_slice, b"\"limits\":") { return 950 }
+    // Verify per-step Plan 9 namespace contract (binds, out, factotum) with zero secret values.
+    if !cluster.BytesHasSub(sec_slice, b"\"namespace\":{\"binds\":[],\"out\":\"/out\",\"factotum\":[\"API_TOKEN\",\"OTHER_KEY\"]}") { return 951 }
+    if !cluster.BytesHasSub(sec_slice, b"\"namespace\":{\"binds\":[{\"from\":\"root.sec.a\",\"target\":\"/in/root.sec.a\",\"mode\":\"ro\"}],\"out\":\"/out\",\"factotum\":[\"API_TOKEN\"]}") { return 952 }
+
+    // 6. Top-level "limits" emitted when cpu_sec / nofile are set (omitting zero fields).
+    let lim_k8d = b"pipeline \"lim\" {\n  cell \"c\" {\n    isolation = \"cell\"\n    cpu_sec = 30\n    nofile = 64\n    argv = [\"/bin/sh\", \"-c\", \"ulimit -n\"]\n  }\n}\n"
+    if !compile.CompileSource("lim.eus", lim_k8d, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 953
+    }
+    let lim_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if lim_len <= 0 { return 954 }
+    let lim_slice = jbuf[0..lim_len as usize]
+    if !cluster.BytesHasSub(lim_slice, b"\"isolation\":\"cell\"") { return 955 }
+    if !cluster.BytesHasSub(lim_slice, b"\"limits\":{\"cpu_sec\":30,\"nofile\":64}") { return 956 }
+    if cluster.BytesHasSub(lim_slice, b"\"mem_mb\"") || cluster.BytesHasSub(lim_slice, b"\"fsize_mb\"") { return 957 }
     return 0
 }
 
