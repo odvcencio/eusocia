@@ -499,10 +499,70 @@ func emit_k8d_expanded_id(base_id: []u8, idx: u32, mut out: []mut u8) -> usize {
     return pos
 }
 
-func emit_k8d_after_unique(
+func emit_k8d_dep_refs(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut dst: []mut u8, as_binds: bool) {
+    var seen_buf: [4096]u8
+    var seen_offs: [128]u32
+    var seen_lens: [128]u32
+    var seen_used = 0usize
+    var seen_cnt = 0usize
+    if as_binds {
+        json.Key(w, dst, b"binds")
+    } else {
+        json.Key(w, dst, b"after")
+    }
+    json.ArrBegin(w, dst)
+    for ei in 0usize..p.EdgeCount {
+        let e = p.Edges[ei]
+        if e.Kind == ir.EdgeKind.Mention || !ir.StrEq(p, e.To.Node, n.ID) {
+            continue
+        }
+        let fb = ir.GetBytes(p, e.From.Node)
+        let fidx = ir.FindNodeByID(p, fb)
+        if fidx != ir.NONE_IDX {
+            let fn_node = p.Nodes[fidx as usize]
+            let sri = find_static_scatter_region(p, &fn_node)
+            if sri >= 0 {
+                let sr = p.Regions[sri as usize]
+                let cex = p.Exprs[sr.CollectionIdx as usize]
+                for si in 0u32..cex.ArgCount {
+                    var eid_b: [256]u8
+                    let eid_n = emit_k8d_expanded_id(fb, si, eid_b[0..256])
+                    emit_k8d_dep_unique(w, dst, eid_b[0..eid_n], as_binds, seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
+                }
+            } else {
+                emit_k8d_dep_unique(w, dst, fb, as_binds, seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
+            }
+            continue
+        }
+        // Also fan in if edge references a static-list scatter/for_each region ID directly.
+        for ri in 0usize..p.RegionCount {
+            let r = p.Regions[ri]
+            if !ir.StrEq(p, r.ID, e.From.Node) { continue }
+            if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
+                let cex = p.Exprs[r.CollectionIdx as usize]
+                if cex.Kind == ir.ExprKind.List && cex.ArgCount > 0u32 {
+                    for ni in 0usize..p.NodeCount {
+                        if ir.StrEq(p, p.Nodes[ni].RegionID, r.ID) {
+                            let cnb = ir.GetBytes(p, p.Nodes[ni].ID)
+                            for si in 0u32..cex.ArgCount {
+                                var eid_b: [256]u8
+                                let eid_n = emit_k8d_expanded_id(cnb, si, eid_b[0..256])
+                                emit_k8d_dep_unique(w, dst, eid_b[0..eid_n], as_binds, seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    json.ArrEnd(w, dst)
+}
+
+func emit_k8d_dep_unique(
     w: &mut json.JsonBuf,
     mut dst: []mut u8,
     id: []u8,
+    as_binds: bool,
     mut seen_buf: []mut u8,
     mut seen_offs: []mut u32,
     mut seen_lens: []mut u32,
@@ -524,62 +584,48 @@ func emit_k8d_after_unique(
         *seen_used = off + id.len
         *seen_cnt = *seen_cnt + 1
     }
-    json.StrVal(w, dst, id)
+    if as_binds {
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"from")
+        json.StrVal(w, dst, id)
+        var tgt_b: [320]u8
+        var tp = append_b(tgt_b[0..320], 0, b"/in/")
+        tp = append_b(tgt_b[0..320], tp, id)
+        json.Key(w, dst, b"target")
+        json.StrVal(w, dst, tgt_b[0..tp])
+        json.Key(w, dst, b"mode")
+        json.StrVal(w, dst, b"ro")
+        json.ObjEnd(w, dst)
+    } else {
+        json.StrVal(w, dst, id)
+    }
 }
 
 func emit_k8d_after_refs(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut dst: []mut u8) {
-    var seen_buf: [4096]u8
-    var seen_offs: [128]u32
-    var seen_lens: [128]u32
-    var seen_used = 0usize
-    var seen_cnt = 0usize
-    json.Key(w, dst, b"after")
+    emit_k8d_dep_refs(p, n, w, dst, false)
+}
+
+func emit_k8d_namespace(p: &ir.Program, n: &ir.Node, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    json.Key(w, dst, b"namespace")
+    json.ObjBegin(w, dst)
+    emit_k8d_dep_refs(p, n, w, dst, true)
+    json.Key(w, dst, b"out")
+    json.StrVal(w, dst, b"/out")
+    var sec_buf: [2048]u8
+    var sec_offs: [32]u32
+    var sec_lens: [32]u32
+    var sec_used = 0usize
+    var sec_cnt = 0usize
+    collect_node_secrets(p, n, sec_buf[0..2048], sec_offs[0..32], sec_lens[0..32], &mut sec_used, &mut sec_cnt)
+    json.Key(w, dst, b"factotum")
     json.ArrBegin(w, dst)
-    for ei in 0usize..p.EdgeCount {
-        let e = p.Edges[ei]
-        if e.Kind == ir.EdgeKind.Mention || !ir.StrEq(p, e.To.Node, n.ID) {
-            continue
-        }
-        let fb = ir.GetBytes(p, e.From.Node)
-        let fidx = ir.FindNodeByID(p, fb)
-        if fidx != ir.NONE_IDX {
-            let fn_node = p.Nodes[fidx as usize]
-            let sri = find_static_scatter_region(p, &fn_node)
-            if sri >= 0 {
-                let sr = p.Regions[sri as usize]
-                let cex = p.Exprs[sr.CollectionIdx as usize]
-                for si in 0u32..cex.ArgCount {
-                    var eid_b: [256]u8
-                    let eid_n = emit_k8d_expanded_id(fb, si, eid_b[0..256])
-                    emit_k8d_after_unique(w, dst, eid_b[0..eid_n], seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
-                }
-            } else {
-                emit_k8d_after_unique(w, dst, fb, seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
-            }
-            continue
-        }
-        // Also fan in if edge references a static-list scatter/for_each region ID directly.
-        for ri in 0usize..p.RegionCount {
-            let r = p.Regions[ri]
-            if !ir.StrEq(p, r.ID, e.From.Node) { continue }
-            if r.HasCollection && r.CollectionIdx != ir.NONE_IDX {
-                let cex = p.Exprs[r.CollectionIdx as usize]
-                if cex.Kind == ir.ExprKind.List && cex.ArgCount > 0u32 {
-                    for ni in 0usize..p.NodeCount {
-                        if ir.StrEq(p, p.Nodes[ni].RegionID, r.ID) {
-                            let cnb = ir.GetBytes(p, p.Nodes[ni].ID)
-                            for si in 0u32..cex.ArgCount {
-                                var eid_b: [256]u8
-                                let eid_n = emit_k8d_expanded_id(cnb, si, eid_b[0..256])
-                                emit_k8d_after_unique(w, dst, eid_b[0..eid_n], seen_buf[0..4096], seen_offs[0..128], seen_lens[0..128], &mut seen_used, &mut seen_cnt)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    for i in 0usize..sec_cnt {
+        let off = sec_offs[i] as usize
+        let slen = sec_lens[i] as usize
+        json.StrVal(w, dst, sec_buf[off..off + slen])
     }
     json.ArrEnd(w, dst)
+    json.ObjEnd(w, dst)
 }
 
 func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool, scatter_idx: u32, bind_var: []u8, elem_val: []u8, scatter_from: []u8, w: &mut json.JsonBuf, mut dst: []mut u8) {
@@ -733,6 +779,7 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
     }
 
     emit_k8d_after_refs(p, n, w, dst)
+    emit_k8d_namespace(p, n, w, dst)
     json.ObjEnd(w, dst)
 }
 
@@ -848,6 +895,84 @@ func collect_secret_expr(
     }
 }
 
+func parse_pos_u64(raw: []u8) -> u64 {
+    if raw.len == 0 { return 0u64 }
+    var acc = 0u64
+    for i in 0usize..raw.len {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 { return 0u64 }
+        acc = acc * 10u64 + ((b - 48u8) as u64)
+    }
+    return acc
+}
+
+func expr_pos_u64(p: &ir.Program, ei: u32) -> u64 {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount { return 0u64 }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+        let v = p.Values[ex.LitIdx as usize]
+        if v.Kind == ir.ValueKind.Int && v.IntVal > 0 {
+            return v.IntVal as u64
+        }
+        return parse_pos_u64(ir.GetBytes(p, v.Text))
+    }
+    return parse_pos_u64(ir.GetBytes(p, ex.Ident))
+}
+
+func find_attr_pos_u64(p: &ir.Program, n: &ir.Node, attr_name: str) -> u64 {
+    for i in 0u32..n.ConfigCount {
+        let a = p.Attrs[(n.ConfigStart + i) as usize]
+        if ir.StrEqLit(p, a.Name, attr_name) {
+            return expr_pos_u64(p, a.ExprIdx)
+        }
+    }
+    return 0u64
+}
+
+func find_region_attr_str(p: &ir.Program, r: &ir.Region, attr_name: str) -> []u8 {
+    for i in 0u32..r.ConfigCount {
+        let a = p.Attrs[p.AttrRefs[(r.ConfigStart + i) as usize] as usize]
+        if ir.StrEqLit(p, a.Name, attr_name) {
+            let ex = p.Exprs[a.ExprIdx as usize]
+            if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                return ir.GetBytes(p, p.Values[ex.LitIdx as usize].Text)
+            }
+            return ir.GetBytes(p, ex.Ident)
+        }
+    }
+    return b""
+}
+
+func find_region_attr_pos_u64(p: &ir.Program, r: &ir.Region, attr_name: str) -> u64 {
+    for i in 0u32..r.ConfigCount {
+        let a = p.Attrs[p.AttrRefs[(r.ConfigStart + i) as usize] as usize]
+        if ir.StrEqLit(p, a.Name, attr_name) {
+            return expr_pos_u64(p, a.ExprIdx)
+        }
+    }
+    return 0u64
+}
+
+func collect_node_secrets(
+    p: &ir.Program,
+    n: &ir.Node,
+    mut sec_buf: []mut u8,
+    mut sec_offs: []mut u32,
+    mut sec_lens: []mut u32,
+    mut sec_used: &mut usize,
+    mut sec_cnt: &mut usize,
+) {
+    for ci in 0u32..n.ConfigCount {
+        collect_secret_expr(p, p.Attrs[(n.ConfigStart + ci) as usize].ExprIdx, 0u32, sec_buf, sec_offs, sec_lens, sec_used, sec_cnt)
+    }
+    for ii in 0u32..n.InputCount {
+        collect_secret_expr(p, p.Bindings[(n.InputStart + ii) as usize].ExprIdx, 0u32, sec_buf, sec_offs, sec_lens, sec_used, sec_cnt)
+    }
+    if n.Controls.HasCondition {
+        collect_secret_expr(p, n.Controls.ConditionIdx, 0u32, sec_buf, sec_offs, sec_lens, sec_used, sec_cnt)
+    }
+}
+
 func emit_k8d_secrets(p: &ir.Program, w: &mut json.JsonBuf, mut dst: []mut u8) {
     var sec_buf: [4096]u8
     var sec_offs: [64]u32
@@ -856,15 +981,7 @@ func emit_k8d_secrets(p: &ir.Program, w: &mut json.JsonBuf, mut dst: []mut u8) {
     var sec_cnt = 0usize
     for i in 0usize..p.NodeCount {
         let n = p.Nodes[i]
-        for ci in 0u32..n.ConfigCount {
-            collect_secret_expr(p, p.Attrs[(n.ConfigStart + ci) as usize].ExprIdx, 0u32, sec_buf[0..4096], sec_offs[0..64], sec_lens[0..64], &mut sec_used, &mut sec_cnt)
-        }
-        for ii in 0u32..n.InputCount {
-            collect_secret_expr(p, p.Bindings[(n.InputStart + ii) as usize].ExprIdx, 0u32, sec_buf[0..4096], sec_offs[0..64], sec_lens[0..64], &mut sec_used, &mut sec_cnt)
-        }
-        if n.Controls.HasCondition {
-            collect_secret_expr(p, n.Controls.ConditionIdx, 0u32, sec_buf[0..4096], sec_offs[0..64], sec_lens[0..64], &mut sec_used, &mut sec_cnt)
-        }
+        collect_node_secrets(p, &n, sec_buf[0..4096], sec_offs[0..64], sec_lens[0..64], &mut sec_used, &mut sec_cnt)
     }
     if sec_cnt == 0 { return }
     json.Key(w, dst, b"secrets")
@@ -875,6 +992,57 @@ func emit_k8d_secrets(p: &ir.Program, w: &mut json.JsonBuf, mut dst: []mut u8) {
         json.StrVal(w, dst, sec_buf[off..off + slen])
     }
     json.ArrEnd(w, dst)
+}
+
+func emit_k8d_limits(p: &ir.Program, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    var lim_cpu = 0u64
+    var lim_mem = 0u64
+    var lim_nofile = 0u64
+    var lim_fsize = 0u64
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        let c = find_region_attr_pos_u64(p, &r, "cpu_sec")
+        if c > lim_cpu { lim_cpu = c }
+        let m = find_region_attr_pos_u64(p, &r, "mem_mb")
+        if m > lim_mem { lim_mem = m }
+        let nf = find_region_attr_pos_u64(p, &r, "nofile")
+        if nf > lim_nofile { lim_nofile = nf }
+        let fs_mb = find_region_attr_pos_u64(p, &r, "fsize_mb")
+        if fs_mb > lim_fsize { lim_fsize = fs_mb }
+    }
+    for i in 0usize..p.NodeCount {
+        let n = p.Nodes[i]
+        let c = find_attr_pos_u64(p, &n, "cpu_sec")
+        if c > lim_cpu { lim_cpu = c }
+        let m = find_attr_pos_u64(p, &n, "mem_mb")
+        if m > lim_mem { lim_mem = m }
+        let nf = find_attr_pos_u64(p, &n, "nofile")
+        if nf > lim_nofile { lim_nofile = nf }
+        let fs_mb = find_attr_pos_u64(p, &n, "fsize_mb")
+        if fs_mb > lim_fsize { lim_fsize = fs_mb }
+    }
+    if lim_cpu == 0u64 && lim_mem == 0u64 && lim_nofile == 0u64 && lim_fsize == 0u64 {
+        return
+    }
+    json.Key(w, dst, b"limits")
+    json.ObjBegin(w, dst)
+    if lim_cpu > 0u64 {
+        json.Key(w, dst, b"cpu_sec")
+        json.U64Val(w, dst, lim_cpu)
+    }
+    if lim_mem > 0u64 {
+        json.Key(w, dst, b"mem_mb")
+        json.U64Val(w, dst, lim_mem)
+    }
+    if lim_nofile > 0u64 {
+        json.Key(w, dst, b"nofile")
+        json.U64Val(w, dst, lim_nofile)
+    }
+    if lim_fsize > 0u64 {
+        json.Key(w, dst, b"fsize_mb")
+        json.U64Val(w, dst, lim_fsize)
+    }
+    json.ObjEnd(w, dst)
 }
 
 func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
@@ -907,15 +1075,30 @@ func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
     json.Key(&mut w, dst, b"budget_micros")
     json.I64Val(&mut w, dst, budget)
 
-    // Emit top-level isolation if any node specifies isolation = "...".
-    for i in 0usize..p.NodeCount {
-        let iso = find_attr_str(p, &p.Nodes[i], "isolation")
+    // Emit top-level isolation if any region or node specifies isolation = "...".
+    var iso_emitted = false
+    for ri in 0usize..p.RegionCount {
+        let iso = find_region_attr_str(p, &p.Regions[ri], "isolation")
         if iso.len > 0 {
             json.Key(&mut w, dst, b"isolation")
             json.StrVal(&mut w, dst, iso)
+            iso_emitted = true
             break
         }
     }
+    if !iso_emitted {
+        for i in 0usize..p.NodeCount {
+            let iso = find_attr_str(p, &p.Nodes[i], "isolation")
+            if iso.len > 0 {
+                json.Key(&mut w, dst, b"isolation")
+                json.StrVal(&mut w, dst, iso)
+                break
+            }
+        }
+    }
+
+    // Emit top-level resource limits when any region or step sets cpu_sec/mem_mb/nofile/fsize_mb.
+    emit_k8d_limits(p, &mut w, dst)
 
     // Emit deduplicated top-level secret names (never values).
     emit_k8d_secrets(p, &mut w, dst)
