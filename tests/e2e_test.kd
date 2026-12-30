@@ -898,11 +898,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.15.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.16.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.15.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable v0.16.0 cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1256,28 +1256,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
-        // 13l. v0.15.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        // 13l. v0.16.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
         var lc_doc_j: [4]str
         lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
-        if !must_ok("doctor v0.15.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+        if !must_ok("doctor v0.16.0 live json", b, lc_doc_j[0..4], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.15.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.16.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.15.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor v0.16.0 json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.15.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor v0.16.0 live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.15.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.16.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.15.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor v0.16.0 text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -1795,6 +1795,259 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if !b_has(g_out[0..out_n], b"restored ") {
             return fail("cluster restore --local mismatch", g_out[0..out_n])
         }
+
+        // 13v. v0.16.0 live `eusocia cluster vault`, `secret rotate`, `secret transit`, and `rollout`.
+        var lv_dir_b: [512]u8
+        let lv_dir = join_p(tmp, b"eus_vault_cluster", lv_dir_b[0..512])
+        let _ = fs.mkdir_all(lv_dir)
+        fs.unlink(join_p(lv_dir, b".k8d/vault.json", g_tmp[0..256]))
+        fs.unlink(join_p(lv_dir, b".k8d/secret_versions.json", g_tmp[0..256]))
+        fs.unlink(join_p(lv_dir, b".eusocia/cluster/state.tbs1", g_tmp[0..256]))
+        var lv_up: [7]str
+        lv_up[0] = "cluster"; lv_up[1] = "up"; lv_up[2] = "--detach"
+        lv_up[3] = "--dir"; lv_up[4] = lv_dir; lv_up[5] = "--listen"; lv_up[6] = "127.0.0.1:19595"
+        var lv_down: [4]str
+        lv_down[0] = "cluster"; lv_down[1] = "down"; lv_down[2] = "--dir"; lv_down[3] = lv_dir
+        if !must_ok("vault cluster up --detach", b, lv_up[0..7], &mut out_n) { return 1 }
+        var lv_ep_b: [256]u8
+        let lv_ep_n = read_file_all(join_p(lv_dir, b".k8d/endpoint", g_tmp[0..256]), lv_ep_b[0..256])
+        var lv_tk_b: [256]u8
+        let lv_tk_n = read_file_all(join_p(lv_dir, b".k8d/token", g_tmp[0..256]), lv_tk_b[0..256])
+        if lv_ep_n <= 0 || lv_tk_n <= 0 {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("missing vault .k8d/endpoint or token", b"")
+        }
+        var lv_ep_end = lv_ep_n as usize
+        while lv_ep_end > 0 && (lv_ep_b[lv_ep_end - 1] == 10u8 || lv_ep_b[lv_ep_end - 1] == 13u8 || lv_ep_b[lv_ep_end - 1] == 32u8) { lv_ep_end = lv_ep_end - 1 }
+        var lv_tk_end = lv_tk_n as usize
+        while lv_tk_end > 0 && (lv_tk_b[lv_tk_end - 1] == 10u8 || lv_tk_b[lv_tk_end - 1] == 13u8 || lv_tk_b[lv_tk_end - 1] == 32u8) { lv_tk_end = lv_tk_end - 1 }
+        let lv_ep = str.from_bytes(lv_ep_b[0..lv_ep_end])
+        let lv_tk = lv_tk_b[0..lv_tk_end]
+
+        var lv_set: [7]str
+        lv_set[0] = "cluster"; lv_set[1] = "secret"; lv_set[2] = "set"
+        lv_set[3] = "ROT_KEY"; lv_set[4] = "v1-eus-top-secret-99"
+        lv_set[5] = "--dir"; lv_set[6] = lv_dir
+        if !must_ok("vault pre-init secret set", b, lv_set[0..7], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if b_has(g_out[0..out_n], b"v1-eus-top-secret-99") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("cluster secret set leaked raw secret value", g_out[0..out_n])
+        }
+
+        var lv_init: [10]str
+        lv_init[0] = "cluster"; lv_init[1] = "vault"; lv_init[2] = "init"
+        lv_init[3] = "--shares"; lv_init[4] = "3"
+        lv_init[5] = "--threshold"; lv_init[6] = "2"
+        lv_init[7] = "--dir"; lv_init[8] = lv_dir; lv_init[9] = "--json"
+        if !must_ok("cluster vault init --shares 3 --threshold 2 --json", b, lv_init[0..10], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"unseal_shares") || b_has(g_out[0..out_n], b"v1-eus-top-secret-99") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("cluster vault init missing unseal_shares or leaked secret", g_out[0..out_n])
+        }
+        var vsh: [3][80]u8
+        var vsh_l: [3]usize
+        let vsf = json.Field(g_out[0..out_n], b"unseal_shares")
+        if vsf.err != 0 {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("parse vault unseal_shares failed", g_out[0..out_n])
+        }
+        var vsp = json.SkipWs(g_out[0..out_n], vsf.val.start + 1)
+        for si in 0usize..3 {
+            if g_out[vsp] == 44u8 { vsp = json.SkipWs(g_out[0..out_n], vsp + 1) }
+            let vv = json.ReadValue(g_out[0..out_n], vsp)
+            if vv.err != 0 {
+                let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+                return fail("read vault share failed", g_out[0..out_n])
+            }
+            var sl = 0usize
+            for k in vv.val.start + 1..vv.val.end - 1 {
+                if sl < 80 { vsh[si][sl] = g_out[k]; sl = sl + 1 }
+            }
+            vsh_l[si] = sl
+            vsp = json.SkipWs(g_out[0..out_n], vv.val.end)
+        }
+
+        // Verify state.tbs1 on disk contains NO raw secret plaintext.
+        let tbs_path = join_p(lv_dir, b".eusocia/cluster/state.tbs1", g_tmp[0..256])
+        let tbs_n = read_file_all(tbs_path, g_http[0..g_http.len])
+        if tbs_n <= 0 || b_has(g_http[0..tbs_n as usize], b"v1-eus-top-secret-99") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("raw secret plaintext leaked in state.tbs1!", b"")
+        }
+
+        // Transit encrypt under v1.
+        var lv_te: [10]str
+        lv_te[0] = "cluster"; lv_te[1] = "secret"; lv_te[2] = "transit"; lv_te[3] = "encrypt"
+        lv_te[4] = "ROT_KEY"; lv_te[5] = "hello-eus-transit"
+        lv_te[6] = "--aad"; lv_te[7] = "ctx-e"
+        lv_te[8] = "--dir"; lv_te[9] = lv_dir
+        if !must_ok("cluster secret transit encrypt v1", b, lv_te[0..10], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"vault:v1:") || b_has(g_out[0..out_n], b"v1-eus-top-secret-99") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("transit encrypt v1 mismatch", g_out[0..out_n])
+        }
+        var tok_v1: [512]u8
+        var tok_v1_n = out_n
+        while tok_v1_n > 0 && (g_out[tok_v1_n - 1] == 10u8 || g_out[tok_v1_n - 1] == 13u8) { tok_v1_n = tok_v1_n - 1 }
+        let _ = b_copy(tok_v1[0..512], g_out[0..tok_v1_n])
+
+        // Rotate ROT_KEY v1 -> v2.
+        var lv_rot: [8]str
+        lv_rot[0] = "cluster"; lv_rot[1] = "secret"; lv_rot[2] = "rotate"
+        lv_rot[3] = "ROT_KEY"; lv_rot[4] = "v2-eus-rotated-88"
+        lv_rot[5] = "--dir"; lv_rot[6] = lv_dir; lv_rot[7] = "--json"
+        if !must_ok("cluster secret rotate v2", b, lv_rot[0..8], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"version\":2") || b_has(g_out[0..out_n], b"v2-eus-rotated-88") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("cluster secret rotate v2 mismatch or leaked secret", g_out[0..out_n])
+        }
+
+        // Decrypt old v1 token still succeeds!
+        var lv_td: [10]str
+        lv_td[0] = "cluster"; lv_td[1] = "secret"; lv_td[2] = "transit"; lv_td[3] = "decrypt"
+        lv_td[4] = "ROT_KEY"; lv_td[5] = str.from_bytes(tok_v1[0..tok_v1_n])
+        lv_td[6] = "--aad"; lv_td[7] = "ctx-e"
+        lv_td[8] = "--dir"; lv_td[9] = lv_dir
+        if !must_ok("cluster secret transit decrypt old v1", b, lv_td[0..10], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"hello-eus-transit") || b_has(g_out[0..out_n], b"v1-eus-top-secret-99") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("transit decrypt old v1 mismatch", g_out[0..out_n])
+        }
+
+        // Rewrap produces vault:v2:... and decrypts cleanly!
+        lv_td[3] = "rewrap"
+        if !must_ok("cluster secret transit rewrap v2", b, lv_td[0..10], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"vault:v2:") || b_has(g_out[0..out_n], b"v2-eus-rotated-88") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("transit rewrap v2 mismatch", g_out[0..out_n])
+        }
+        var tok_v2: [512]u8
+        var tok_v2_n = out_n
+        while tok_v2_n > 0 && (g_out[tok_v2_n - 1] == 10u8 || g_out[tok_v2_n - 1] == 13u8) { tok_v2_n = tok_v2_n - 1 }
+        let _ = b_copy(tok_v2[0..512], g_out[0..tok_v2_n])
+        lv_td[3] = "decrypt"
+        lv_td[5] = str.from_bytes(tok_v2[0..tok_v2_n])
+        if !must_ok("cluster secret transit decrypt v2", b, lv_td[0..10], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"hello-eus-transit") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("transit decrypt v2 mismatch", g_out[0..out_n])
+        }
+
+        // Seal vault -> secret & factotum endpoints MUST return 503!
+        var lv_seal: [6]str
+        lv_seal[0] = "cluster"; lv_seal[1] = "vault"; lv_seal[2] = "seal"
+        lv_seal[3] = "--dir"; lv_seal[4] = lv_dir; lv_seal[5] = "--json"
+        if !must_ok("cluster vault seal", b, lv_seal[0..6], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"sealed\":true") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("cluster vault seal expected sealed:true", g_out[0..out_n])
+        }
+        var seal_st = 0i32
+        let _ = cluster.HttpCall(lv_ep, b"POST", b"/api/v1/factotum/sign", lv_tk, b"application/json", b"{\"secret\":\"ROT_KEY\",\"payload\":\"hi\"}", g_http[0..g_http.len], &mut seal_st)
+        if seal_st != 503 {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("sealed factotum sign must return 503", g_http[0..0])
+        }
+        let _ = cluster.HttpCall(lv_ep, b"POST", b"/api/v1/secrets", lv_tk, b"application/json", b"{\"name\":\"BLK\",\"value\":\"nope\"}", g_http[0..g_http.len], &mut seal_st)
+        if seal_st != 503 {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("sealed secret write must return 503", g_http[0..0])
+        }
+
+        // Unseal with 2 of 3 shares (share 0 and share 2).
+        var lv_unseal: [7]str
+        lv_unseal[0] = "cluster"; lv_unseal[1] = "vault"; lv_unseal[2] = "unseal"
+        lv_unseal[3] = str.from_bytes(vsh[0][0..vsh_l[0]])
+        lv_unseal[4] = "--dir"; lv_unseal[5] = lv_dir; lv_unseal[6] = "--json"
+        if !must_ok("cluster vault unseal share 1", b, lv_unseal[0..7], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"sealed\":true") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("vault unseal share 1 should stay sealed", g_out[0..out_n])
+        }
+        lv_unseal[3] = str.from_bytes(vsh[2][0..vsh_l[2]])
+        if !must_ok("cluster vault unseal share 2", b, lv_unseal[0..7], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"sealed\":false") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("vault unseal share 2 should unseal", g_out[0..out_n])
+        }
+        var lv_stat: [6]str
+        lv_stat[0] = "cluster"; lv_stat[1] = "vault"; lv_stat[2] = "status"
+        lv_stat[3] = "--dir"; lv_stat[4] = lv_dir; lv_stat[5] = "--json"
+        if !must_ok("cluster vault status unsealed", b, lv_stat[0..6], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"initialized\":true") || !b_has(g_out[0..out_n], b"\"sealed\":false") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("vault status after unseal mismatch", g_out[0..out_n])
+        }
+        let fsign_n = cluster.HttpCall(lv_ep, b"POST", b"/api/v1/factotum/sign", lv_tk, b"application/json", b"{\"secret\":\"ROT_KEY\",\"payload\":\"hi\"}", g_http[0..g_http.len], &mut seal_st)
+        if seal_st != 200 || !b_has(g_http[0..fsign_n], b"hmac_sha256") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("factotum sign after unseal failed", g_http[0..fsign_n])
+        }
+
+        // Zero-downtime Service rollout via `eusocia cluster rollout <svc> --image <new_img>`.
+        let svc_manifest = b"{\"templates\":[{\"name\":\"ro-t\",\"image\":\"local://app:v1\",\"command\":\"/bin/true\",\"pool\":\"default\"}],\"services\":[{\"name\":\"ro-svc\",\"template\":\"ro-t\",\"pool\":\"default\",\"min_scale\":1,\"max_scale\":4,\"port\":8080,\"protocol\":\"http\"}]}"
+        var ro_st = 0i32
+        let _ = cluster.HttpCall(lv_ep, b"POST", b"/api/v1/apply", lv_tk, b"application/json", svc_manifest, g_http[0..g_http.len], &mut ro_st)
+        if ro_st != 200 {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("apply rollout service manifest failed", g_http[0..0])
+        }
+        let _ = cluster.HttpCall(lv_ep, b"POST", b"/api/v1/reconcile", lv_tk, b"application/json", b"{}", g_http[0..g_http.len], &mut ro_st)
+        if ro_st != 200 {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("reconcile before rollout failed", g_http[0..0])
+        }
+        var lv_ro: [8]str
+        lv_ro[0] = "cluster"; lv_ro[1] = "rollout"; lv_ro[2] = "ro-svc"
+        lv_ro[3] = "--image"; lv_ro[4] = "local://app:v2"
+        lv_ro[5] = "--dir"; lv_ro[6] = lv_dir; lv_ro[7] = "--json"
+        if !must_ok("cluster rollout ro-svc local://app:v2", b, lv_ro[0..8], &mut out_n) {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"local://app:v2") || !b_has(g_out[0..out_n], b"\"replaced\":1") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("cluster rollout mismatch", g_out[0..out_n])
+        }
+        let ro_ev_n = cluster.HttpCall(lv_ep, b"GET", b"/api/v1/events?limit=50", lv_tk, b"", b"", g_http[0..g_http.len], &mut ro_st)
+        if ro_st != 200 || !b_has(g_http[0..ro_ev_n], b"service.rolled_out") {
+            let _ = run_cmd(b, lv_down[0..4], &mut out_n)
+            return fail("service.rolled_out event missing", g_http[0..ro_ev_n])
+        }
+        if !must_ok("vault cluster down", b, lv_down[0..4], &mut out_n) { return 1 }
     }
 
     println("ALL PURE-KUDA E2E TESTS PASSED")
