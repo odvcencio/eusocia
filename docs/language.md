@@ -383,7 +383,7 @@ east batch 0: 1 orders
 
 ## Compilation and extensibility
 
-Eusocia can compile source against built-in dialects, Go-provided dialects, or adapter schemas. Compilation produces IR and does not execute user code or adapters.
+Eusocia compiles source against built-in dialects or adapter schemas. Compilation produces IR and does not execute user code or adapters.
 
 Follow these steps to try an out-of-process adapter.
 
@@ -392,13 +392,11 @@ Follow these steps to try an out-of-process adapter.
 3. Check a source file against the adapter schema with `./dist/eusocia check --adapter-schema examples/adapters/kuda-eval/adapter.json /tmp/math.eus`. The schema makes the adapter kind available for checking and compilation. It does not change the Eusocia grammar.
 4. Before running an adapter, pin its binary and SHA-256 digest in `eusocia.adapters.lock` using `./dist/eusocia adapters pin --dialect kuda_eval --name kuda-eval --command ./dist/kuda-eval --schema examples/adapters/kuda-eval/adapter.json`, and verify with `./dist/eusocia adapters verify eusocia.adapters.lock`. Verification checks the pinned command digest.
 
-For Go integrations, package `compile` provides `compile.Source(filename string, src []byte, opts Options) (*eusocia.IR, []eusocia.Diagnostic, error)`. `compile.Options` accepts `Dialects []eusocia.Dialect` and `AdapterSchemas []string`, as well as target, parameter, and compilation settings. Adapter schema paths are loaded as manifests and registered as dialects. `compile.Source` compiles to IR without executing adapters.
-
-A Go dialect can provide a `eusocia.Schema`, whose `Types` and `Kinds` maps describe named types and kinds. `eusocia.KindSpec` describes a kind's attributes, children, ports, effects, and supported controls. `eusocia.NewKind(name)` starts a fluent kind builder, with the supplied name used as the schema key. Adapter manifests provide another extension mechanism for out-of-process implementations, with kind attributes, ports, and capabilities declared in `adapter.schema.json`.
+In Kuda, package `compile` provides `compile.CompileSource(file: str, src: []u8, a: &mut syntax.AstSlab, p: &mut ir.Program, reg: &dialect.Registry, opts: CompileOptions, ds: &mut diag.DiagSlab) -> bool` (with no `/proc:exec`, `/net`, `/env`, or `/fs` capabilities). Package `dialect` registers static `adapter.schema.json` manifests via `dialect.LoadManifestBytes(r: &mut Registry, data: []u8) -> bool`, declaring kind attributes, ports, effects, and capabilities without altering the grammar.
 
 ### Declared effects, caching and retries
 
-An adapter that publishes a result can declare `"effects": ["external.write", "idempotent"]` on its kind in `adapter.schema.json`. Declare `idempotent` only when repeating the step with the same key is safe. For example, a service can record the adapter's `idempotency_key` and ignore a second request with that key. A Go dialect supplies the same names through `KindSpec.Effects`.
+An adapter that publishes a result can declare `"effects": ["external.write", "idempotent"]` on its kind in `adapter.schema.json`. Declare `idempotent` only when repeating the step with the same key is safe. For example, a service can record the adapter's `idempotency_key` and ignore a second request with that key. `dialect.GetKindEffects` reads the same declared effect list during compilation.
 
 The table shows which controls the effects allow. A step still needs an explicit cache or retry setting. `eusocia explain` shows the rules for each step with declared effects in text and in the JSON field `effect_policies`.
 

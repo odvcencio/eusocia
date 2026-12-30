@@ -225,7 +225,7 @@ Use the current plan and run fields verbatim, including an empty `node` when the
 Build this checkout and use a systemd user timer to start a fresh run every hour.
 
 ```sh
-go build -o dist/eusocia ./cmd/eusocia
+kuda run build.kd -- build
 dist/eusocia cron install --name hourly-check --calendar hourly --now pipeline.eus
 dist/eusocia cron status hourly-check
 dist/eusocia cron pause hourly-check
@@ -239,14 +239,14 @@ Jobs run with your user permissions in the installation directory, using the ins
 
 ## Editor integration
 
-Each release ships `grammar.bin` and `highlights.scm`. Load the binary with gotreesitter's `LoadLanguage` and pass the language and query to `NewHighlighter`. In Go, `compile.GrammarBlob()` and `grammar.Highlights()` provide the same pair. After changing the grammar, regenerate the embedded blob and [EBNF](grammar/eusocia.ebnf) with `go run ./cmd/eusocia-gen`. The grammar tests check for conflicts and stale output.
+The parser grammar lives in [grammar/eusocia.grammar](grammar/eusocia.grammar) (with generated [EBNF](grammar/eusocia.ebnf) and highlight queries in `grammar/highlights.scm`). The compiled `GTSV3RAW` parse tables are embedded directly in [syntax/grammar_tables.kd](syntax/grammar_tables.kd) and decoded by `syntax/gtsv3.kd` with zero CGO and zero external scanner.
 
 ### Native Kuda parser
 
 Run `kuda run build.kd -- build` to build `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` with zero Go, zero Python, and zero shell scripts.
 
 ```sh
-dist/eusocia-kuda parse --format json examples/pipeline.eus
+dist/eusocia parse --format json examples/pipeline.eus
 ```
 
 Use `--format sexpr` for a syntax tree or `--format units` for exact unit values. Parsing does not execute the recipe.
