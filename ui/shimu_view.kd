@@ -1,14 +1,14 @@
 // Shimu-powered SSR + partial-navigation Control Center UI for Eusocia & Kudanetes (k8d).
-// Uses shimu.web.style, shimu.web.nav, and x.web escaping for safe CSP-clean HTML.
+// Uses shimu.web.style, shimu.web.nav, and std.web escaping for safe CSP-clean HTML.
 pkg ui
 
 import (
     kudanetes.cluster
     eusocia.ir
     shimu.web.nav
-    shimu.web.style
+    shimu.examples.facet.style
     std.text
-    x.web
+    std.web
 )
 
 var g_shimu_css: [16384]u8
