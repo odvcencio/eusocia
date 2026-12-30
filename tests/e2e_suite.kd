@@ -898,11 +898,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.17.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.18.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.17.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable v0.18.0 cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1256,28 +1256,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
-        // 13l. v0.17.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        // 13l. v0.18.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
         var lc_doc_j: [4]str
         lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
-        if !must_ok("doctor v0.17.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+        if !must_ok("doctor v0.18.0 live json", b, lc_doc_j[0..4], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.17.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.18.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.17.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor v0.18.0 json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.17.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor v0.18.0 live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.17.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.18.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.17.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor v0.18.0 text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -2117,6 +2117,110 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster mesh status remote mismatch", g_out[0..out_n])
         }
         if !must_ok("vault cluster down", b, lv_down[0..4], &mut out_n) { return 1 }
+
+        // 13x. v0.18.0 live `eusocia cluster ca <status|cert|issue>` and auto-mTLS against --mtls-only k8d.
+        var mtls_dir_b: [512]u8
+        let mtls_dir = join_p(tmp, b"eus_mtls_cluster", mtls_dir_b[0..512])
+        let _ = fs.mkdir_all(mtls_dir)
+        var mtls_up: [8]str
+        mtls_up[0] = "cluster"; mtls_up[1] = "up"; mtls_up[2] = "--detach"
+        mtls_up[3] = "--mtls-only"
+        mtls_up[4] = "--dir"; mtls_up[5] = mtls_dir
+        mtls_up[6] = "--listen"; mtls_up[7] = "127.0.0.1:19596"
+        var mtls_down: [4]str
+        mtls_down[0] = "cluster"; mtls_down[1] = "down"; mtls_down[2] = "--dir"; mtls_down[3] = mtls_dir
+        if !must_ok("mtls-only cluster up --detach", b, mtls_up[0..8], &mut out_n) { return 1 }
+
+        // Auto-mTLS discovers .k8d/pki/ and succeeds against --mtls-only.
+        var ca_st: [6]str
+        ca_st[0] = "cluster"; ca_st[1] = "ca"; ca_st[2] = "status"
+        ca_st[3] = "--dir"; ca_st[4] = mtls_dir; ca_st[5] = "--json"
+        if !must_ok("cluster ca status --dir --json (auto-mTLS)", b, ca_st[0..6], &mut out_n) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"initialized\":true") ||
+           !b_has(g_out[0..out_n], b"\"mtls_only\":true") ||
+           !b_has(g_out[0..out_n], b"\"pq_group\":\"X25519MLKEM768\"") ||
+           !b_has(g_out[0..out_n], b"\"peer_cn\":\"k8d-admin\"") {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("cluster ca status auto-mTLS json mismatch", g_out[0..out_n])
+        }
+
+        // --no-mtls MUST fail against --mtls-only server (plaintext rejected with 426).
+        var ca_st_nomtls: [7]str
+        ca_st_nomtls[0] = "cluster"; ca_st_nomtls[1] = "ca"; ca_st_nomtls[2] = "status"
+        ca_st_nomtls[3] = "--dir"; ca_st_nomtls[4] = mtls_dir; ca_st_nomtls[5] = "--no-mtls"; ca_st_nomtls[6] = "--json"
+        if run_cmd(b, ca_st_nomtls[0..7], &mut out_n) == 0 {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("expected --no-mtls to fail against --mtls-only server", g_out[0..out_n])
+        }
+
+        // `eusocia cluster ca cert` returns the cluster root CA PEM.
+        var ca_cert_cmd: [5]str
+        ca_cert_cmd[0] = "cluster"; ca_cert_cmd[1] = "ca"; ca_cert_cmd[2] = "cert"
+        ca_cert_cmd[3] = "--dir"; ca_cert_cmd[4] = mtls_dir
+        if !must_ok("cluster ca cert --dir", b, ca_cert_cmd[0..5], &mut out_n) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"BEGIN CERTIFICATE") {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("cluster ca cert missing PEM header", g_out[0..out_n])
+        }
+
+        // `eusocia cluster ca issue --cn worker-eus-test --client --out-dir ...`
+        var issued_dir_b: [512]u8
+        let issued_dir = join_p(tmp, b"eus_ca_issued", issued_dir_b[0..512])
+        var ca_iss: [11]str
+        ca_iss[0] = "cluster"; ca_iss[1] = "ca"; ca_iss[2] = "issue"
+        ca_iss[3] = "--cn"; ca_iss[4] = "worker-eus-test"
+        ca_iss[5] = "--client"
+        ca_iss[6] = "--out-dir"; ca_iss[7] = issued_dir
+        ca_iss[8] = "--dir"; ca_iss[9] = mtls_dir
+        ca_iss[10] = "--json"
+        if !must_ok("cluster ca issue worker-eus-test", b, ca_iss[0..11], &mut out_n) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"worker-eus-test") || !b_has(g_out[0..out_n], b"cert.pem") || !b_has(g_out[0..out_n], b"key.hex") {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("cluster ca issue json mismatch", g_out[0..out_n])
+        }
+        var icrt_p_b: [600]u8
+        let icrt_p = join_p(issued_dir, b"cert.pem", icrt_p_b[0..600])
+        var ikey_p_b: [600]u8
+        let ikey_p = join_p(issued_dir, b"key.hex", ikey_p_b[0..600])
+        var ica_p_b: [600]u8
+        let ica_p = join_p(mtls_dir, b".k8d/pki/ca.pem", ica_p_b[0..600])
+        let icrt_n = read_file_all(icrt_p, g_http[0..g_http.len])
+        if icrt_n <= 0 || !b_has(g_http[0..icrt_n as usize], b"BEGIN CERTIFICATE") {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("issued cert.pem missing or invalid", b"")
+        }
+        if !fs.exists(ikey_p) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("issued key.hex missing", b"")
+        }
+
+        // Verify explicit --ca/--cert/--key works with the newly issued worker cert.
+        var ca_st_wk: [12]str
+        ca_st_wk[0] = "cluster"; ca_st_wk[1] = "ca"; ca_st_wk[2] = "status"
+        ca_st_wk[3] = "--dir"; ca_st_wk[4] = mtls_dir
+        ca_st_wk[5] = "--ca"; ca_st_wk[6] = ica_p
+        ca_st_wk[7] = "--cert"; ca_st_wk[8] = icrt_p
+        ca_st_wk[9] = "--key"; ca_st_wk[10] = ikey_p
+        ca_st_wk[11] = "--json"
+        if !must_ok("cluster ca status with issued worker cert", b, ca_st_wk[0..12], &mut out_n) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"peer_cn\":\"worker-eus-test\"") {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("expected peer_cn worker-eus-test with explicit mTLS cert", g_out[0..out_n])
+        }
+
+        if !must_ok("mtls-only cluster down", b, mtls_down[0..4], &mut out_n) { return 1 }
     }
 
     println("ALL PURE-KUDA E2E TESTS PASSED")

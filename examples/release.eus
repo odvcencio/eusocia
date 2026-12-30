@@ -14,7 +14,7 @@ pipeline "release" {
 
   kuda.test "unit_tests" {
     after check_eusocia, check_prbot
-    package = "tests/kuda_unit_test.kd"
+    package = "tests/kuda_unit_suite.kd"
   }
 
   kuda.build "build_eusocia" {
