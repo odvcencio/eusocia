@@ -44,6 +44,50 @@ func j_str(obj: []u8, key: []u8) -> []u8 {
     return raw
 }
 
+func j_unescape(src: []u8, mut dst: []mut u8) -> usize {
+    var out = 0usize
+    var i = 0usize
+    while i < src.len && out < dst.len {
+        if src[i] == 92u8 && i + 1 < src.len {
+            let nx = src[i + 1]
+            if nx == 110u8 { dst[out] = 10u8 }
+            else if nx == 114u8 { dst[out] = 13u8 }
+            else if nx == 116u8 { dst[out] = 9u8 }
+            else { dst[out] = nx }
+            out = out + 1
+            i = i + 2
+        } else {
+            dst[out] = src[i]
+            out = out + 1
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// WriteFactotumSignJSON computes HMAC-SHA256(secret, payload) via Kudanetes Factotum
+// and writes {"secret":...,"namespace":...,"hmac_sha256":...} into dst without ever
+// exposing raw secret bytes. Returns 0 if secret is invalid/missing or namespace mismatches.
+func WriteFactotumSignJSON(t: &cluster.Tables, secret: []u8, ns: []u8, payload: []u8, mut dst: []mut u8) -> usize {
+    if secret.len == 0 || !cluster.IsValidSecretName(secret) { return 0 }
+    var eff_ns = ns
+    if eff_ns.len == 0 { eff_ns = b"default" }
+    var sig_hex: [64]u8
+    let hn = cluster.FactotumSignHMAC(t, secret, eff_ns, payload, sig_hex[0..64])
+    if hn != 64 { return 0 }
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"secret")
+    json.StrVal(&mut w, dst, secret)
+    json.Key(&mut w, dst, b"namespace")
+    json.StrVal(&mut w, dst, eff_ns)
+    json.Key(&mut w, dst, b"hmac_sha256")
+    json.StrVal(&mut w, dst, sig_hex[0..64])
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
 func j_has_i64(obj: []u8, key: []u8, mut out: &mut i64) -> bool {
     let f = json.Field(obj, key)
     if f.err != 0 { return false }
@@ -91,7 +135,7 @@ func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     let names = [
         "list_environments", "inspect_workflow", "inspect_step", "get_run",
         "get_overview", "get_run_events", "inspect_cluster", "get_cluster_events",
-        "list_cluster_cron", "list_cluster_artifacts", "list_cluster_secrets",
+        "list_cluster_cron", "list_cluster_artifacts", "list_cluster_secrets", "factotum_sign",
         "start", "drain", "enable", "approve", "reject", "resume", "signal", "cancel"
     ]
     for i in 0usize..names.len {
@@ -110,7 +154,7 @@ func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     return w.pos
 }
 
-// WriteWebMCPManifest writes the webmcp-v1 JSON manifest (19 tools) into dst.
+// WriteWebMCPManifest writes the webmcp-v1 JSON manifest (20 tools) into dst.
 func WriteWebMCPManifest(mut dst: []mut u8, session_path: str) -> usize {
     return write_manifest(dst, session_path)
 }
@@ -396,6 +440,44 @@ func handle_mcp(conn: i32, body: []u8, p: &ir.Program, source_path: str, runs_di
             json.ArrBegin(&mut w, resp_buf[0..resp_buf.len])
             json.ArrEnd(&mut w, resp_buf[0..resp_buf.len])
         }
+    } else if bytes_eq(method, b"tools/call") && bytes_eq(tool_name, b"factotum_sign") {
+        var cdir_b: [512]u8
+        var cp = 0usize
+        if str.ends_with(runs_dir, "/runs") {
+            cp = u_copy(cdir_b[0..512], str.slice(runs_dir, 0, runs_dir.len - 5).as_bytes())
+        } else {
+            cp = u_copy(cdir_b[0..512], runs_dir.as_bytes())
+        }
+        cp = cp + u_copy(cdir_b[cp..512], b"/cluster")
+        let _ = cluster.LoadOrInit(str.from_bytes(cdir_b[0..cp]), &mut g_ui_cluster)
+        var sname_b: [128]u8
+        let sname_n = j_unescape(j_str(args_slice, b"secret"), sname_b[0..128])
+        var sns_b: [128]u8
+        var sns_n = j_unescape(j_str(args_slice, b"namespace"), sns_b[0..128])
+        if sns_n == 0 { sns_n = u_copy(sns_b[0..128], b"default") }
+        let pf = json.Field(args_slice, b"payload")
+        if sname_n == 0 || !cluster.IsValidSecretName(sname_b[0..sname_n]) || pf.err != 0 {
+            send_rpc_err(conn, -32602, b"invalid factotum_sign arguments (valid secret and payload required)")
+            return
+        }
+        var pay_raw = args_slice[pf.val.start..pf.val.end]
+        if pay_raw.len >= 2 && pay_raw[0] == 34u8 && pay_raw[pay_raw.len - 1] == 34u8 {
+            pay_raw = pay_raw[1..pay_raw.len - 1]
+        }
+        var pay_b: [16384]u8
+        let pay_n = j_unescape(pay_raw, pay_b[0..16384])
+        var sig_hex: [64]u8
+        let hn = cluster.FactotumSignHMAC(&g_ui_cluster, sname_b[0..sname_n], sns_b[0..sns_n], pay_b[0..pay_n], sig_hex[0..64])
+        if hn != 64 {
+            send_rpc_err(conn, -32004, b"secret not found")
+            return
+        }
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"secret")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], sname_b[0..sname_n])
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"namespace")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], sns_b[0..sns_n])
+        json.Key(&mut w, resp_buf[0..resp_buf.len], b"hmac_sha256")
+        json.StrVal(&mut w, resp_buf[0..resp_buf.len], sig_hex[0..64])
     } else if bytes_eq(method, b"tools/call") && (bytes_eq(tool_name, b"drain") || bytes_eq(tool_name, b"enable")) {
         json.Key(&mut w, resp_buf[0..resp_buf.len], b"draining")
         json.BoolVal(&mut w, resp_buf[0..resp_buf.len], g_draining)
