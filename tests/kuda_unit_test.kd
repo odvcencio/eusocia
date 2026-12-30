@@ -204,16 +204,17 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     if !cluster.BytesHasSub(html[0..pn_len], b"Job Steps") || !cluster.BytesHasSub(html[0..pn_len], b"CronJobs") || !cluster.BytesHasSub(html[0..pn_len], b"Artifacts") { return 815 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Built-in OCI Registry") || !cluster.BytesHasSub(html[0..pn_len], b"demo:v1") { return 817 }
     if !cluster.BytesHasSub(html[0..pn_len], b"Recent Cluster Events") { return 818 }
-    // 3b. WebMCP manifest contains get_cluster_events, list_cluster_cron, list_cluster_artifacts, list_cluster_secrets (19 tools total).
+    // 3b. WebMCP manifest contains get_cluster_events, list_cluster_cron, list_cluster_artifacts, list_cluster_secrets, factotum_sign (20 tools total).
     var man_buf: [8192]u8
     let mn = ui.WriteWebMCPManifest(man_buf[0..8192], "/mcp")
     if mn == 0 || !cluster.BytesHasSub(man_buf[0..mn], b"\"get_cluster_events\"") ||
        !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_cron\"") ||
        !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_artifacts\"") ||
-       !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_secrets\"") {
+       !cluster.BytesHasSub(man_buf[0..mn], b"\"list_cluster_secrets\"") ||
+       !cluster.BytesHasSub(man_buf[0..mn], b"\"factotum_sign\"") {
         return 819
     }
-    // Count tools in manifest == 19.
+    // Count tools in manifest == 20.
     var tool_cnt = 0usize
     let t_needle = b"\"outputSchema\""
     for ti in 0usize..mn - t_needle.len + 1 {
@@ -223,7 +224,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
         }
         if matched { tool_cnt = tool_cnt + 1 }
     }
-    if tool_cnt != 19 { return 820 }
+    if tool_cnt != 20 { return 820 }
     // 4. Pure Kudanetes Job JSON emitter
     var job_buf: [16384]u8
     let jn = target.Emit("kudanetes", &g_ir, job_buf[0..16384])
@@ -245,6 +246,18 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     svals[0] = "eus-unit-secret-42"
     let sln = cluster.ScrubSecretsInPlace(scrub_buf[0..256], raw_out.len, svals[0..1])
     if str.from_bytes(scrub_buf[0..sln]) != "prefix [REDACTED] suffix [REDACTED]!" { return 827 }
+    // 5b. v0.14.0 factotum_sign returns exact HMAC-SHA256 without leaking raw secret value.
+    var exp_hmac: [64]u8
+    let ehn = history.HmacSha256Hex(b"eus-unit-secret-42", b"factotum-payload", exp_hmac[0..64])
+    if ehn != 64 { return 830 }
+    var fsig_buf: [512]u8
+    let fsn = ui.WriteFactotumSignJSON(&t, b"EUS_UT_KEY", b"prod", b"factotum-payload", fsig_buf[0..512])
+    if fsn == 0 { return 831 }
+    if !cluster.BytesHasSub(fsig_buf[0..fsn], exp_hmac[0..64]) { return 832 }
+    if !cluster.BytesHasSub(fsig_buf[0..fsn], b"\"secret\":\"EUS_UT_KEY\"") { return 833 }
+    if cluster.BytesHasSub(fsig_buf[0..fsn], b"eus-unit-secret-42") { return 834 }
+    if ui.WriteFactotumSignJSON(&t, b"EUS_UT_KEY", b"wrong-ns", b"factotum-payload", fsig_buf[0..512]) != 0 { return 835 }
+    if ui.WriteFactotumSignJSON(&t, b"MISSING_KEY", b"prod", b"factotum-payload", fsig_buf[0..512]) != 0 { return 836 }
     if !cluster.DeleteSecret(&mut t, b"EUS_UT_KEY") { return 828 }
     if cluster.DeleteSecret(&mut t, b"EUS_UT_KEY") { return 829 }
     return 0
@@ -376,6 +389,19 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     if !cluster.BytesHasSub(lim_slice, b"\"isolation\":\"cell\"") { return 955 }
     if !cluster.BytesHasSub(lim_slice, b"\"limits\":{\"cpu_sec\":30,\"nofile\":64}") { return 956 }
     if cluster.BytesHasSub(lim_slice, b"\"mem_mb\"") || cluster.BytesHasSub(lim_slice, b"\"fsize_mb\"") { return 957 }
+
+    // 7. Built-in kuda.build_sealed accepts pkg/src + optional out and emits `kuda build --seal`.
+    if !dialect.IsKudaKind("build_sealed") { return 958 }
+    if !cluster.BytesHasSub(dialect.KudaDefaultEffects("build_sealed"), b"filesystem.write,idempotent") { return 959 }
+    let bs_src = b"use kuda\npipeline \"seal\" {\n  kuda.build_sealed \"s1\" { pkg = \"./cmd/app\"\n out = \"dist/app\" }\n  kuda.build_sealed \"s2\" { src = \"hello.kd\"\n out = \"dist/hello\" }\n}\n"
+    if !compile.CompileSource("seal.eus", bs_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 960
+    }
+    let bs_len = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if bs_len <= 0 { return 961 }
+    let bs_slice = jbuf[0..bs_len as usize]
+    if !cluster.BytesHasSub(bs_slice, b"\"kuda\",\"build\",\"--seal\",\"-o\",\"dist/app\",\"./cmd/app\"") { return 962 }
+    if !cluster.BytesHasSub(bs_slice, b"\"kuda\",\"build\",\"--seal\",\"-o\",\"dist/hello\",\"hello.kd\"") { return 963 }
     return 0
 }
 

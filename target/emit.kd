@@ -751,7 +751,12 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
         json.Key(w, dst, b"argv")
         json.ArrBegin(w, dst)
         json.StrVal(w, dst, b"kuda")
-        json.StrVal(w, dst, ir.GetBytes(p, n.KindName))
+        if kn == "build_sealed" {
+            json.StrVal(w, dst, b"build")
+            json.StrVal(w, dst, b"--seal")
+        } else {
+            json.StrVal(w, dst, ir.GetBytes(p, n.KindName))
+        }
         let plat_s = find_attr_str(p, n, "platform")
         if plat_s.len > 0 {
             var pflag: [128]u8
@@ -769,9 +774,15 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
             json.StrVal(w, dst, out_s2)
         }
         let pkg_s = find_attr_str(p, n, "package")
+        let pkg_s2 = find_attr_str(p, n, "pkg")
+        let src_s = find_attr_str(p, n, "src")
         let file_s = find_attr_str(p, n, "file")
         if pkg_s.len > 0 {
             json.StrVal(w, dst, pkg_s)
+        } else if pkg_s2.len > 0 {
+            json.StrVal(w, dst, pkg_s2)
+        } else if src_s.len > 0 {
+            json.StrVal(w, dst, src_s)
         } else if file_s.len > 0 {
             json.StrVal(w, dst, file_s)
         }

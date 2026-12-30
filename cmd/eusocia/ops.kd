@@ -22,6 +22,7 @@ import (
     std.env
     std.fs as stdfs
     std.json
+    std.plan9 as p9
     std.text
     std.url
 )
@@ -1739,7 +1740,7 @@ func cmd_serve(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:e
     return serve.Serve(addr, secret, &g_ir, path, runs_dir)
 }
 
-func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var sub = "status"
     var i = start_i
     if i < argc && !str.starts_with(os.argv(i), "-") {
@@ -1773,6 +1774,8 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "cron" { return cmd_cluster_cron(i, argc) }
     if sub == "artifacts" { return cmd_cluster_artifacts(i, argc) }
     if sub == "secret" { return cmd_cluster_secret(i, argc) }
+    if sub == "factotum" { return cmd_cluster_factotum(i, argc) }
+    if sub == "9p" { return cmd_cluster_9p(i, argc) }
 
     var dir = "."
     var format = "text"
@@ -2150,7 +2153,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, images, apply, get, submit, self-check, doctor)", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, secret, factotum, 9p, images, apply, get, submit, self-check, doctor)", sub)
     return 2
 }
 
@@ -4015,6 +4018,445 @@ func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
 
     eprintln("eusocia cluster secret: unknown action {} (want set, list, or delete)", action)
     return 2
+}
+
+var g_p9_cli_dir_buf: [16384]u8
+var g_p9_cli_data: [65536]u8
+
+func p9_abs_dir(dir: str, mut dst: []mut u8) -> str uses /env:ro {
+    if dir.len > 0 && dir.as_bytes()[0] == 47u8 {
+        let n = copy_bytes_into(dst, dir.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let pwd = env.GetOr("PWD", ".")
+    var p = copy_bytes_into(dst, pwd.as_bytes())
+    var rel = dir
+    if rel == "." || rel.len == 0 {
+        return str.from_bytes(dst[0..p])
+    }
+    if str.starts_with(rel, "./") {
+        rel = str.slice(rel, 2, rel.len)
+    }
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len {
+        dst[p] = 47u8
+        p = p + 1
+    }
+    p = p + copy_bytes_into(dst[p..dst.len], rel.as_bytes())
+    return str.from_bytes(dst[0..p])
+}
+
+func p9_cli_discover_addr(dir: str, explicit: str, mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    if explicit.len > 0 { return explicit }
+    let env_p9 = env.GetOr("KUDANETES_P9", "")
+    if env_p9.len > 0 {
+        let en = copy_bytes_into(dst, env_p9.as_bytes())
+        return str.from_bytes(dst[0..en])
+    }
+    var abs_b: [512]u8
+    let abs_dir = p9_abs_dir(dir, abs_b[0..512])
+    var sock_b: [600]u8
+    let sock_p = join_sub(abs_dir, b".k8d/k8d.9p.sock", sock_b[0..600])
+    if fs.exists(sock_p) {
+        var p = copy_bytes_into(dst, b"unix:")
+        p = p + copy_bytes_into(dst[p..dst.len], sock_p.as_bytes())
+        return str.from_bytes(dst[0..p])
+    }
+    return ""
+}
+
+func p9_cli_walk_path(c: &mut p9.Client, path: str, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro {
+    var cur = c.root_fid
+    var owned = false
+    var batch: [16]str
+    var batch_len: usize = 0
+    var i: usize = 0
+    while i <= path.len {
+        let seg_start = i
+        while i < path.len && path[i] != 47u8 { i = i + 1 }
+        if i > seg_start {
+            let seg = str.slice(path, seg_start, i)
+            if seg != "." {
+                if seg == ".." {
+                    if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+                    fail p9.P9_EINVAL as i32
+                }
+                batch[batch_len] = seg
+                batch_len = batch_len + 1
+                if batch_len == 16 {
+                    let nf = p9.ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+                    if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+                    cur = nf?
+                    owned = true
+                    batch_len = 0
+                }
+            }
+        }
+        i = i + 1
+    }
+    if batch_len > 0 || !owned {
+        let nf = p9.ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+        if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+        cur = nf?
+    }
+    return cur
+}
+
+func p9_read_stdin_all(mut dst: []mut u8) -> usize uses /io/stdin:ro {
+    var total = 0usize
+    while total < dst.len {
+        let got = io.read_stdin_some(dst[total..dst.len]) ?? 0usize
+        if got == 0 { break }
+        total = total + got
+    }
+    return total
+}
+
+func cmd_cluster_9p(start_i: usize, argc: usize) -> i32 uses /fs:ro, /net:rw, /env:ro, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var dir = "."
+    var p9_addr_arg = ""
+    var pos_args: [16]str
+    var pos_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster 9p: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--p9" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster 9p: missing --p9 value"); return 2 }
+            p9_addr_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--p9=") {
+            p9_addr_arg = str.slice(arg, 5, arg.len)
+        } else if !(flags && str.starts_with(arg, "-")) {
+            if pos_cnt < 16 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster 9p: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if pos_cnt == 0 {
+        eprintln("usage: eusocia cluster 9p <ls|cat|write|submit> [args...] [--p9 <addr|unix:path>] [--dir <dir>]")
+        return 2
+    }
+    var addr_b: [640]u8
+    let addr = p9_cli_discover_addr(dir, p9_addr_arg, addr_b[0..640])
+    if addr.len == 0 {
+        eprintln("eusocia cluster 9p: no 9P endpoint found (pass --p9 <addr|unix:path> or run eusocia cluster up -d)")
+        return 1
+    }
+    let cr = p9.ClientDial(addr, 5000u32)
+    if cr.err != 0 {
+        eprintln("eusocia cluster 9p: dial {} failed (err={})", addr, cr.err)
+        return 1
+    }
+    var cli = cr.val
+    defer p9.ClientClose(&mut cli)
+    let hr = p9.ClientHandshake(&mut cli, 32768u32, b"eusocia", b"", 5000u32)
+    if hr.err != 0 {
+        eprintln("eusocia cluster 9p: handshake failed (err={})", hr.err)
+        return 1
+    }
+    let op = pos_args[0]
+    if op == "ls" {
+        var target = "/"
+        if pos_cnt > 1 { target = pos_args[1] }
+        let fid_r = p9_cli_walk_path(&mut cli, target, 5000u32)
+        if fid_r.err != 0 {
+            eprintln("eusocia cluster 9p ls: walk {} failed (err={})", target, fid_r.err)
+            return 1
+        }
+        let fid = fid_r.val
+        defer { let _ = p9.ClientClunk(&mut cli, fid, 5000u32) }
+        let opr = p9.ClientOpen(&mut cli, fid, p9.P9_DOTL_RDONLY, 5000u32)
+        if opr.err != 0 {
+            eprintln("eusocia cluster 9p ls: open {} failed (err={})", target, opr.err)
+            return 1
+        }
+        var d_off: u64 = 0u64
+        while true {
+            let rn = p9.ClientReaddir(&mut cli, fid, d_off, g_p9_cli_dir_buf[0..g_p9_cli_dir_buf.len], 5000u32)
+            if rn.err != 0 {
+                eprintln("eusocia cluster 9p ls: readdir failed (err={})", rn.err)
+                return 1
+            }
+            if rn.val == 0 { break }
+            var pos: usize = 0
+            while pos < rn.val {
+                let er = p9.ReadDirent(g_p9_cli_dir_buf[0..rn.val], pos, &mut pos)
+                if er.err != 0 { break }
+                let nm = p9.DirentName(g_p9_cli_dir_buf[0..rn.val], &er.val)
+                println("{}", str.from_bytes(nm))
+                d_off = er.val.offset
+            }
+        }
+        return 0
+    }
+    if op == "cat" {
+        if pos_cnt < 2 {
+            eprintln("usage: eusocia cluster 9p cat <path>")
+            return 2
+        }
+        let rn = p9.ClientReadFile(&mut cli, pos_args[1], g_out[0..g_out.len], 5000u32)
+        if rn.err != 0 {
+            eprintln("eusocia cluster 9p cat: {} failed (err={})", pos_args[1], rn.err)
+            return 1
+        }
+        print("{}", str.from_bytes(g_out[0..rn.val]))
+        return 0
+    }
+    if op == "write" {
+        if pos_cnt < 2 {
+            eprintln("usage: eusocia cluster 9p write <path> [value...]")
+            return 2
+        }
+        var wlen = 0usize
+        if pos_cnt > 2 {
+            for k in 2usize..pos_cnt {
+                if k > 2 && wlen < g_p9_cli_data.len {
+                    g_p9_cli_data[wlen] = 32u8
+                    wlen = wlen + 1
+                }
+                wlen = wlen + copy_bytes_into(g_p9_cli_data[wlen..g_p9_cli_data.len], pos_args[k].as_bytes())
+            }
+        } else {
+            wlen = p9_read_stdin_all(g_p9_cli_data[0..g_p9_cli_data.len])
+        }
+        let wn = p9.ClientWriteFile(&mut cli, pos_args[1], g_p9_cli_data[0..wlen], 5000u32)
+        if wn.err != 0 {
+            eprintln("eusocia cluster 9p write: {} failed (err={})", pos_args[1], wn.err)
+            return 1
+        }
+        return 0
+    }
+    if op == "submit" {
+        var jlen = 0usize
+        if pos_cnt > 1 {
+            let rn = read_file_into(pos_args[1], g_src[0..MAX_SOURCE])
+            if rn < 0 {
+                eprintln("eusocia cluster 9p submit: cannot read {}", pos_args[1])
+                return 1
+            }
+            jlen = rn as usize
+        } else {
+            jlen = p9_read_stdin_all(g_src[0..MAX_SOURCE])
+        }
+        if jlen == 0 {
+            eprintln("eusocia cluster 9p submit: empty job JSON")
+            return 2
+        }
+        var slot_b: [32]u8
+        let sn = p9.ClientReadFile(&mut cli, "/jobs/clone", slot_b[0..32], 5000u32)
+        if sn.err != 0 || sn.val == 0 {
+            eprintln("eusocia cluster 9p submit: /jobs/clone failed (err={})", sn.err)
+            return 1
+        }
+        var sid_end = sn.val
+        while sid_end > 0 && (slot_b[sid_end - 1] == 10u8 || slot_b[sid_end - 1] == 13u8 || slot_b[sid_end - 1] == 32u8) {
+            sid_end = sid_end - 1
+        }
+        var ctl_p: [64]u8
+        var cp = copy_bytes_into(ctl_p[0..64], b"/jobs/")
+        cp = cp + copy_bytes_into(ctl_p[cp..64], slot_b[0..sid_end])
+        cp = cp + copy_bytes_into(ctl_p[cp..64], b"/ctl")
+        let wn = p9.ClientWriteFile(&mut cli, str.from_bytes(ctl_p[0..cp]), g_src[0..jlen], 60000u32)
+        if wn.err != 0 {
+            eprintln("eusocia cluster 9p submit: write {} failed (err={})", str.from_bytes(ctl_p[0..cp]), wn.err)
+            return 1
+        }
+        var out_p: [64]u8
+        var op_l = copy_bytes_into(out_p[0..64], b"/jobs/")
+        op_l = op_l + copy_bytes_into(out_p[op_l..64], slot_b[0..sid_end])
+        op_l = op_l + copy_bytes_into(out_p[op_l..64], b"/stdout")
+        let on = p9.ClientReadFile(&mut cli, str.from_bytes(out_p[0..op_l]), g_out[0..g_out.len], 5000u32)
+        if on.err != 0 {
+            eprintln("eusocia cluster 9p submit: read {} failed (err={})", str.from_bytes(out_p[0..op_l]), on.err)
+            return 1
+        }
+        print("{}", str.from_bytes(g_out[0..on.val]))
+        var st_p: [64]u8
+        var sp = copy_bytes_into(st_p[0..64], b"/jobs/")
+        sp = sp + copy_bytes_into(st_p[sp..64], slot_b[0..sid_end])
+        sp = sp + copy_bytes_into(st_p[sp..64], b"/status")
+        let stn = p9.ClientReadFile(&mut cli, str.from_bytes(st_p[0..sp]), g_p9_cli_data[0..g_p9_cli_data.len], 5000u32)
+        if stn.err == 0 && stn.val > 0 {
+            let sraw = g_p9_cli_data[0..stn.val]
+            if cluster.BytesHasSub(sraw, b"domain_failed") || cluster.BytesHasSub(sraw, b"\"error\"") {
+                return 1
+            }
+        }
+        return 0
+    }
+    eprintln("usage: eusocia cluster 9p <ls|cat|write|submit> [args...] [--p9 <addr|unix:path>] [--dir <dir>]")
+    return 2
+}
+
+func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster factotum sign <secret> <payload> [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var ns_arg = ""
+    var local_only = false
+    var json_mode = false
+    var pos_args: [8]str
+    var pos_cnt = 0usize
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && arg == "--local" {
+            local_only = true
+        } else if flags && arg == "--json" {
+            json_mode = true
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster factotum: missing --format value"); return 2 }
+            json_mode = os.argv(i) == "json"
+        } else if flags && str.starts_with(arg, "--format=") {
+            json_mode = str.slice(arg, 9, arg.len) == "json"
+        } else if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster factotum: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--server" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster factotum: missing --server value"); return 2 }
+            server_addr = os.argv(i)
+        } else if flags && str.starts_with(arg, "--server=") {
+            server_addr = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster factotum: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && (arg == "--ns" || arg == "--namespace") {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster factotum: missing --ns value"); return 2 }
+            ns_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--ns=") {
+            ns_arg = str.slice(arg, 5, arg.len)
+        } else if flags && str.starts_with(arg, "--namespace=") {
+            ns_arg = str.slice(arg, 12, arg.len)
+        } else if !(flags && str.starts_with(arg, "-")) {
+            if pos_cnt < 8 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 }
+        } else {
+            eprintln("eusocia cluster factotum: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if action != "sign" {
+        eprintln("eusocia cluster factotum: unknown action {} (want sign)", action)
+        return 2
+    }
+    if pos_cnt < 2 {
+        eprintln("usage: eusocia cluster factotum sign <secret> <payload> [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json]")
+        return 2
+    }
+    let sname = pos_args[0]
+    let payload = pos_args[1]
+    if !cluster.IsValidSecretName(sname.as_bytes()) {
+        eprintln("eusocia cluster factotum sign: invalid secret name")
+        return 2
+    }
+    var eff_ns = ns_arg
+    if eff_ns.len == 0 { eff_ns = "default" }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var use_remote = false
+    if !local_only {
+        if server_addr.len > 0 {
+            if !resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok) {
+                eprintln("eusocia cluster factotum sign: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", dir)
+                return 1
+            }
+            use_remote = true
+        } else {
+            use_remote = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+        }
+    }
+
+    if use_remote {
+        var w = json.JsonInit(g_ops_tmp.len)
+        json.ObjBegin(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"secret")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], sname.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"namespace")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_ops_tmp[0..g_ops_tmp.len], b"payload")
+        json.StrVal(&mut w, g_ops_tmp[0..g_ops_tmp.len], payload.as_bytes())
+        json.ObjEnd(&mut w, g_ops_tmp[0..g_ops_tmp.len])
+        if w.overflow {
+            eprintln("eusocia cluster factotum sign: payload too large")
+            return 1
+        }
+        var http_st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/factotum/sign", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 {
+            eprintln("eusocia cluster factotum sign: remote request failed (http {})", http_st)
+            return 1
+        }
+        if json_mode {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else {
+            let sig = json_str_or_raw(g_out[0..rn], b"hmac_sha256")
+            if sig.len != 64 {
+                eprintln("eusocia cluster factotum sign: missing signature in remote response")
+                return 1
+            }
+            println("{}", str.from_bytes(sig))
+        }
+        return 0
+    }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var t: cluster.Tables
+    if !cluster.LoadOrInit(cdir, &mut t) {
+        eprintln("eusocia cluster factotum sign: failed to open state in {}", cdir)
+        return 1
+    }
+    var sig_hex: [64]u8
+    let hn = cluster.FactotumSignHMAC(&t, sname.as_bytes(), eff_ns.as_bytes(), payload.as_bytes(), sig_hex[0..64])
+    if hn != 64 {
+        eprintln("eusocia cluster factotum sign: secret not found")
+        return 1
+    }
+    if json_mode {
+        var w = json.JsonInit(512)
+        json.ObjBegin(&mut w, g_out[0..512])
+        json.Key(&mut w, g_out[0..512], b"secret")
+        json.StrVal(&mut w, g_out[0..512], sname.as_bytes())
+        json.Key(&mut w, g_out[0..512], b"namespace")
+        json.StrVal(&mut w, g_out[0..512], eff_ns.as_bytes())
+        json.Key(&mut w, g_out[0..512], b"hmac_sha256")
+        json.StrVal(&mut w, g_out[0..512], sig_hex[0..64])
+        json.ObjEnd(&mut w, g_out[0..512])
+        println("{}", str.from_bytes(g_out[0..w.pos]))
+    } else {
+        println("{}", str.from_bytes(sig_hex[0..64]))
+    }
+    return 0
 }
 
 func cmd_cluster_artifacts(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {

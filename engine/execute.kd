@@ -775,8 +775,15 @@ func exec_single_node(
     } else if ir.StrEqLit(p, n.KindDialect, "kuda") && find_attr(p, n, "argv") == ir.NONE_IDX && find_attr(p, n, "command") == ir.NONE_IDX {
         var kargs: [16]str
         var kc = 0usize
-        kargs[kc] = kn
-        kc = kc + 1
+        if kn == "build_sealed" {
+            kargs[kc] = "build"
+            kc = kc + 1
+            kargs[kc] = "--seal"
+            kc = kc + 1
+        } else {
+            kargs[kc] = kn
+            kc = kc + 1
+        }
         let nc_ex = find_attr(p, n, "no_cache")
         if nc_ex != ir.NONE_IDX {
             let ncv = resolve_expr_str(p, st, opts, nc_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
@@ -803,10 +810,18 @@ func exec_single_node(
             if ov.len > 0 { kargs[kc] = "-o"; kc = kc + 1; kargs[kc] = ov; kc = kc + 1 }
         }
         let pkg_ex = find_attr(p, n, "package")
+        let pkg_ex2 = find_attr(p, n, "pkg")
+        let src_ex = find_attr(p, n, "src")
         let file_ex = find_attr(p, n, "file")
         if pkg_ex != ir.NONE_IDX && kc < 16 {
             let pv = resolve_expr_str(p, st, opts, pkg_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
             if pv.len > 0 { kargs[kc] = pv; kc = kc + 1 }
+        } else if pkg_ex2 != ir.NONE_IDX && kc < 16 {
+            let pv = resolve_expr_str(p, st, opts, pkg_ex2, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if pv.len > 0 { kargs[kc] = pv; kc = kc + 1 }
+        } else if src_ex != ir.NONE_IDX && kc < 16 {
+            let sv = resolve_expr_str(p, st, opts, src_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+            if sv.len > 0 { kargs[kc] = sv; kc = kc + 1 }
         } else if file_ex != ir.NONE_IDX && kc < 16 {
             let fv = resolve_expr_str(p, st, opts, file_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
             if fv.len > 0 { kargs[kc] = fv; kc = kc + 1 }
