@@ -1,6 +1,6 @@
 # Run unattended maintenance on Eusocia
 
-> **Legacy note**: This document describes the pre-pure-Kuda Go-era `Reeve`/`Tiller`/`Buckley` maintenance controller. The `.go` files referenced below were removed when Eusocia moved to pure Kuda (`0.21.0`), and `maintenance/run` is a legacy POSIX shell wrapper invoking `go build`. For current pure-Kuda builds and tests, use `kuda run build.kd -- build|test|e2e|all`.
+> **Legacy note**: This document describes the pre-pure-Kuda Go-era `Reeve`/`Tiller`/`Buckley` maintenance controller. The `.go` files referenced below were removed when Eusocia moved to pure Kuda (`0.21.0`), and the legacy `maintenance/run` POSIX shell wrapper (invoking `go build`) has also been removed. For current pure-Kuda builds and tests, use `kuda run build.kd -- build|test|e2e|all`.
 
 From the root of a trusted Eusocia checkout, run one pass.
 
