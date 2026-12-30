@@ -898,11 +898,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.14.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.15.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.14.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable v0.15.0 cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1256,28 +1256,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
-        // 13l. v0.14.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        // 13l. v0.15.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
         var lc_doc_j: [4]str
         lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
-        if !must_ok("doctor v0.14.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+        if !must_ok("doctor v0.15.0 live json", b, lc_doc_j[0..4], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.14.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.15.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.14.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor v0.15.0 json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.14.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor v0.15.0 live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.14.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.15.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.14.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor v0.15.0 text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -1543,6 +1543,98 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("cluster factotum sign --local HMAC/redaction mismatch", g_out[0..out_n])
         }
+        // 13r-2. v0.15.0 `eusocia cluster factotum verify|seal|open` (remote + --local, zero raw secret leak).
+        var fact_ver: [9]str
+        fact_ver[0] = "cluster"; fact_ver[1] = "factotum"; fact_ver[2] = "verify"
+        fact_ver[3] = "FACT_EUS_KEY"; fact_ver[4] = "hello-factotum-payload"; fact_ver[5] = str.from_bytes(fact_exp[0..64])
+        fact_ver[6] = "--dir"; fact_ver[7] = lc_dir; fact_ver[8] = "--json"
+        if !must_ok("cluster factotum verify remote ok", b, fact_ver[0..9], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"valid\":true") || b_has(g_out[0..out_n], b"eus-factotum-raw-secret-42") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum verify remote json mismatch", g_out[0..out_n])
+        }
+        fact_ver[5] = "0000000000000000000000000000000000000000000000000000000000000000"
+        if run_cmd(b, fact_ver[0..9], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"\"valid\":false") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum verify remote should fail on wrong hmac", g_out[0..out_n])
+        }
+        fact_ver[5] = str.from_bytes(fact_exp[0..64])
+        fact_ver[8] = "--local"
+        if !must_ok("cluster factotum verify --local ok", b, fact_ver[0..9], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"valid") || b_has(g_out[0..out_n], b"eus-factotum-raw-secret-42") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum verify --local mismatch", g_out[0..out_n])
+        }
+        var fact_seal: [12]str
+        fact_seal[0] = "cluster"; fact_seal[1] = "factotum"; fact_seal[2] = "seal"
+        fact_seal[3] = "FACT_EUS_KEY"; fact_seal[4] = "top-secret-v15-msg"
+        fact_seal[5] = "--nonce-hex"; fact_seal[6] = "00112233445566778899aabb"
+        fact_seal[7] = "--aad"; fact_seal[8] = "ctx-v15"
+        fact_seal[9] = "--dir"; fact_seal[10] = lc_dir; fact_seal[11] = "--json"
+        if !must_ok("cluster factotum seal remote json", b, fact_seal[0..12], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if b_has(g_out[0..out_n], b"eus-factotum-raw-secret-42") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum seal leaked raw secret", g_out[0..out_n])
+        }
+        var shex_b: [512]u8
+        let shex_n = b_copy(shex_b[0..512], json_str(g_out[0..out_n], b"sealed_hex"))
+        if shex_n < 4 {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum seal missing sealed_hex", g_out[0..out_n])
+        }
+        let shex_s = str.from_bytes(shex_b[0..shex_n])
+        var fact_open: [11]str
+        fact_open[0] = "cluster"; fact_open[1] = "factotum"; fact_open[2] = "open"
+        fact_open[3] = "FACT_EUS_KEY"; fact_open[4] = "00112233445566778899aabb"; fact_open[5] = shex_s
+        fact_open[6] = "--aad"; fact_open[7] = "ctx-v15"
+        fact_open[8] = "--dir"; fact_open[9] = lc_dir; fact_open[10] = "--json"
+        if !must_ok("cluster factotum open remote json", b, fact_open[0..11], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"plaintext\":\"top-secret-v15-msg\"") || b_has(g_out[0..out_n], b"eus-factotum-raw-secret-42") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum open remote mismatch", g_out[0..out_n])
+        }
+        // Local seal/open roundtrip + tamper reject.
+        var fact_seal_loc: [13]str
+        for fi in 0usize..12 { fact_seal_loc[fi] = fact_seal[fi] }
+        fact_seal_loc[12] = "--local"
+        if !must_ok("cluster factotum seal --local", b, fact_seal_loc[0..13], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        var lshex_b: [512]u8
+        let lshex_n = b_copy(lshex_b[0..512], json_str(g_out[0..out_n], b"sealed_hex"))
+        if lshex_n != shex_n || str.from_bytes(lshex_b[0..lshex_n]) != shex_s || b_has(g_out[0..out_n], b"eus-factotum-raw-secret-42") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum seal --local mismatch", g_out[0..out_n])
+        }
+        var fact_open_loc: [12]str
+        for fi in 0usize..11 { fact_open_loc[fi] = fact_open[fi] }
+        fact_open_loc[11] = "--local"
+        if !must_ok("cluster factotum open --local", b, fact_open_loc[0..12], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"plaintext\":\"top-secret-v15-msg\"") || b_has(g_out[0..out_n], b"eus-factotum-raw-secret-42") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum open --local mismatch", g_out[0..out_n])
+        }
+        fact_open_loc[7] = "wrong-aad"
+        if run_cmd(b, fact_open_loc[0..12], &mut out_n) == 0 {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster factotum open --local should reject wrong aad", g_out[0..out_n])
+        }
         var fact_del: [6]str
         fact_del[0] = "cluster"; fact_del[1] = "secret"; fact_del[2] = "delete"
         fact_del[3] = "FACT_EUS_KEY"; fact_del[4] = "--dir"; fact_del[5] = lc_dir
@@ -1617,6 +1709,44 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if !b_has(g_out[0..out_n], b"SEALED_K8D_OK") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("run --cluster auto isolation=sealed missing SEALED_K8D_OK", g_out[0..out_n])
+        }
+
+        // 13u. v0.15.0 live `eusocia cluster cpu --mount <dir>` (RO read + --rw write-back).
+        var cpu_dir_b: [512]u8
+        let cpu_dir = join_p(tmp, b"eus_cpu_mount", cpu_dir_b[0..512])
+        let _ = fs.mkdir_all(cpu_dir)
+        var cpu_hello_b: [512]u8
+        let _ = fs.write_file(join_p(cpu_dir, b"hello.txt", cpu_hello_b[0..512]), b"hello-from-eusocia-cpu\n")
+        var cpu_out_b: [512]u8
+        let cpu_out_f = join_p(cpu_dir, b"out.txt", cpu_out_b[0..512])
+        fs.unlink(cpu_out_f)
+        var cpu_ro: [9]str
+        cpu_ro[0] = "cluster"; cpu_ro[1] = "cpu"
+        cpu_ro[2] = "--mount"; cpu_ro[3] = cpu_dir
+        cpu_ro[4] = "--dir"; cpu_ro[5] = lc_dir
+        cpu_ro[6] = "--"; cpu_ro[7] = "/bin/cat"; cpu_ro[8] = "hello.txt"
+        if !must_ok("cluster cpu RO cat hello.txt", b, cpu_ro[0..9], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"hello-from-eusocia-cpu") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster cpu RO missing hello-from-eusocia-cpu", g_out[0..out_n])
+        }
+        var cpu_rw: [11]str
+        cpu_rw[0] = "cluster"; cpu_rw[1] = "cpu"
+        cpu_rw[2] = "--mount"; cpu_rw[3] = cpu_dir; cpu_rw[4] = "--rw"
+        cpu_rw[5] = "--dir"; cpu_rw[6] = lc_dir
+        cpu_rw[7] = "--"; cpu_rw[8] = "/bin/sh"; cpu_rw[9] = "-c"; cpu_rw[10] = "echo eusocia-cpu-rw-ok > out.txt"
+        if !must_ok("cluster cpu RW write out.txt", b, cpu_rw[0..11], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        var cpu_got: [256]u8
+        let cpu_got_n = read_file_all(cpu_out_f, cpu_got[0..256])
+        if cpu_got_n <= 0 || !b_has(cpu_got[0..cpu_got_n as usize], b"eusocia-cpu-rw-ok") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster cpu RW out.txt missing eusocia-cpu-rw-ok", cpu_got[0..0])
         }
 
         var cbak: [5]str

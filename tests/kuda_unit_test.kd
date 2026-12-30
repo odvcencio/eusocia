@@ -258,6 +258,26 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     if cluster.BytesHasSub(fsig_buf[0..fsn], b"eus-unit-secret-42") { return 834 }
     if ui.WriteFactotumSignJSON(&t, b"EUS_UT_KEY", b"wrong-ns", b"factotum-payload", fsig_buf[0..512]) != 0 { return 835 }
     if ui.WriteFactotumSignJSON(&t, b"MISSING_KEY", b"prod", b"factotum-payload", fsig_buf[0..512]) != 0 { return 836 }
+    // 5c. v0.15.0 FactotumVerifyHMAC + FactotumSealAEAD / FactotumOpenAEAD (incl. tamper & wrong-ns reject).
+    if !cluster.FactotumVerifyHMAC(&t, b"EUS_UT_KEY", b"prod", b"factotum-payload", exp_hmac[0..64]) { return 837 }
+    if cluster.FactotumVerifyHMAC(&t, b"EUS_UT_KEY", b"prod", b"tampered-payload", exp_hmac[0..64]) { return 838 }
+    if cluster.FactotumVerifyHMAC(&t, b"EUS_UT_KEY", b"wrong-ns", b"factotum-payload", exp_hmac[0..64]) { return 839 }
+    if cluster.FactotumVerifyHMAC(&t, b"MISSING_KEY", b"prod", b"factotum-payload", exp_hmac[0..64]) { return 840 }
+
+    let nonce12 = b"0123456789ab"
+    let aad_b = b"eus-aad-v15"
+    let pt_b = b"eus-sealed-plaintext-v15"
+    var sealed_b: [256]u8
+    let slen = cluster.FactotumSealAEAD(&t, b"EUS_UT_KEY", b"prod", nonce12, aad_b, pt_b, sealed_b[0..256])
+    if slen <= pt_b.len { return 841 }
+    if cluster.FactotumSealAEAD(&t, b"EUS_UT_KEY", b"wrong-ns", nonce12, aad_b, pt_b, sealed_b[0..256]) != 0 { return 842 }
+    var opened_b: [256]u8
+    let olen = cluster.FactotumOpenAEAD(&t, b"EUS_UT_KEY", b"prod", nonce12, aad_b, sealed_b[0..slen], opened_b[0..256])
+    if olen != (pt_b.len as i64) || !cluster.BytesHasSub(opened_b[0..olen as usize], pt_b) { return 843 }
+    if cluster.FactotumOpenAEAD(&t, b"EUS_UT_KEY", b"wrong-ns", nonce12, aad_b, sealed_b[0..slen], opened_b[0..256]) >= 0 { return 844 }
+    if cluster.FactotumOpenAEAD(&t, b"EUS_UT_KEY", b"prod", nonce12, b"wrong-aad", sealed_b[0..slen], opened_b[0..256]) >= 0 { return 845 }
+    sealed_b[0] = sealed_b[0] ^ 0x01u8
+    if cluster.FactotumOpenAEAD(&t, b"EUS_UT_KEY", b"prod", nonce12, aad_b, sealed_b[0..slen], opened_b[0..256]) >= 0 { return 846 }
     if !cluster.DeleteSecret(&mut t, b"EUS_UT_KEY") { return 828 }
     if cluster.DeleteSecret(&mut t, b"EUS_UT_KEY") { return 829 }
     return 0
