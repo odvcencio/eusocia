@@ -383,7 +383,7 @@ func cmd_demo(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:w
     return 0
 }
 
-func main() -> i32 uses /fs:rw, /env:ro, /net:rw, /clock:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /env:ro, /net:rw, /clock:ro, /rand:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
         eprintln("usage: prbot <check|intake|prepare|plan|triage|implement|verify|review|confirm|judge|revise|publish|menu|brief|demo> [options]")

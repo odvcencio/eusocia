@@ -287,7 +287,7 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     dialect.Reset(&mut g_dialects)
     let opts = compile.CompileOptions.{ AllowSunset: false, TargetName: "kudanetes", HasTarget: true, Caps: target.CapabilitiesFor("kudanetes") }
     // Built-in kuda dialect compiles cleanly and assigns pure/write+idempotent effects.
-    let ksrc = b"use kuda\npipeline \"rel\" {\n  kuda.check \"chk\" { package = \"./cmd/eusocia\" }\n  kuda.fmt \"fmt\" { file = \"cmd/eusocia/main.kd\" }\n  kuda.test \"tst\" { after chk\n package = \"tests/kuda_unit_test.kd\" }\n  kuda.build \"bld\" { after tst\n package = \"./cmd/eusocia\"\n output = \"dist/eusocia\"\n retry 1 }\n}\n"
+    let ksrc = b"use kuda\npipeline \"rel\" {\n  kuda.check \"chk\" { package = \"./cmd/eusocia\" }\n  kuda.fmt \"fmt\" { file = \"cmd/eusocia/main.kd\" }\n  kuda.test \"tst\" { after chk\n package = \"tests/kuda_unit_suite.kd\" }\n  kuda.build \"bld\" { after tst\n package = \"./cmd/eusocia\"\n output = \"dist/eusocia\"\n retry 1 }\n}\n"
     if !compile.CompileSource("rel.eus", ksrc, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
         return 901
     }
@@ -329,7 +329,7 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     if !cluster.BytesHasSub(sslice, b"\"echo a\"") || !cluster.BytesHasSub(sslice, b"\"echo b\"") { return 915 }
 
     // 1. Deduped "after" edges on pipeline with explicit `after` (examples/release.eus style).
-    let dedup_src = b"use kuda\npipeline \"release\" {\n  kuda.check \"check_eusocia\" { package = \"./cmd/eusocia\" }\n  kuda.check \"check_prbot\" { package = \"./cmd/prbot\" }\n  kuda.test \"unit_tests\" { after check_eusocia, check_prbot\n package = \"tests/kuda_unit_test.kd\" }\n  kuda.build \"build_eusocia\" { after unit_tests\n package = \"./cmd/eusocia\"\n output = \"dist/eusocia\" }\n}\n"
+    let dedup_src = b"use kuda\npipeline \"release\" {\n  kuda.check \"check_eusocia\" { package = \"./cmd/eusocia\" }\n  kuda.check \"check_prbot\" { package = \"./cmd/prbot\" }\n  kuda.test \"unit_tests\" { after check_eusocia, check_prbot\n package = \"tests/kuda_unit_suite.kd\" }\n  kuda.build \"build_eusocia\" { after unit_tests\n package = \"./cmd/eusocia\"\n output = \"dist/eusocia\" }\n}\n"
     if !compile.CompileSource("dedup.eus", dedup_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
         return 920
     }

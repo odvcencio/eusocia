@@ -119,7 +119,7 @@ func cmd_test() -> i32 uses /fs:ro, /env:ro, /proc:exec, /io/stdout:wo, /io/stde
     var kbuf: [512]u8
     let kbin = kuda_bin(kbuf[0..512])
     let out = "/tmp/eusocia-kuda-tests"
-    if !build_one(kbin, "tests/kuda_unit_test.kd", out, false) { return 1 }
+    if !build_one(kbin, "tests/kuda_unit_suite.kd", out, false) { return 1 }
     var empty: [0]str
     if !run_step("unit tests", out, empty[0..0]) { return 1 }
     return 0
@@ -129,7 +129,7 @@ func cmd_e2e(extra_args: []str) -> i32 uses /fs:ro, /env:ro, /proc:exec, /io/std
     var kbuf: [512]u8
     let kbin = kuda_bin(kbuf[0..512])
     let out = "/tmp/eusocia-e2e-tests"
-    if !build_one(kbin, "tests/e2e_test.kd", out, false) { return 1 }
+    if !build_one(kbin, "tests/e2e_suite.kd", out, false) { return 1 }
     var rargs: [16]str
     rargs[0] = "--binary"
     rargs[1] = "./dist/eusocia"

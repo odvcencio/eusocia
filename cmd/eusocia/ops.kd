@@ -34,6 +34,63 @@ var g_lockfile: adapter.Lockfile
 var g_run_out: [262144]u8
 var g_ops_tmp: [65536]u8
 var g_prov_buf: [65536]u8
+var g_mtls_disabled: bool = false
+var g_mtls_explicit: bool = false
+var g_mtls_ca: str = ""
+var g_mtls_cert: str = ""
+var g_mtls_key: str = ""
+
+// Returns: 0 = not an mTLS flag, 1 = consumed, 2 = missing flag value.
+func maybe_consume_mtls_flag(arg: str, argc: usize, mut idx: &mut usize) -> i32 {
+    if arg == "--no-mtls" {
+        g_mtls_disabled = true
+        g_mtls_explicit = false
+        return 1
+    }
+    if arg == "--ca" {
+        *idx = *idx + 1
+        if *idx >= argc { return 2 }
+        g_mtls_ca = os.argv(*idx)
+        g_mtls_disabled = false
+        g_mtls_explicit = g_mtls_ca.len > 0 && g_mtls_cert.len > 0 && g_mtls_key.len > 0
+        return 1
+    }
+    if str.starts_with(arg, "--ca=") {
+        g_mtls_ca = str.slice(arg, 5, arg.len)
+        g_mtls_disabled = false
+        g_mtls_explicit = g_mtls_ca.len > 0 && g_mtls_cert.len > 0 && g_mtls_key.len > 0
+        return 1
+    }
+    if arg == "--cert" {
+        *idx = *idx + 1
+        if *idx >= argc { return 2 }
+        g_mtls_cert = os.argv(*idx)
+        g_mtls_disabled = false
+        g_mtls_explicit = g_mtls_ca.len > 0 && g_mtls_cert.len > 0 && g_mtls_key.len > 0
+        return 1
+    }
+    if str.starts_with(arg, "--cert=") {
+        g_mtls_cert = str.slice(arg, 7, arg.len)
+        g_mtls_disabled = false
+        g_mtls_explicit = g_mtls_ca.len > 0 && g_mtls_cert.len > 0 && g_mtls_key.len > 0
+        return 1
+    }
+    if arg == "--key" {
+        *idx = *idx + 1
+        if *idx >= argc { return 2 }
+        g_mtls_key = os.argv(*idx)
+        g_mtls_disabled = false
+        g_mtls_explicit = g_mtls_ca.len > 0 && g_mtls_cert.len > 0 && g_mtls_key.len > 0
+        return 1
+    }
+    if str.starts_with(arg, "--key=") {
+        g_mtls_key = str.slice(arg, 6, arg.len)
+        g_mtls_disabled = false
+        g_mtls_explicit = g_mtls_ca.len > 0 && g_mtls_cert.len > 0 && g_mtls_key.len > 0
+        return 1
+    }
+    return 0
+}
 
 func join_sub(dir: str, suf: []u8, mut buf: []mut u8) -> str {
     var pos = 0usize
@@ -91,10 +148,14 @@ func resolve_cluster_conn(
     mut tok_out: &mut str,
 ) -> bool uses /fs:ro, /env:ro {
     var a_len = 0usize
+    var discovered_ep = false
     if addr_in == "auto" {
         var ep_buf: [600]u8
         let ep_path = join_sub(dir, b".k8d/endpoint", ep_buf[0..600])
         a_len = read_trimmed_file(ep_path, addr_buf)
+        if a_len > 0 {
+            discovered_ep = true
+        }
         if a_len == 0 {
             let env_ep = env.GetOr("KUDANETES_CLUSTER", "")
             a_len = copy_bytes_into(addr_buf, trim_ascii_ws(env_ep.as_bytes()))
@@ -108,6 +169,16 @@ func resolve_cluster_conn(
         a_len = copy_bytes_into(addr_buf, addr_in.as_bytes())
     }
     *addr_out = str.from_bytes(addr_buf[0..a_len])
+
+    if g_mtls_disabled {
+        cluster.ClearClientMtls()
+    } else if g_mtls_explicit {
+        let _ = cluster.SetClientMtlsFiles(g_mtls_ca, g_mtls_cert, g_mtls_key)
+    } else if discovered_ep {
+        let _ = cluster.SetClientMtlsDir(dir)
+    } else {
+        let _ = cluster.SetClientMtlsDir(dir)
+    }
 
     if tok_in.len > 0 {
         let t_len = copy_bytes_into(tok_buf, tok_in.as_bytes())
@@ -265,13 +336,18 @@ func cmd_new(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io
     return 0
 }
 
-func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:ro, /proc:exec, /net:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_doctor(start_i: usize, argc: usize) -> i32 uses /fs:ro, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var format = "text"
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia doctor: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--dir" {
             i = i + 1
@@ -468,6 +544,11 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
     engine.ClearActiveLockfile()
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--allow-sunset" { allow_sunset = true }
         else if flags && arg == "--cluster" {
@@ -1778,6 +1859,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "vault" { return cmd_cluster_vault(i, argc) }
     if sub == "secret" { return cmd_cluster_secret(i, argc) }
     if sub == "factotum" { return cmd_cluster_factotum(i, argc) }
+    if sub == "ca" { return cmd_cluster_ca(i, argc) }
     if sub == "rollout" { return cmd_cluster_rollout(i, argc) }
     if sub == "9p" { return cmd_cluster_9p(i, argc) }
     if sub == "cpu" { return cmd_cluster_cpu(i, argc) }
@@ -1810,6 +1892,11 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
 
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--dir" {
             i = i + 1
@@ -2160,7 +2247,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, secret, factotum, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor)", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor)", sub)
     return 2
 }
 
@@ -2226,16 +2313,20 @@ func file_size_if_exists(path: str, mut exists_out: &mut bool) -> u64 uses /fs:r
     return r.val
 }
 
-func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var listen = "127.0.0.1:7895"
     var detach = false
+    var mtls_only = false
+    var no_mtls = false
     var flags = true
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" { flags = false }
         else if flags && (arg == "--detach" || arg == "-d") { detach = true }
+        else if flags && arg == "--mtls-only" { mtls_only = true }
+        else if flags && arg == "--no-mtls" { no_mtls = true }
         else if flags && arg == "--dir" {
             i = i + 1
             if i >= argc { eprintln("eusocia cluster up: missing --dir value"); return 2 }
@@ -2261,15 +2352,18 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
             eprintln("eusocia cluster up --detach: k8d/kudanetes binary not found (set KUDANETES_BIN or install k8d on PATH)")
             return 1
         }
-        var args: [6]str
-        args[0] = "up"
-        args[1] = "--dir"
-        args[2] = dir
-        args[3] = "--listen"
-        args[4] = listen
-        args[5] = "--detach"
+        var args: [10]str
+        var ac = 0usize
+        args[ac] = "up"; ac = ac + 1
+        args[ac] = "--dir"; ac = ac + 1
+        args[ac] = dir; ac = ac + 1
+        args[ac] = "--listen"; ac = ac + 1
+        args[ac] = listen; ac = ac + 1
+        args[ac] = "--detach"; ac = ac + 1
+        if mtls_only { args[ac] = "--mtls-only"; ac = ac + 1 }
+        if no_mtls { args[ac] = "--no-mtls"; ac = ac + 1 }
         var out_n = 0usize
-        let rc = proc.run(k8d_bin, args[0..6], b"", g_out[0..g_out.len], &mut out_n, 30000) ?? -1i32
+        let rc = proc.run(k8d_bin, args[0..ac], b"", g_out[0..g_out.len], &mut out_n, 30000) ?? -1i32
         if out_n > 0 {
             print("{}", str.from_bytes(g_out[0..out_n]))
             if g_out[out_n - 1] != 10u8 { println("") }
@@ -2279,6 +2373,8 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
     var cdbuf: [512]u8
     let cdir = default_cluster_dir(dir, cdbuf[0..512])
     var peers_empty: [1]str
+    cluster.SetServerMtlsOnly(mtls_only)
+    cluster.SetServerNoMtls(no_mtls)
     cluster.InitRaft(1u64, "", peers_empty[0..0])
     return cluster.ServeHTTP(cdir, listen)
 }
@@ -2347,6 +2443,11 @@ func cmd_cluster_backup(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster backup: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--local" { local_only = true }
         else if flags && arg == "--dir" {
@@ -2442,6 +2543,11 @@ func cmd_cluster_restore(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:r
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster restore: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--local" { local_only = true }
         else if flags && arg == "--dir" {
@@ -2524,7 +2630,7 @@ func cmd_cluster_restore(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:r
     return 0
 }
 
-func cmd_cluster_status(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_status(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var server_addr = ""
@@ -2533,6 +2639,11 @@ func cmd_cluster_status(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster status: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--json" { json_mode = true }
         else if flags && arg == "--format" {
@@ -2668,7 +2779,7 @@ func cmd_cluster_status(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     return 0
 }
 
-func cmd_cluster_top(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_top(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var server_addr = ""
@@ -2678,6 +2789,11 @@ func cmd_cluster_top(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster top: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--local" { local_only = true }
         else if flags && arg == "--json" { json_mode = true }
@@ -2912,7 +3028,7 @@ func is_terminal_job_status(st: []u8) -> bool {
     return s == "ok" || s == "succeeded" || s == "failed" || s == "canceled" || s == "cancelled" || s == "error"
 }
 
-func cmd_cluster_gc(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_gc(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var server_addr = ""
@@ -2922,6 +3038,11 @@ func cmd_cluster_gc(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /e
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster gc: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--dry-run" { dry_run = true }
         else if flags && arg == "--json" { json_mode = true }
@@ -3035,7 +3156,7 @@ func find_or_add_log_step(sid: []u8) -> i32 {
     return idx as i32
 }
 
-func cmd_cluster_logs(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_logs(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var server_addr = ""
@@ -3047,6 +3168,11 @@ func cmd_cluster_logs(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster logs: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && (arg == "--follow" || arg == "-f") { follow = true }
         else if flags && arg == "--json" { json_mode = true }
@@ -3242,7 +3368,7 @@ func print_cluster_events_human(doc: []u8) -> u64 uses /io/stdout:wo {
     return last_id
 }
 
-func cmd_cluster_events(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_events(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var server_addr = ""
@@ -3254,6 +3380,11 @@ func cmd_cluster_events(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster events: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" { flags = false }
         else if flags && (arg == "--follow" || arg == "-f") { follow = true }
         else if flags && arg == "--json" { json_mode = true }
@@ -3375,7 +3506,7 @@ func cmd_cluster_events(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     return 0
 }
 
-func cmd_cluster_exec(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_exec(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var server_addr = ""
@@ -3388,6 +3519,11 @@ func cmd_cluster_exec(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster exec: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if !flags {
             if cmd_cnt < 32 { cmd_args[cmd_cnt] = arg; cmd_cnt = cmd_cnt + 1 }
         } else if arg == "--" {
@@ -3540,7 +3676,7 @@ func cmd_cluster_exec(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     return exit_code
 }
 
-func cmd_cluster_cron(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_cron(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if start_i >= argc {
         eprintln("usage: eusocia cluster cron <list|add|delete> ...")
         return 2
@@ -3560,6 +3696,11 @@ func cmd_cluster_cron(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster cron: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if !flags {
             if cmd_cnt < 32 { cmd_args[cmd_cnt] = arg; cmd_cnt = cmd_cnt + 1 }
         } else if arg == "--" {
@@ -3796,6 +3937,11 @@ func cmd_cluster_vault(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw,
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster vault: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" {
             flags = false
         } else if flags && arg == "--local" {
@@ -4000,7 +4146,7 @@ func cmd_cluster_vault(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw,
     return 2
 }
 
-func cmd_cluster_rollout(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_rollout(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var server_addr = ""
@@ -4013,6 +4159,11 @@ func cmd_cluster_rollout(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:r
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster rollout: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" {
             flags = false
         } else if flags && arg == "--local" {
@@ -4156,6 +4307,11 @@ func cmd_cluster_secret(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster secret: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" {
             flags = false
         } else if flags && arg == "--local" {
@@ -5172,6 +5328,11 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster factotum: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" {
             flags = false
         } else if flags && arg == "--local" {
@@ -5606,7 +5767,7 @@ func cmd_cluster_factotum(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:
     return 0
 }
 
-func cmd_cluster_artifacts(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_artifacts(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if start_i >= argc {
         eprintln("usage: eusocia cluster artifacts <list|put|get> ...")
         return 2
@@ -5624,6 +5785,11 @@ func cmd_cluster_artifacts(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster artifacts: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" {
             flags = false
         } else if flags && arg == "--local" {
@@ -6109,12 +6275,19 @@ func cmd_cluster_ingress(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:r
     var cert_out = ""
     var p9_sock = ""
     var factotum_sock = ""
+    var client_ca = ""
+    var no_mtls = false
     var max_conns = 0i64
     var pos_args: [8]str
     var pos_cnt = 0usize
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags && arg != "--no-mtls" {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster ingress: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" {
             flags = false
         } else if flags && arg == "--local" {
@@ -6189,6 +6362,16 @@ func cmd_cluster_ingress(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:r
             factotum_sock = os.argv(i)
         } else if flags && str.starts_with(arg, "--factotum-sock=") {
             factotum_sock = str.slice(arg, 16, arg.len)
+        } else if flags && arg == "--client-ca" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster ingress: missing --client-ca value"); return 2 }
+            client_ca = os.argv(i)
+        } else if flags && str.starts_with(arg, "--client-ca=") {
+            client_ca = str.slice(arg, 12, arg.len)
+        } else if flags && arg == "--no-mtls" {
+            no_mtls = true
+            g_mtls_disabled = true
+            g_mtls_explicit = false
         } else if flags && arg == "--max-conns" {
             i = i + 1
             if i >= argc { eprintln("eusocia cluster ingress: missing --max-conns value"); return 2 }
@@ -6205,7 +6388,13 @@ func cmd_cluster_ingress(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:r
     }
 
     if action == "serve" {
-        return cluster.ServeTlsIngress(listen, upstream, cn, rpm, cert_out, p9_sock, factotum_sock, max_conns)
+        var ica_b: [512]u8
+        var eff_client_ca = client_ca
+        if eff_client_ca.len == 0 && !no_mtls {
+            let cand = join_sub(dir, b".k8d/pki/ca.pem", ica_b[0..512])
+            if fs.exists(cand) { eff_client_ca = cand }
+        }
+        return cluster.ServeTlsIngress(listen, upstream, cn, rpm, cert_out, p9_sock, factotum_sock, eff_client_ca, no_mtls, max_conns)
     }
 
     var a_buf: [256]u8
@@ -6317,6 +6506,11 @@ func cmd_cluster_mesh(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     var flags = true
     while i < argc {
         let arg = os.argv(i)
+        if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster mesh: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+        }
         if flags && arg == "--" {
             flags = false
         } else if flags && arg == "--local" {
@@ -6469,6 +6663,210 @@ func cmd_cluster_mesh(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     }
 
     eprintln("eusocia cluster mesh: unknown action {} (want status, keygen, listen, or ping)", action)
+    return 2
+}
+
+func cmd_cluster_ca(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster ca <status|cert|issue> [options]")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var json_mode = false
+    var cn = ""
+    var san = ""
+    var want_client = false
+    var want_server = false
+    var out_dir = ""
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster ca: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+            if arg == "--json" {
+                json_mode = true
+            } else if arg == "--format" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --format value"); return 2 }
+                json_mode = os.argv(i) == "json"
+            } else if str.starts_with(arg, "--format=") {
+                json_mode = str.slice(arg, 9, arg.len) == "json"
+            } else if arg == "--dir" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --dir value"); return 2 }
+                dir = os.argv(i)
+            } else if str.starts_with(arg, "--dir=") {
+                dir = str.slice(arg, 6, arg.len)
+            } else if arg == "--server" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --server value"); return 2 }
+                server_addr = os.argv(i)
+            } else if str.starts_with(arg, "--server=") {
+                server_addr = str.slice(arg, 9, arg.len)
+            } else if arg == "--token" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --token value"); return 2 }
+                token = os.argv(i)
+            } else if str.starts_with(arg, "--token=") {
+                token = str.slice(arg, 8, arg.len)
+            } else if arg == "--cn" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --cn value"); return 2 }
+                cn = os.argv(i)
+            } else if str.starts_with(arg, "--cn=") {
+                cn = str.slice(arg, 5, arg.len)
+            } else if arg == "--san" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --san value"); return 2 }
+                san = os.argv(i)
+            } else if str.starts_with(arg, "--san=") {
+                san = str.slice(arg, 6, arg.len)
+            } else if arg == "--client" {
+                want_client = true
+            } else if arg == "--server-cert" {
+                want_server = true
+            } else if arg == "--out-dir" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --out-dir value"); return 2 }
+                out_dir = os.argv(i)
+            } else if str.starts_with(arg, "--out-dir=") {
+                out_dir = str.slice(arg, 10, arg.len)
+            } else {
+                eprintln("eusocia cluster ca: unexpected argument {}", arg)
+                return 2
+            }
+        } else {
+            eprintln("eusocia cluster ca: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var has_ep = false
+    if server_addr.len > 0 {
+        has_ep = resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    } else {
+        has_ep = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    }
+    if !has_ep || r_addr.len == 0 {
+        eprintln("eusocia cluster ca {}: no endpoint found in {}/.k8d/endpoint or KUDANETES_CLUSTER", action, dir)
+        return 1
+    }
+
+    var http_st = 0i32
+    if action == "status" {
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/ca/status", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 || rn == 0 {
+            eprintln("eusocia cluster ca status: remote request failed (http {})", http_st)
+            return 1
+        }
+        let doc = g_out[0..rn]
+        if json_mode {
+            println("{}", str.from_bytes(doc))
+            return 0
+        }
+        println("initialized:  {}", json_bool_field(doc, b"initialized"))
+        println("ca_cn:        {}", str.from_bytes(json_str_or_raw(doc, b"ca_cn")))
+        println("ca_sha256:    {}", str.from_bytes(json_str_or_raw(doc, b"ca_sha256")))
+        println("mtls_default: {}", json_bool_field(doc, b"mtls_default"))
+        println("mtls_only:    {}", json_bool_field(doc, b"mtls_only"))
+        println("pq_group:     {}", str.from_bytes(json_str_or_raw(doc, b"pq_group")))
+        let pcn = json_str_or_raw(doc, b"peer_cn")
+        if pcn.len > 0 {
+            println("peer_cn:      {}", str.from_bytes(pcn))
+        }
+        return 0
+    }
+
+    if action == "cert" {
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/ca/cert", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 || rn == 0 {
+            eprintln("eusocia cluster ca cert: remote request failed (http {})", http_st)
+            return 1
+        }
+        print("{}", str.from_bytes(g_out[0..rn]))
+        return 0
+    }
+
+    if action == "issue" {
+        if cn.len == 0 {
+            eprintln("usage: eusocia cluster ca issue --cn CN [--san SAN] [--client] [--server-cert] [--out-dir DIR] [--dir DIR] [--server ADDR] [--token TOK] [--no-mtls] [--json]")
+            return 2
+        }
+        var eff_san = san
+        if eff_san.len == 0 { eff_san = cn }
+        var eff_cli = want_client
+        if !want_server && !eff_cli { eff_cli = true }
+        var bw = json.JsonInit(1024)
+        json.ObjBegin(&mut bw, g_ops_tmp[0..1024])
+        json.Key(&mut bw, g_ops_tmp[0..1024], b"cn")
+        json.StrVal(&mut bw, g_ops_tmp[0..1024], cn.as_bytes())
+        json.Key(&mut bw, g_ops_tmp[0..1024], b"san")
+        json.StrVal(&mut bw, g_ops_tmp[0..1024], eff_san.as_bytes())
+        json.Key(&mut bw, g_ops_tmp[0..1024], b"server")
+        json.BoolVal(&mut bw, g_ops_tmp[0..1024], want_server)
+        json.Key(&mut bw, g_ops_tmp[0..1024], b"client")
+        json.BoolVal(&mut bw, g_ops_tmp[0..1024], eff_cli)
+        json.ObjEnd(&mut bw, g_ops_tmp[0..1024])
+        if bw.overflow {
+            eprintln("eusocia cluster ca issue: request payload too large")
+            return 1
+        }
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/ca/issue", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..bw.pos], g_out[0..g_out.len], &mut http_st)
+        if http_st < 200 || http_st >= 300 || rn == 0 {
+            if rn > 0 { eprintln("eusocia cluster ca issue: failed (http {}): {}", http_st, str.from_bytes(g_out[0..rn])) }
+            else { eprintln("eusocia cluster ca issue: failed (http {})", http_st) }
+            return 1
+        }
+        if out_dir.len > 0 {
+            let _ = stdfs.EnsureDir(out_dir)
+            let cp_raw = json_str_or_raw(g_out[0..rn], b"cert_pem")
+            let kh_raw = json_str_or_raw(g_out[0..rn], b"key_hex")
+            if cp_raw.len == 0 || kh_raw.len == 0 {
+                eprintln("eusocia cluster ca issue: malformed response")
+                return 1
+            }
+            let cp_n = unescape_json_str(cp_raw, g_ops_tmp[0..g_ops_tmp.len])
+            var p1: [512]u8
+            var p2: [512]u8
+            let crt_path = join_sub(out_dir, b"cert.pem", p1[0..512])
+            let key_path = join_sub(out_dir, b"key.hex", p2[0..512])
+            let w1 = stdfs.WriteFileAtomic(crt_path, g_ops_tmp[0..cp_n])
+            if w1.err != 0 || w1.val != cp_n {
+                eprintln("eusocia cluster ca issue: failed to write {}", crt_path)
+                return 1
+            }
+            let _ = fs.chmod(crt_path, 0o644u32)
+            let w2 = stdfs.WriteFileAtomic(key_path, kh_raw)
+            if w2.err != 0 || w2.val != kh_raw.len {
+                eprintln("eusocia cluster ca issue: failed to write {}", key_path)
+                return 1
+            }
+            let _ = fs.chmod(key_path, 0o600u32)
+            if json_mode {
+                println("{\"cn\":\"{}\",\"cert_path\":\"{}\",\"key_path\":\"{}\"}", cn, crt_path, key_path)
+            } else {
+                println("issued cert={} key={}", crt_path, key_path)
+            }
+            return 0
+        }
+        println("{}", str.from_bytes(g_out[0..rn]))
+        return 0
+    }
+
+    eprintln("eusocia cluster ca: unknown action {} (want status, cert, or issue)", action)
     return 2
 }
 
