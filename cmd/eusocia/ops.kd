@@ -1860,6 +1860,8 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "secret" { return cmd_cluster_secret(i, argc) }
     if sub == "factotum" { return cmd_cluster_factotum(i, argc) }
     if sub == "ca" { return cmd_cluster_ca(i, argc) }
+    if sub == "join" { return cmd_cluster_join(i, argc) }
+    if sub == "fed" { return cmd_cluster_fed(i, argc) }
     if sub == "rollout" { return cmd_cluster_rollout(i, argc) }
     if sub == "9p" { return cmd_cluster_9p(i, argc) }
     if sub == "cpu" { return cmd_cluster_cpu(i, argc) }
@@ -2247,7 +2249,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
         return rc
     }
 
-    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor)", sub)
+    eprintln("eusocia cluster: unknown subcommand {} (try: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, join, fed, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor)", sub)
     return 2
 }
 
@@ -2320,6 +2322,11 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
     var detach = false
     var mtls_only = false
     var no_mtls = false
+    var no_auth = false
+    var cluster_id = ""
+    var region = ""
+    var tier = ""
+    var cost_micros = 0i64
     var flags = true
     while i < argc {
         let arg = os.argv(i)
@@ -2327,6 +2334,7 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
         else if flags && (arg == "--detach" || arg == "-d") { detach = true }
         else if flags && arg == "--mtls-only" { mtls_only = true }
         else if flags && arg == "--no-mtls" { no_mtls = true }
+        else if flags && arg == "--no-auth" { no_auth = true }
         else if flags && arg == "--dir" {
             i = i + 1
             if i >= argc { eprintln("eusocia cluster up: missing --dir value"); return 2 }
@@ -2339,6 +2347,30 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
             listen = os.argv(i)
         } else if flags && str.starts_with(arg, "--listen=") {
             listen = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--cluster-id" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --cluster-id value"); return 2 }
+            cluster_id = os.argv(i)
+        } else if flags && str.starts_with(arg, "--cluster-id=") {
+            cluster_id = str.slice(arg, 13, arg.len)
+        } else if flags && arg == "--region" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --region value"); return 2 }
+            region = os.argv(i)
+        } else if flags && str.starts_with(arg, "--region=") {
+            region = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--tier" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --tier value"); return 2 }
+            tier = os.argv(i)
+        } else if flags && str.starts_with(arg, "--tier=") {
+            tier = str.slice(arg, 7, arg.len)
+        } else if flags && arg == "--cost-micros" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --cost-micros value"); return 2 }
+            cost_micros = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        } else if flags && str.starts_with(arg, "--cost-micros=") {
+            cost_micros = text.ParseInt(str.slice(arg, 14, arg.len).as_bytes()) ?? 0i64
         } else {
             eprintln("eusocia cluster up: unexpected argument {}", arg)
             return 2
@@ -2352,7 +2384,9 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
             eprintln("eusocia cluster up --detach: k8d/kudanetes binary not found (set KUDANETES_BIN or install k8d on PATH)")
             return 1
         }
-        var args: [10]str
+        var cm_buf: [32]u8
+        let cm_s = str.from_bytes(text.FormatI64(cost_micros, cm_buf[0..32]) ?? b"0")
+        var args: [24]str
         var ac = 0usize
         args[ac] = "up"; ac = ac + 1
         args[ac] = "--dir"; ac = ac + 1
@@ -2362,6 +2396,11 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
         args[ac] = "--detach"; ac = ac + 1
         if mtls_only { args[ac] = "--mtls-only"; ac = ac + 1 }
         if no_mtls { args[ac] = "--no-mtls"; ac = ac + 1 }
+        if no_auth { args[ac] = "--no-auth"; ac = ac + 1 }
+        if cluster_id.len > 0 { args[ac] = "--cluster-id"; ac = ac + 1; args[ac] = cluster_id; ac = ac + 1 }
+        if region.len > 0 { args[ac] = "--region"; ac = ac + 1; args[ac] = region; ac = ac + 1 }
+        if tier.len > 0 { args[ac] = "--tier"; ac = ac + 1; args[ac] = tier; ac = ac + 1 }
+        if cost_micros > 0i64 { args[ac] = "--cost-micros"; ac = ac + 1; args[ac] = cm_s; ac = ac + 1 }
         var out_n = 0usize
         let rc = proc.run(k8d_bin, args[0..ac], b"", g_out[0..g_out.len], &mut out_n, 30000) ?? -1i32
         if out_n > 0 {
@@ -2375,6 +2414,7 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
     var peers_empty: [1]str
     cluster.SetServerMtlsOnly(mtls_only)
     cluster.SetServerNoMtls(no_mtls)
+    cluster.SetClusterIdentity(cluster_id, region, tier, cost_micros)
     cluster.InitRaft(1u64, "", peers_empty[0..0])
     return cluster.ServeHTTP(cdir, listen)
 }
@@ -6668,7 +6708,7 @@ func cmd_cluster_mesh(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
 
 func cmd_cluster_ca(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if start_i >= argc {
-        eprintln("usage: eusocia cluster ca <status|cert|issue> [options]")
+        eprintln("usage: eusocia cluster ca <status|cert|issue|join-token|revoke|crl|rotate> [options]")
         return 2
     }
     let action = os.argv(start_i)
@@ -6682,6 +6722,11 @@ func cmd_cluster_ca(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /e
     var want_client = false
     var want_server = false
     var out_dir = ""
+    var node_hint = ""
+    var ttl_sec = 0i64
+    var sha256_arg = ""
+    var reason_arg = ""
+    var revoke_old = false
     var flags = true
     while i < argc {
         let arg = os.argv(i)
@@ -6739,6 +6784,32 @@ func cmd_cluster_ca(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /e
                 out_dir = os.argv(i)
             } else if str.starts_with(arg, "--out-dir=") {
                 out_dir = str.slice(arg, 10, arg.len)
+            } else if arg == "--node-hint" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --node-hint value"); return 2 }
+                node_hint = os.argv(i)
+            } else if str.starts_with(arg, "--node-hint=") {
+                node_hint = str.slice(arg, 12, arg.len)
+            } else if arg == "--ttl-sec" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --ttl-sec value"); return 2 }
+                ttl_sec = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            } else if str.starts_with(arg, "--ttl-sec=") {
+                ttl_sec = text.ParseInt(str.slice(arg, 10, arg.len).as_bytes()) ?? 0i64
+            } else if arg == "--sha256" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --sha256 value"); return 2 }
+                sha256_arg = os.argv(i)
+            } else if str.starts_with(arg, "--sha256=") {
+                sha256_arg = str.slice(arg, 9, arg.len)
+            } else if arg == "--reason" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster ca: missing --reason value"); return 2 }
+                reason_arg = os.argv(i)
+            } else if str.starts_with(arg, "--reason=") {
+                reason_arg = str.slice(arg, 9, arg.len)
+            } else if arg == "--revoke-old" {
+                revoke_old = true
             } else {
                 eprintln("eusocia cluster ca: unexpected argument {}", arg)
                 return 2
@@ -6866,7 +6937,604 @@ func cmd_cluster_ca(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /e
         return 0
     }
 
-    eprintln("eusocia cluster ca: unknown action {} (want status, cert, or issue)", action)
+    if action == "join-token" {
+        var bw = json.JsonInit(512)
+        json.ObjBegin(&mut bw, g_ops_tmp[0..512])
+        json.Key(&mut bw, g_ops_tmp[0..512], b"node_hint")
+        json.StrVal(&mut bw, g_ops_tmp[0..512], node_hint.as_bytes())
+        if ttl_sec > 0i64 {
+            json.Key(&mut bw, g_ops_tmp[0..512], b"ttl_sec")
+            json.I64Val(&mut bw, g_ops_tmp[0..512], ttl_sec)
+        }
+        json.ObjEnd(&mut bw, g_ops_tmp[0..512])
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/ca/join-token", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..bw.pos], g_out[0..g_out.len], &mut http_st)
+        if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+        if http_st >= 200 && http_st < 300 { return 0 }
+        return 1
+    }
+
+    if action == "revoke" {
+        if sha256_arg.len == 0 {
+            eprintln("usage: eusocia cluster ca revoke --sha256 HEX [--cn CN] [--reason TEXT] [--dir DIR] [--server ADDR] [--token TOK] [--no-mtls] [--json]")
+            return 2
+        }
+        var bw = json.JsonInit(512)
+        json.ObjBegin(&mut bw, g_ops_tmp[0..512])
+        json.Key(&mut bw, g_ops_tmp[0..512], b"cert_sha256")
+        json.StrVal(&mut bw, g_ops_tmp[0..512], sha256_arg.as_bytes())
+        json.Key(&mut bw, g_ops_tmp[0..512], b"cn")
+        json.StrVal(&mut bw, g_ops_tmp[0..512], cn.as_bytes())
+        json.Key(&mut bw, g_ops_tmp[0..512], b"reason")
+        json.StrVal(&mut bw, g_ops_tmp[0..512], reason_arg.as_bytes())
+        json.ObjEnd(&mut bw, g_ops_tmp[0..512])
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/ca/revoke", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..bw.pos], g_out[0..g_out.len], &mut http_st)
+        if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+        if http_st >= 200 && http_st < 300 { return 0 }
+        return 1
+    }
+
+    if action == "crl" {
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/ca/crl", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+        if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+        if http_st >= 200 && http_st < 300 { return 0 }
+        return 1
+    }
+
+    if action == "rotate" {
+        var bw = json.JsonInit(256)
+        json.ObjBegin(&mut bw, g_ops_tmp[0..256])
+        if ttl_sec > 0i64 {
+            json.Key(&mut bw, g_ops_tmp[0..256], b"ttl_sec")
+            json.I64Val(&mut bw, g_ops_tmp[0..256], ttl_sec)
+        }
+        json.Key(&mut bw, g_ops_tmp[0..256], b"revoke_old")
+        json.BoolVal(&mut bw, g_ops_tmp[0..256], revoke_old)
+        json.ObjEnd(&mut bw, g_ops_tmp[0..256])
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/ca/rotate", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..bw.pos], g_out[0..g_out.len], &mut http_st)
+        if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+        if http_st >= 200 && http_st < 300 { return 0 }
+        return 1
+    }
+
+    eprintln("eusocia cluster ca: unknown action {} (want status, cert, issue, join-token, revoke, crl, or rotate)", action)
+    return 2
+}
+
+func cmd_cluster_join(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var server_addr = ""
+    var node_id = "worker-1"
+    var join_token = ""
+    var dir = "."
+    var listen = ""
+    var listen_set = false
+    var isolation = "oci"
+    var capacity = 8i64
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" { flags = false }
+        else if flags {
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster join: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+            if arg == "--server" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster join: missing --server value"); return 2 }
+                server_addr = os.argv(i)
+            } else if str.starts_with(arg, "--server=") {
+                server_addr = str.slice(arg, 9, arg.len)
+            } else if arg == "--node-id" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster join: missing --node-id value"); return 2 }
+                node_id = os.argv(i)
+            } else if str.starts_with(arg, "--node-id=") {
+                node_id = str.slice(arg, 10, arg.len)
+            } else if arg == "--join-token" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster join: missing --join-token value"); return 2 }
+                join_token = os.argv(i)
+            } else if str.starts_with(arg, "--join-token=") {
+                join_token = str.slice(arg, 13, arg.len)
+            } else if arg == "--dir" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster join: missing --dir value"); return 2 }
+                dir = os.argv(i)
+            } else if str.starts_with(arg, "--dir=") {
+                dir = str.slice(arg, 6, arg.len)
+            } else if arg == "--listen" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster join: missing --listen value"); return 2 }
+                listen = os.argv(i)
+                listen_set = true
+            } else if str.starts_with(arg, "--listen=") {
+                listen = str.slice(arg, 9, arg.len)
+                listen_set = true
+            } else if arg == "--isolation" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster join: missing --isolation value"); return 2 }
+                isolation = os.argv(i)
+            } else if str.starts_with(arg, "--isolation=") {
+                isolation = str.slice(arg, 12, arg.len)
+            } else if arg == "--capacity" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster join: missing --capacity value"); return 2 }
+                capacity = text.ParseInt(os.argv(i).as_bytes()) ?? 8i64
+            } else if str.starts_with(arg, "--capacity=") {
+                capacity = text.ParseInt(str.slice(arg, 11, arg.len).as_bytes()) ?? 8i64
+            } else {
+                eprintln("eusocia cluster join: unexpected argument {}", arg)
+                return 2
+            }
+        } else {
+            eprintln("eusocia cluster join: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    if server_addr.len == 0 || join_token.len == 0 {
+        eprintln("usage: eusocia cluster join --server ADDR --node-id ID --join-token TOK --dir DIR [--listen ADDR] [--isolation ISO] [--capacity N]")
+        return 2
+    }
+    var fp: [64]u8
+    let _ = cluster.MeshKeygen(dir, fp[0..64])
+    var mpub_b: [4096]u8
+    var mp_path_b: [600]u8
+    let mp_path = join_sub(dir, b".k8d/mesh.pub", mp_path_b[0..600])
+    let mpub_n = read_file_into(mp_path, mpub_b[0..4096])
+
+    var bw = json.JsonInit(8192)
+    json.ObjBegin(&mut bw, g_ops_tmp[0..8192])
+    json.Key(&mut bw, g_ops_tmp[0..8192], b"node_id")
+    json.StrVal(&mut bw, g_ops_tmp[0..8192], node_id.as_bytes())
+    json.Key(&mut bw, g_ops_tmp[0..8192], b"addr")
+    json.StrVal(&mut bw, g_ops_tmp[0..8192], listen.as_bytes())
+    json.Key(&mut bw, g_ops_tmp[0..8192], b"isolation")
+    json.StrVal(&mut bw, g_ops_tmp[0..8192], isolation.as_bytes())
+    json.Key(&mut bw, g_ops_tmp[0..8192], b"capacity")
+    json.I64Val(&mut bw, g_ops_tmp[0..8192], capacity)
+    if mpub_n > 0 {
+        json.Key(&mut bw, g_ops_tmp[0..8192], b"mesh_pub")
+        json.StrVal(&mut bw, g_ops_tmp[0..8192], mpub_b[0..mpub_n as usize])
+    }
+    json.ObjEnd(&mut bw, g_ops_tmp[0..8192])
+
+    var jhdr: [192]u8
+    var jhp = copy_bytes_into(jhdr[0..192], b"X-Kudanetes-Join-Token: ")
+    jhp = jhp + copy_bytes_into(jhdr[jhp..192], join_token.as_bytes())
+    jhp = jhp + copy_bytes_into(jhdr[jhp..192], b"\r\n")
+    var jst = 0i32
+    let jrn = cluster.HttpCallWithHeaders(server_addr, b"POST", b"/api/v1/cluster/join", b"", b"application/json", jhdr[0..jhp], g_ops_tmp[0..bw.pos], g_out[0..g_out.len], &mut jst)
+    if jst < 200 || jst >= 300 {
+        if jrn > 0 { eprintln("{}", str.from_bytes(g_out[0..jrn])) }
+        else { eprintln("eusocia cluster join: failed (http {})", jst) }
+        return 1
+    }
+
+    var jpki_b: [600]u8
+    let jpki = join_sub(dir, b".k8d/pki", jpki_b[0..600])
+    let _ = stdfs.EnsureDir(jpki)
+    let resp = g_out[0..jrn]
+    let ca_raw = json_str_or_raw(resp, b"ca_pem")
+    let crt_raw = json_str_or_raw(resp, b"cert_pem")
+    let key_raw = json_str_or_raw(resp, b"key_hex")
+    let cp_mesh = json_str_or_raw(resp, b"mesh_pub")
+    var wp: [600]u8
+    let ca_n = unescape_json_str(ca_raw, g_ops_tmp[0..8192])
+    let _ = stdfs.WriteFileAtomic(join_sub(jpki, b"ca.pem", wp[0..600]), g_ops_tmp[0..ca_n])
+    let crt_n = unescape_json_str(crt_raw, g_ops_tmp[0..8192])
+    let _ = stdfs.WriteFileAtomic(join_sub(jpki, b"client.crt", wp[0..600]), g_ops_tmp[0..crt_n])
+    let _ = stdfs.WriteFileAtomic(join_sub(jpki, b"server.crt", wp[0..600]), g_ops_tmp[0..crt_n])
+    let ck_p = join_sub(jpki, b"client.key", wp[0..600])
+    let _ = stdfs.WriteFileAtomic(ck_p, key_raw)
+    let _ = fs.chmod(ck_p, 0o600u32)
+    let sk_p = join_sub(jpki, b"server.key", wp[0..600])
+    let _ = stdfs.WriteFileAtomic(sk_p, key_raw)
+    let _ = fs.chmod(sk_p, 0o600u32)
+    if cp_mesh.len > 0 {
+        let _ = stdfs.WriteFileAtomic(join_sub(dir, b".k8d/cp-mesh.pub", wp[0..600]), cp_mesh)
+    }
+    let _ = cluster.SetClientMtlsDir(dir)
+    println("joined node_id={} pki={}", node_id, jpki)
+    if listen_set {
+        var cdbuf: [512]u8
+        let cdir = default_cluster_dir(dir, cdbuf[0..512])
+        return cluster.ServeAgent(cdir, listen, server_addr, node_id, isolation, capacity, "")
+    }
+    return 0
+}
+
+func cmd_cluster_fed(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster fed <peer|peers|remove|status|probe|dispatch|pull-artifact> [options]")
+        return 2
+    }
+    let action = os.argv(start_i)
+    var i = start_i + 1
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var json_mode = false
+    var id_arg = ""
+    var endpoint_arg = ""
+    var ca_file_arg = ""
+    var region_arg = ""
+    var tier_arg = ""
+    var cost_micros = 0i64
+    var max_cost_micros = 0i64
+    var spillover = false
+    var peer_arg = ""
+    var art_key = ""
+    var run_id_arg = ""
+    var p9_addr_arg = ""
+    var pos_arg = ""
+    var flags = true
+    while i < argc {
+        let arg = os.argv(i)
+        if flags && arg == "--" {
+            flags = false
+        } else if flags {
+            // Scope --key for pull-artifact before mTLS flag parsing so it never collides with mTLS --key.
+            if action == "pull-artifact" && arg == "--key" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --key value"); return 2 }
+                art_key = os.argv(i)
+                i = i + 1
+                continue
+            }
+            if action == "pull-artifact" && str.starts_with(arg, "--key=") {
+                art_key = str.slice(arg, 6, arg.len)
+                i = i + 1
+                continue
+            }
+            let mr = maybe_consume_mtls_flag(arg, argc, &mut i)
+            if mr == 2 { eprintln("eusocia cluster fed: missing value for {}", arg); return 2 }
+            if mr == 1 { i = i + 1; continue }
+            if arg == "--json" {
+                json_mode = true
+            } else if arg == "--format" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --format value"); return 2 }
+                json_mode = os.argv(i) == "json"
+            } else if str.starts_with(arg, "--format=") {
+                json_mode = str.slice(arg, 9, arg.len) == "json"
+            } else if arg == "--dir" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --dir value"); return 2 }
+                dir = os.argv(i)
+            } else if str.starts_with(arg, "--dir=") {
+                dir = str.slice(arg, 6, arg.len)
+            } else if arg == "--server" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --server value"); return 2 }
+                server_addr = os.argv(i)
+            } else if str.starts_with(arg, "--server=") {
+                server_addr = str.slice(arg, 9, arg.len)
+            } else if arg == "--token" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --token value"); return 2 }
+                token = os.argv(i)
+            } else if str.starts_with(arg, "--token=") {
+                token = str.slice(arg, 8, arg.len)
+            } else if arg == "--id" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --id value"); return 2 }
+                id_arg = os.argv(i)
+            } else if str.starts_with(arg, "--id=") {
+                id_arg = str.slice(arg, 5, arg.len)
+            } else if arg == "--endpoint" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --endpoint value"); return 2 }
+                endpoint_arg = os.argv(i)
+            } else if str.starts_with(arg, "--endpoint=") {
+                endpoint_arg = str.slice(arg, 11, arg.len)
+            } else if arg == "--ca-file" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --ca-file value"); return 2 }
+                ca_file_arg = os.argv(i)
+            } else if str.starts_with(arg, "--ca-file=") {
+                ca_file_arg = str.slice(arg, 10, arg.len)
+            } else if arg == "--region" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --region value"); return 2 }
+                region_arg = os.argv(i)
+            } else if str.starts_with(arg, "--region=") {
+                region_arg = str.slice(arg, 9, arg.len)
+            } else if arg == "--tier" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --tier value"); return 2 }
+                tier_arg = os.argv(i)
+            } else if str.starts_with(arg, "--tier=") {
+                tier_arg = str.slice(arg, 7, arg.len)
+            } else if arg == "--cost-micros" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --cost-micros value"); return 2 }
+                cost_micros = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            } else if str.starts_with(arg, "--cost-micros=") {
+                cost_micros = text.ParseInt(str.slice(arg, 14, arg.len).as_bytes()) ?? 0i64
+            } else if arg == "--max-cost-micros" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --max-cost-micros value"); return 2 }
+                max_cost_micros = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            } else if str.starts_with(arg, "--max-cost-micros=") {
+                max_cost_micros = text.ParseInt(str.slice(arg, 18, arg.len).as_bytes()) ?? 0i64
+            } else if arg == "--spillover" {
+                spillover = true
+            } else if arg == "--peer" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --peer value"); return 2 }
+                peer_arg = os.argv(i)
+            } else if str.starts_with(arg, "--peer=") {
+                peer_arg = str.slice(arg, 7, arg.len)
+            } else if arg == "--run-id" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --run-id value"); return 2 }
+                run_id_arg = os.argv(i)
+            } else if str.starts_with(arg, "--run-id=") {
+                run_id_arg = str.slice(arg, 9, arg.len)
+            } else if arg == "--p9-addr" {
+                i = i + 1
+                if i >= argc { eprintln("eusocia cluster fed: missing --p9-addr value"); return 2 }
+                p9_addr_arg = os.argv(i)
+            } else if str.starts_with(arg, "--p9-addr=") {
+                p9_addr_arg = str.slice(arg, 10, arg.len)
+            } else if str.starts_with(arg, "-") {
+                eprintln("eusocia cluster fed: unexpected flag {}", arg)
+                return 2
+            } else if pos_arg.len == 0 {
+                pos_arg = arg
+            } else {
+                eprintln("eusocia cluster fed: unexpected argument {}", arg)
+                return 2
+            }
+        } else if pos_arg.len == 0 {
+            pos_arg = arg
+        } else {
+            eprintln("eusocia cluster fed: unexpected argument {}", arg)
+            return 2
+        }
+        i = i + 1
+    }
+    let _ = json_mode
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    var has_ep = false
+    if server_addr.len > 0 {
+        has_ep = resolve_cluster_conn(dir, server_addr, token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    } else {
+        has_ep = resolve_cluster_conn(dir, "auto", token, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    }
+    let use_remote = has_ep && r_addr.len > 0
+    var http_st = 0i32
+
+    if action == "peer" {
+        if id_arg.len == 0 || endpoint_arg.len == 0 || ca_file_arg.len == 0 {
+            eprintln("usage: eusocia cluster fed peer --id <cluster_id> --endpoint <https://host:port> --ca-file <ca.pem> [--region R] [--tier T] [--cost-micros N] [--p9-addr ADDR] [--dir DIR] [--server ADDR] [--token TOK] [--no-mtls] [--json]")
+            return 2
+        }
+        var ca_buf: [4096]u8
+        let ca_n = read_file_into(ca_file_arg, ca_buf[0..4096])
+        if ca_n <= 0 {
+            eprintln("eusocia cluster fed peer: cannot read CA file {}", ca_file_arg)
+            return 1
+        }
+        let ca_bytes = ca_buf[0..ca_n as usize]
+        if use_remote {
+            var w = json.JsonInit(16384)
+            json.ObjBegin(&mut w, g_ops_tmp[0..16384])
+            json.Key(&mut w, g_ops_tmp[0..16384], b"cluster_id")
+            json.StrVal(&mut w, g_ops_tmp[0..16384], id_arg.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..16384], b"endpoint")
+            json.StrVal(&mut w, g_ops_tmp[0..16384], endpoint_arg.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..16384], b"ca_pem")
+            json.StrVal(&mut w, g_ops_tmp[0..16384], ca_bytes)
+            if region_arg.len > 0 {
+                json.Key(&mut w, g_ops_tmp[0..16384], b"region")
+                json.StrVal(&mut w, g_ops_tmp[0..16384], region_arg.as_bytes())
+            }
+            if tier_arg.len > 0 {
+                json.Key(&mut w, g_ops_tmp[0..16384], b"tier")
+                json.StrVal(&mut w, g_ops_tmp[0..16384], tier_arg.as_bytes())
+            }
+            if cost_micros > 0i64 {
+                json.Key(&mut w, g_ops_tmp[0..16384], b"cost_micros_per_sec")
+                json.I64Val(&mut w, g_ops_tmp[0..16384], cost_micros)
+            }
+            if p9_addr_arg.len > 0 {
+                json.Key(&mut w, g_ops_tmp[0..16384], b"p9_addr")
+                json.StrVal(&mut w, g_ops_tmp[0..16384], p9_addr_arg.as_bytes())
+            }
+            json.ObjEnd(&mut w, g_ops_tmp[0..16384])
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/fed/peers", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if http_st >= 200 && http_st < 300 { return 0 }
+            return 1
+        }
+        let _ = cluster.LoadFedPeers(cdir)
+        let slot = cluster.FedAddPeer(cdir, id_arg.as_bytes(), endpoint_arg.as_bytes(), ca_bytes, region_arg.as_bytes(), tier_arg.as_bytes(), cost_micros, b"", p9_addr_arg.as_bytes())
+        if slot < 0 {
+            eprintln("eusocia cluster fed peer: rejected (code={})", slot)
+            return 1
+        }
+        let jn = cluster.FedPeersJSON(g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..jn]))
+        return 0
+    }
+
+    if action == "peers" {
+        if use_remote {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/fed/peers", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if http_st >= 200 && http_st < 300 { return 0 }
+            return 1
+        }
+        let _ = cluster.LoadFedPeers(cdir)
+        let jn = cluster.FedPeersJSON(g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..jn]))
+        return 0
+    }
+
+    if action == "remove" {
+        var rm_id = id_arg
+        if rm_id.len == 0 && pos_arg.len > 0 { rm_id = pos_arg }
+        if rm_id.len == 0 {
+            eprintln("usage: eusocia cluster fed remove --id <cluster_id> [--dir DIR] [--server ADDR] [--token TOK] [--no-mtls]")
+            return 2
+        }
+        if use_remote {
+            var rp_b: [256]u8
+            var rpp = copy_bytes_into(rp_b[0..256], b"/api/v1/fed/peers/")
+            rpp = rpp + copy_bytes_into(rp_b[rpp..256], rm_id.as_bytes())
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"DELETE", rp_b[0..rpp], r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if http_st >= 200 && http_st < 300 { return 0 }
+            return 1
+        }
+        let _ = cluster.LoadFedPeers(cdir)
+        if !cluster.FedRemovePeer(cdir, rm_id.as_bytes()) {
+            eprintln("eusocia cluster fed remove: peer not found: {}", rm_id)
+            return 1
+        }
+        println("{\"removed\":true}")
+        return 0
+    }
+
+    if action == "status" {
+        if use_remote {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/fed/capacity", r_tok.as_bytes(), b"", b"", g_out[0..g_out.len], &mut http_st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if http_st >= 200 && http_st < 300 { return 0 }
+            return 1
+        }
+        var t_fed: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_fed) { return 1 }
+        let cn = cluster.FedCapacityJSON(&t_fed, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..cn]))
+        return 0
+    }
+
+    if action == "probe" {
+        if use_remote {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/fed/probe", r_tok.as_bytes(), b"application/json", b"{}", g_out[0..g_out.len], &mut http_st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if http_st >= 200 && http_st < 300 { return 0 }
+            return 1
+        }
+        let _ = cluster.LoadFedPeers(cdir)
+        let now_ms = (clock.wall_ns() / 1000000u64) as i64
+        let healthy = cluster.FedProbeAll(now_ms)
+        let _ = cluster.SaveFedPeers(cdir)
+        println("{\"healthy\":{}}", healthy)
+        return 0
+    }
+
+    if action == "dispatch" {
+        if pos_arg.len == 0 {
+            eprintln("usage: eusocia cluster fed dispatch <job.json> [--region R] [--tier T] [--max-cost-micros N] [--spillover] [--dir DIR] [--server ADDR] [--token TOK] [--no-mtls] [--json]")
+            return 2
+        }
+        let jn = read_file_into(pos_arg, g_src[0..MAX_SOURCE])
+        if jn <= 0 {
+            eprintln("eusocia cluster fed dispatch: cannot read {}", pos_arg)
+            return 1
+        }
+        var jlen = jn as usize
+        let has_fed_flags = region_arg.len > 0 || tier_arg.len > 0 || max_cost_micros > 0i64 || spillover
+        if has_fed_flags && !cluster.BytesHasSub(g_src[0..jlen], b"\"federation\"") {
+            while jlen > 0 && (g_src[jlen - 1] == 32u8 || g_src[jlen - 1] == 10u8 || g_src[jlen - 1] == 13u8 || g_src[jlen - 1] == 9u8) {
+                jlen = jlen - 1
+            }
+            if jlen > 0 && g_src[jlen - 1] == 125u8 {
+                jlen = jlen - 1
+                var fw = json.JsonInit(1024)
+                var fbuf: [1024]u8
+                json.ObjBegin(&mut fw, fbuf[0..1024])
+                if region_arg.len > 0 {
+                    json.Key(&mut fw, fbuf[0..1024], b"regions")
+                    json.ArrBegin(&mut fw, fbuf[0..1024])
+                    json.StrVal(&mut fw, fbuf[0..1024], region_arg.as_bytes())
+                    json.ArrEnd(&mut fw, fbuf[0..1024])
+                }
+                if tier_arg.len > 0 {
+                    json.Key(&mut fw, fbuf[0..1024], b"tier")
+                    json.StrVal(&mut fw, fbuf[0..1024], tier_arg.as_bytes())
+                }
+                if max_cost_micros > 0i64 {
+                    json.Key(&mut fw, fbuf[0..1024], b"max_cost_micros")
+                    json.I64Val(&mut fw, fbuf[0..1024], max_cost_micros)
+                }
+                if spillover {
+                    json.Key(&mut fw, fbuf[0..1024], b"spillover")
+                    json.BoolVal(&mut fw, fbuf[0..1024], true)
+                }
+                json.ObjEnd(&mut fw, fbuf[0..1024])
+                let inj = b",\"federation\":"
+                if jlen + inj.len + fw.pos + 1 < MAX_SOURCE {
+                    jlen = jlen + copy_bytes_into(g_src[jlen..MAX_SOURCE], inj)
+                    jlen = jlen + copy_bytes_into(g_src[jlen..MAX_SOURCE], fbuf[0..fw.pos])
+                    g_src[jlen] = 125u8
+                    jlen = jlen + 1
+                }
+            }
+        }
+        if use_remote {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/jobs/submit", r_tok.as_bytes(), b"application/json", g_src[0..jlen], g_out[0..g_out.len], &mut http_st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if http_st >= 200 && http_st < 300 { return 0 }
+            return 1
+        }
+        var t_disp: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_disp) { return 1 }
+        let _ = cluster.EnsureClusterPKI(cdir)
+        let _ = cluster.LoadFedPeers(cdir)
+        let now_ms = (clock.wall_ns() / 1000000u64) as i64
+        let rc = cluster.SubmitJobJSON(cdir, &mut t_disp, g_src[0..jlen], now_ms, g_out[0..g_out.len])
+        var plen = 0usize
+        while plen < g_out.len && g_out[plen] != 0u8 { plen = plen + 1 }
+        if plen > 0 { println("{}", str.from_bytes(g_out[0..plen])) }
+        if rc == 0 { return 0 }
+        return 1
+    }
+
+    if action == "pull-artifact" {
+        if peer_arg.len == 0 || art_key.len == 0 {
+            eprintln("usage: eusocia cluster fed pull-artifact --peer <cluster_id> --key <key> [--run-id RID] [--dir DIR] [--server ADDR] [--token TOK] [--no-mtls] [--json]")
+            return 2
+        }
+        if use_remote {
+            var w = json.JsonInit(2048)
+            json.ObjBegin(&mut w, g_ops_tmp[0..2048])
+            json.Key(&mut w, g_ops_tmp[0..2048], b"peer_id")
+            json.StrVal(&mut w, g_ops_tmp[0..2048], peer_arg.as_bytes())
+            json.Key(&mut w, g_ops_tmp[0..2048], b"key")
+            json.StrVal(&mut w, g_ops_tmp[0..2048], art_key.as_bytes())
+            if run_id_arg.len > 0 {
+                json.Key(&mut w, g_ops_tmp[0..2048], b"run_id")
+                json.StrVal(&mut w, g_ops_tmp[0..2048], run_id_arg.as_bytes())
+            }
+            json.ObjEnd(&mut w, g_ops_tmp[0..2048])
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/fed/artifact-pull", r_tok.as_bytes(), b"application/json", g_ops_tmp[0..w.pos], g_out[0..g_out.len], &mut http_st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if http_st >= 200 && http_st < 300 { return 0 }
+            return 1
+        }
+        var t_pull: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_pull) { return 1 }
+        let _ = cluster.LoadFedPeers(cdir)
+        let now_ms = (clock.wall_ns() / 1000000u64) as i64
+        var plen = 0usize
+        let pst = cluster.FedPullArtifact(cdir, &mut t_pull, peer_arg.as_bytes(), art_key.as_bytes(), run_id_arg.as_bytes(), now_ms, g_out[0..g_out.len], &mut plen)
+        if plen > 0 { println("{}", str.from_bytes(g_out[0..plen])) }
+        if pst >= 200 && pst < 300 { return 0 }
+        return 1
+    }
+
+    eprintln("eusocia cluster fed: unknown action {} (want peer, peers, remove, status, probe, dispatch, or pull-artifact)", action)
     return 2
 }
 

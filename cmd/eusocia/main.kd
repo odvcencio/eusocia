@@ -11,6 +11,7 @@ import (
     eusocia.compile
     eusocia.explain
     eusocia.target
+    std.text
 )
 
 const VERSION: str = "0.10.2"
@@ -548,6 +549,11 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
     var out_path = ""
     var lock_override = ""
     var allow_sunset = false
+    var fed_region = ""
+    var fed_tier = ""
+    var fed_max_cost_micros = 0i64
+    var fed_locality = ""
+    var fed_spillover = false
     var flags = true
     dialect.Reset(&mut g_dialects)
     while i < argc {
@@ -562,6 +568,32 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
             target_name = os.argv(i)
         } else if flags && str.starts_with(arg, "--target=") {
             target_name = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--fed-region" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia emit: missing --fed-region value"); return 2 }
+            fed_region = os.argv(i)
+        } else if flags && str.starts_with(arg, "--fed-region=") {
+            fed_region = str.slice(arg, 13, arg.len)
+        } else if flags && arg == "--fed-tier" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia emit: missing --fed-tier value"); return 2 }
+            fed_tier = os.argv(i)
+        } else if flags && str.starts_with(arg, "--fed-tier=") {
+            fed_tier = str.slice(arg, 11, arg.len)
+        } else if flags && arg == "--fed-max-cost-micros" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia emit: missing --fed-max-cost-micros value"); return 2 }
+            fed_max_cost_micros = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+        } else if flags && str.starts_with(arg, "--fed-max-cost-micros=") {
+            fed_max_cost_micros = text.ParseInt(str.slice(arg, 22, arg.len).as_bytes()) ?? 0i64
+        } else if flags && arg == "--fed-locality" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia emit: missing --fed-locality value"); return 2 }
+            fed_locality = os.argv(i)
+        } else if flags && str.starts_with(arg, "--fed-locality=") {
+            fed_locality = str.slice(arg, 15, arg.len)
+        } else if flags && arg == "--fed-spillover" {
+            fed_spillover = true
         } else if flags && (arg == "-o" || arg == "--output") {
             i = i + 1
             if i >= argc { eprintln("eusocia emit: missing -o value"); return 2 }
@@ -591,7 +623,7 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
         i = i + 1
     }
     if path.len == 0 {
-        eprintln("usage: eusocia emit [--target eusocia-ir-json|github-actions|slurm|ax|kudanetes] [-o FILE] <file.eus>")
+        eprintln("usage: eusocia emit [--target eusocia-ir-json|github-actions|slurm|ax|kudanetes] [--fed-region R] [--fed-tier T] [--fed-max-cost-micros N] [--fed-locality L] [--fed-spillover] [-o FILE] <file.eus>")
         return 2
     }
     if target_name == target.TargetLocal {
@@ -607,7 +639,14 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
         if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
         return 1
     }
-    let n = target.Emit(target_name, &g_ir, g_out[0..g_out.len])
+    var n = 0i64
+    let has_fed = fed_region.len > 0 || fed_tier.len > 0 || fed_max_cost_micros > 0i64 || fed_locality.len > 0 || fed_spillover
+    if target_name == target.TargetKudanetes && has_fed {
+        let kn = target.EmitKudanetesJobJSONWithFed(&g_ir, fed_region.as_bytes(), fed_tier.as_bytes(), fed_max_cost_micros, fed_locality.as_bytes(), fed_spillover, g_out[0..g_out.len])
+        if kn == 0 { n = -1i64 } else { n = kn as i64 }
+    } else {
+        n = target.Emit(target_name, &g_ir, g_out[0..g_out.len])
+    }
     if n < 0 {
         eprintln("eusocia emit: failed to emit target {}", target_name)
         return 1
@@ -673,7 +712,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         println("  core:    parse, fmt, check, explain, emit, init, new, doctor, guide")
         println("  run:     run, resume, runs, status, approve, signal, pause, stop, recover, backfill, cron")
         println("  ops:     adapters, cache, history, sunset, inspect, verify-provenance, ui, serve")
-        println("  cluster: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor")
+        println("  cluster: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, join, fed, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor")
         return 0
     }
     let _ = units.ParseMoneyUSD("$0.00")

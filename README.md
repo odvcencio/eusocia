@@ -27,9 +27,10 @@ dist/eusocia history list --format json
 dist/eusocia history search ok
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.18.0
+# Standalone Kudanetes (k8d) now lives in github.com/odvcencio/kudanetes@v0.20.0
 # Lockfile kuda.lock is committed and verified with `kuda lock --verify`.
 dist/eusocia emit --target kudanetes pipeline.eus > job.json
+dist/eusocia emit --target kudanetes --fed-region us-west --fed-tier gpu --fed-max-cost-micros 1000 --fed-spillover pipeline.eus > job-fed.json
 dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
 dist/eusocia inspect .eusocia/runs/<run-id>/provenance.json
 dist/prbot demo clean                           # pure-Kuda pr-bot demo (zero Go, zero sh)
@@ -81,6 +82,18 @@ dist/eusocia cluster ingress serve --listen 127.0.0.1:8443 --upstream 127.0.0.1:
 dist/eusocia cluster ca status --dir . --json
 dist/eusocia cluster ca cert --dir .
 dist/eusocia cluster ca issue --cn worker-1 --client --out-dir ./worker-pki --dir . --json
+dist/eusocia cluster ca join-token --node-hint worker-2 --dir .
+dist/eusocia cluster ca revoke --sha256 <hex> --cn worker-1 --reason rotated --dir .
+dist/eusocia cluster ca crl --dir .
+dist/eusocia cluster ca rotate --revoke-old --dir .
+dist/eusocia cluster join --server 127.0.0.1:7895 --node-id worker-2 --join-token <tok> --dir ./worker-2
+dist/eusocia cluster fed peer --id west --endpoint 127.0.0.1:7896 --ca-file ./west/.k8d/pki/ca.pem --region us-west --tier gpu --cost-micros 500 --dir .
+dist/eusocia cluster fed peers --dir .
+dist/eusocia cluster fed status --dir .
+dist/eusocia cluster fed probe --dir .
+dist/eusocia cluster fed dispatch job.json --region us-west --tier gpu --max-cost-micros 1000 --spillover --dir .
+dist/eusocia cluster fed pull-artifact --peer west --key out.txt --run-id <run-id> --dir .
+dist/eusocia cluster fed remove --id west --dir .
 dist/eusocia cluster mesh keygen --dir . --json
 dist/eusocia cluster mesh status --json
 dist/eusocia cluster mesh listen --addr 127.0.0.1:8444 --peer-pub ./peer.pub

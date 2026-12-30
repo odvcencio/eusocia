@@ -1056,7 +1056,15 @@ func emit_k8d_limits(p: &ir.Program, w: &mut json.JsonBuf, mut dst: []mut u8) {
     json.ObjEnd(w, dst)
 }
 
-func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
+func EmitKudanetesJobJSONWithFed(
+    p: &ir.Program,
+    fed_region: []u8,
+    fed_tier: []u8,
+    fed_max_cost_micros: i64,
+    fed_locality: []u8,
+    fed_spillover: bool,
+    mut dst: []mut u8,
+) -> usize {
     var hbuf: [64]u8
     let hlen = ir.SemanticHash(p, hbuf[0..64])
     var pipe_name = ir.GetBytes(p, p.Metadata.Name)
@@ -1114,6 +1122,36 @@ func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
     // Emit deduplicated top-level secret names (never values).
     emit_k8d_secrets(p, &mut w, dst)
 
+    // Emit optional declarative federation placement policy (pure JSON, zero runtime caps).
+    let has_fed = fed_region.len > 0 || fed_tier.len > 0 || fed_max_cost_micros > 0i64 || fed_locality.len > 0 || fed_spillover
+    if has_fed {
+        json.Key(&mut w, dst, b"federation")
+        json.ObjBegin(&mut w, dst)
+        if fed_region.len > 0 {
+            json.Key(&mut w, dst, b"regions")
+            json.ArrBegin(&mut w, dst)
+            json.StrVal(&mut w, dst, fed_region)
+            json.ArrEnd(&mut w, dst)
+        }
+        if fed_tier.len > 0 {
+            json.Key(&mut w, dst, b"tier")
+            json.StrVal(&mut w, dst, fed_tier)
+        }
+        if fed_max_cost_micros > 0i64 {
+            json.Key(&mut w, dst, b"max_cost_micros")
+            json.I64Val(&mut w, dst, fed_max_cost_micros)
+        }
+        if fed_locality.len > 0 {
+            json.Key(&mut w, dst, b"data_locality")
+            json.StrVal(&mut w, dst, fed_locality)
+        }
+        if fed_spillover {
+            json.Key(&mut w, dst, b"spillover")
+            json.BoolVal(&mut w, dst, true)
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+
     json.Key(&mut w, dst, b"steps")
     json.ArrBegin(&mut w, dst)
     for i in 0usize..p.NodeCount {
@@ -1148,6 +1186,10 @@ func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
+}
+
+func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
+    return EmitKudanetesJobJSONWithFed(p, b"", b"", 0i64, b"", false, dst)
 }
 
 func Emit(target_name: str, p: &ir.Program, mut dst: []mut u8) -> i64 {
