@@ -272,8 +272,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         }
         var naf: [5]str; naf[0] = "new"; naf[1] = npath; naf[2] = "--template"; naf[3] = tmpls[ti]; naf[4] = "--force"
         if !must_ok("eusocia new --force", b, naf[0..5], &mut out_n) { return 1 }
-        ach[1] = npath
-        if !must_ok("check scaffolded template", b, ach[0..2], &mut out_n) { return 1 }
+        var ach_t: [2]str; ach_t[0] = "check"; ach_t[1] = npath
+        if !must_ok("check scaffolded template", b, ach_t[0..2], &mut out_n) { return 1 }
     }
 
     // 2. Parse, fmt, check, explain, emit across core recipes + examples/release.eus
