@@ -1,6 +1,8 @@
-# Kuda (`0.16.0`) Enhancements Surfaced by Eusocia & Kudanetes (`k8d`)
+# Kuda (`0.21.0`) Enhancements Surfaced by Eusocia & Kudanetes (`k8d`)
 
-Building Eusocia (`dist/eusocia`), Kudanetes (`dist/kudanetes`), and pure-Kuda `pr-bot` (`dist/prbot`) entirely in pure Kuda `0.16.0` (`deltadb@v0.6.0`, `shimu@v0.6.1`, zero Go, zero CGO) exercised native `kudac`, `std.fs`, `std.net`, `std.proc`, `std.json`, and multi-arch static cross-compilation under real orchestrator workloads.
+Building Eusocia (`dist/eusocia`), Kudanetes (`dist/kudanetes`), and pure-Kuda `pr-bot` (`dist/prbot`) entirely in pure Kuda `0.21.0` (`deltadb@v0.8.0`, `kudanetes@v0.21.0`, `shimu@v0.8.1`, zero Go, zero CGO) exercised native `kudac`, `std.fs`, `std.net`, `std.proc`, `std.json`, `std.plan9`, `std.factotum`, `std.mesh`, `kuda verify`, and multi-arch static cross-compilation under real orchestrator workloads.
+
+> **Status update (`kuda 0.21.0`)**: Since `0.16.0`, Kuda has graduated `x.web`, `x.scene3d`, `x.mdpp`, `x.font`/`x.textlayout`, and `x.turboquant` into `std.*`, added `std.plan9`, `std.factotum`, `std.mesh`, `std.http` (`Do`/`DoToFile`/`SendFileStream`), `std.https`, `std.uuid`, `std.fs` helpers (`fs.mode`, `std.fs.ReadTrimmed`/`FileSize`/`RemoveIfExists`), `proc.cell_limit`/`proc.cell_spaces`, RFC 9110 `426 Upgrade Required` status text, and finite `bool`/`var`-clamping support in `kuda verify` (used for 12/12 non-tautological proofs in Kudanetes). Sub-package capability boundaries (`input/sender/kuda.toml` in `shimu@v0.8.1`) are enforced by `KD4202` across `kuda.lock`. The remaining proposals below continue to track open ergonomics/diagnostics gaps.
 
 The six high-leverage enhancements below are grounded in concrete compiler diagnostics and runtime workarounds from this repository.
 
@@ -127,4 +129,4 @@ Kudanetes proves that a **259–350 KB static Kuda binary** can orchestrate root
 
 ## Verified Cross-Compilation Win Today
 
-Even before these enhancements land, Kuda `0.18.0` already statically cross-compiles standalone `dist/kudanetes`, `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` to **both** `linux/amd64` and `linux/arm64` (`ELF 64-bit LSB executable, ARM aarch64, statically linked`) with zero external C cross-compiler toolchain in under 2 seconds. See [build.kd](../build.kd).
+Even before the remaining enhancements land, Kuda `0.21.0` already statically cross-compiles standalone `dist/kudanetes`, `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` to **both** `linux/amd64` and `linux/arm64` (`ELF 64-bit LSB executable, ARM aarch64, statically linked`) with zero external C cross-compiler toolchain in under 2 seconds. See [build.kd](../build.kd).

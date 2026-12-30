@@ -195,7 +195,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     var hlen2 = 0usize
     let fn_len = ui.RenderControlCenterPage(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 16usize, "/", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, 3i32, &t, html[0..65536], hdr[0..1024], &mut hlen2)
     if fn_len < 100 || !cluster.BytesHasSub(html[0..fn_len], b"<!doctype html>") { return 810 }
-    if !cluster.BytesHasSub(html[0..fn_len], b"Shimu") { return 811 }
+    if !cluster.BytesHasSub(html[0..fn_len], b"Shimu v0.8.1") || !cluster.BytesHasSub(html[0..fn_len], b"@layer tokens") { return 811 }
     let p_req = b"GET /cluster HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
     let pn_len = ui.RenderControlCenterPage(p_req, 23usize, "/cluster", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, 3i32, &t, html[0..65536], hdr[0..1024], &mut hlen2)
     if pn_len < 50 || cluster.BytesHasSub(html[0..pn_len], b"<!doctype html>") { return 812 }
@@ -592,6 +592,48 @@ func test_uuid_and_stdfs() -> i32 uses /fs:rw, /clock:ro, /rand:ro {
     return 0
 }
 
+func test_v011_wave8_to_10() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /proc:exec {
+    // 1. Pure K8sImportYAML with and without trailing newline.
+    let y_nl = b"apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\nstringData:\n  pw: s3cr3t\n"
+    let y_nonl = b"apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: hello-job\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        command: [\"/bin/echo\", \"ok\"]"
+    var out: [16384]u8
+    let n1 = cluster.K8sImportYAML(y_nl, out[0..16384])
+    if n1 == 0 || !cluster.BytesHasSub(out[0..n1], b"\"secret\"") || cluster.BytesHasSub(out[0..n1], b"s3cr3t") { return 1201 }
+    let n2 = cluster.K8sImportYAML(y_nonl, out[0..16384])
+    if n2 == 0 || !cluster.BytesHasSub(out[0..n2], b"\"hello-job\"") { return 1202 }
+
+    // 2. Functions, Volumes, Service Mesh, and GPU probe smoke checks in a temp dir.
+    let cdir = "/tmp/eusocia-unit-v011"
+    let _ = stdfs.RemoveAll(cdir)
+    let _ = fs.mkdir_all(cdir)
+    var t: cluster.Tables
+    if !cluster.LoadOrInit(cdir, &mut t) { return 1203 }
+    let _ = cluster.LoadFunctions(cdir)
+    let _ = cluster.LoadVolumes(cdir)
+    let _ = cluster.LoadSvcMesh(cdir)
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    var fresp: [4096]u8
+    fresp[0] = 0u8
+    if cluster.FnDeploy(cdir, &mut t, b"{\"name\":\"ut-fn\",\"argv\":[\"/bin/echo\",\"hi\"]}", now_ms, fresp[0..4096]) != 0 { return 1204 }
+    let fln = cluster.FnWriteListJSON(out[0..16384])
+    if fln == 0 || !cluster.BytesHasSub(out[0..fln], b"ut-fn") { return 1205 }
+
+    if !cluster.VolCreate(cdir, b"ut-vol", b"k8d-admin", false, 0i64, now_ms) { return 1206 }
+    if !cluster.VolPutFile(cdir, b"ut-vol", b"a.txt", b"payload-123", now_ms) { return 1207 }
+    let gn = cluster.VolGetFile(cdir, b"ut-vol", b"a.txt", out[0..16384])
+    if gn != 11 || str.from_bytes(out[0..gn as usize]) != "payload-123" { return 1208 }
+
+    if !cluster.SvcMeshRegisterJSON(cdir, b"{\"name\":\"ut-svc\",\"kind\":\"http\",\"target\":\"127.0.0.1:9000\",\"require_mtls\":true}") { return 1209 }
+    let mln = cluster.SvcMeshWriteListJSON(out[0..16384])
+    if mln == 0 || !cluster.BytesHasSub(out[0..mln], b"ut-svc") { return 1210 }
+
+    let _ = cluster.GpuProbeLocal()
+    let gpn = cluster.WriteGpusJSON(now_ms, out[0..16384])
+    if gpn == 0 || !cluster.BytesHasSub(out[0..gpn], b"\"devices\"") { return 1211 }
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
@@ -613,6 +655,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if rc != 0 { eprintln("FAIL test_provenance_and_warm_pool code={}", rc); return rc }
     rc = test_uuid_and_stdfs()
     if rc != 0 { eprintln("FAIL test_uuid_and_stdfs code={}", rc); return rc }
+    rc = test_v011_wave8_to_10()
+    if rc != 0 { eprintln("FAIL test_v011_wave8_to_10 code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

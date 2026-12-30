@@ -14,7 +14,7 @@ import (
     std.text
 )
 
-const VERSION: str = "0.10.2"
+const VERSION: str = "0.11.0"
 const MAX_SOURCE: usize = 8388608
 
 var g_ir: ir.Program
@@ -704,15 +704,16 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if cmd == "sunset" { return cmd_sunset(2, argc) }
     if cmd == "ui" { return cmd_ui(2, argc) }
     if cmd == "serve" { return cmd_serve(2, argc) }
+    if cmd == "import" { return cmd_import(2, argc) }
     if cmd == "cluster" { return cmd_cluster(2, argc) }
     if cmd == "inspect" { return cmd_inspect(2, argc) }
     if cmd == "verify-provenance" { return cmd_verify_provenance(2, argc) }
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         println("eusocia v{} — durable workflow & agent orchestrator", VERSION)
-        println("  core:    parse, fmt, check, explain, emit, init, new, doctor, guide")
+        println("  core:    parse, fmt, check, explain, emit, import, init, new, doctor, guide")
         println("  run:     run, resume, runs, status, approve, signal, pause, stop, recover, backfill, cron")
         println("  ops:     adapters, cache, history, sunset, inspect, verify-provenance, ui, serve")
-        println("  cluster: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, join, fed, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor")
+        println("  cluster: up, down, status, top, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, join, fed, fn, vol, svc-mesh, gpu, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor")
         return 0
     }
     let _ = units.ParseMoneyUSD("$0.00")

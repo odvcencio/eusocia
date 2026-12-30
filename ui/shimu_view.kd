@@ -1,5 +1,5 @@
 // Shimu-powered SSR + partial-navigation Control Center UI for Eusocia & Kudanetes (k8d).
-// Uses shimu.web.style, shimu.web.nav, and x.web escaping for safe CSP-clean HTML.
+// Uses shimu.web.style, shimu.web.nav, and std.web escaping for safe CSP-clean HTML.
 pkg ui
 
 import (
@@ -8,14 +8,16 @@ import (
     shimu.web.nav
     shimu.web.style
     std.text
-    x.web
+    std.web
 )
 
 var g_shimu_css: [16384]u8
 var g_shimu_json: [32768]u8
 
 func ui_build_css() -> usize {
-    var n = style.Sheet(g_shimu_css[0..16384], b".k8d-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin:1.5rem 0}.k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem}.k8d-kpi{font:700 2rem/1.1 system-ui;color:#2354cc;margin:.25rem 0}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}.k8d-tbl{width:100%;border-collapse:collapse;margin:1rem 0;font-size:.95rem}.k8d-tbl th,.k8d-tbl td{padding:.55rem .75rem;border-bottom:1px solid #d5ddd6;text-align:left}.k8d-pill{display:inline-block;padding:.15rem .55rem;border-radius:99px;font:600 .78rem/1.3 ui-monospace,monospace;background:#e4edff;color:#183890}.k8d-pill-warn{background:#ffeed8;color:#9b3613}")
+    let layout_css = b"body{font:15px/1.55 system-ui,-apple-system,sans-serif;color:#17221b;background:#f5f7f5;margin:0}header{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1rem 1.5rem;border-bottom:1px solid #d5ddd6;background:#fff}nav{display:flex;flex-wrap:wrap;gap:1rem}main{max-width:1100px;margin:0 auto;padding:1.5rem}footer{max-width:1100px;margin:2rem auto 0;padding:1rem 1.5rem;border-top:1px solid #d5ddd6;display:flex;justify-content:space-between;gap:1rem;color:#4a5a50;font-size:.9rem}.brand{font-weight:700;color:#17221b;text-decoration:none;display:inline-flex;align-items:center;gap:.45rem}.eyebrow{font:600 .78rem/1.3 ui-monospace,monospace;text-transform:uppercase;color:#2354cc}"
+    let page_css = b".k8d-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin:1.5rem 0}.k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem}.k8d-kpi{font:700 2rem/1.1 system-ui;color:#2354cc;margin:.25rem 0}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}.k8d-tbl{width:100%;border-collapse:collapse;margin:1rem 0;font-size:.95rem}.k8d-tbl th,.k8d-tbl td{padding:.55rem .75rem;border-bottom:1px solid #d5ddd6;text-align:left}.k8d-pill{display:inline-block;padding:.15rem .55rem;border-radius:99px;font:600 .78rem/1.3 ui-monospace,monospace;background:#e4edff;color:#183890}.k8d-pill-warn{background:#ffeed8;color:#9b3613}"
+    var n = style.Layers(g_shimu_css[0..16384], layout_css, page_css)
     n = web.CssToken(g_shimu_css[0..16384], n, b"k8d", b"accent", b"#2354cc")
     n = web.CssRule(g_shimu_css[0..16384], n, b"k8d", b"badge", b"letter-spacing", b"0.08em")
     return n
@@ -69,7 +71,7 @@ func RenderControlCenterPage(
     }
 
     if route_path == "/cluster" {
-        n = text.Put(out, n, b"<div class='eyebrow'>Kudanetes &middot; deltadb v0.6.0 &middot; pure Kuda 0.16.0</div><h1 style='font-size:2.6rem'>Cluster Topology</h1>")
+        n = text.Put(out, n, b"<div class='eyebrow'>Kudanetes &middot; deltadb v0.8.0 &middot; pure Kuda 0.21.0</div><h1 style='font-size:2.6rem'>Cluster Topology</h1>")
         n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Cell Sandbox (<code>landlock_abi</code>)</div><div class='k8d-kpi'>")
         n = put_i64_html(out, n, landlock_abi as i64)
         n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Scoped Worker Tokens</div><p>Mint least-privilege tokens via <code>kudanetes token-mint --token &lt;MASTER&gt; --role worker --subject &lt;ID&gt; --ttl 3600</code>.</p></div></div>")
@@ -142,7 +144,7 @@ func RenderControlCenterPage(
         n = text.Put(out, n, b"</code></p></div></div>")
         n = text.Put(out, n, b"<p>Use <code>eusocia status --events &lt;run-id&gt;</code> or WebMCP <code>get_run_events</code> for full journal replay. Live SSE snapshots stream at <a href='/events'>/events</a>.</p>")
     } else {
-        n = text.Put(out, n, b"<div class='eyebrow'>Pure Kuda 0.16.0 &middot; Shimu SSR Control Plane</div><h1 style='font-size:3rem'>")
+        n = text.Put(out, n, b"<div class='eyebrow'>Pure Kuda 0.21.0 &middot; Shimu SSR Control Plane</div><h1 style='font-size:3rem'>")
         let pname = ir.GetBytes(p, p.Metadata.Name)
         if pname.len > 0 {
             n = web.Escaped(out, n, pname)
@@ -184,7 +186,7 @@ func RenderControlCenterPage(
     if partial {
         n = text.Put(out, n, b"</main>")
     } else {
-        n = text.Put(out, n, b"</main><footer><span>Eusocia + Kudanetes (k8d)</span><span>Rendered by Shimu v0.6.1 &middot; zero JS framework</span></footer></body></html>")
+        n = text.Put(out, n, b"</main><footer><span>Eusocia + Kudanetes (k8d)</span><span>Rendered by Shimu v0.8.1 &middot; zero JS framework</span></footer></body></html>")
     }
     return n
 }

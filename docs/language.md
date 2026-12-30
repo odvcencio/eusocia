@@ -2,7 +2,7 @@
 
 Eusocia source files use the `.eus` extension. A recipe describes named work, its inputs, and the results each step needs. Eusocia checks a recipe and compiles it to a typed execution graph. The scheduler can run independent work together, and run history records what completed.
 
-This specification describes Eusocia v0.9.0. The [source grammar](../grammar/eusocia.grammar) defines the parser. The [generated EBNF](../grammar/eusocia.ebnf) lists its productions in source order. Bracketed dependencies, `std.has_output`, `batches`, and `group_by` were added in v0.9.0.
+This specification describes the core Eusocia language (v0.9.0 syntax, current runtime **v0.11.0** on Kuda `0.21.0`). The [source grammar](../grammar/eusocia.grammar) defines the parser. The [generated EBNF](../grammar/eusocia.ebnf) lists its productions in source order. Bracketed dependencies, `std.has_output`, `batches`, and `group_by` were added in v0.9.0.
 
 ## A small recipe
 

@@ -1,0 +1,941 @@
+// Wave 8-10 CLI wrappers for Eusocia: cluster fn, cluster vol, cluster svc-mesh,
+// cluster gpu, and pure `eusocia import k8s` backed by kudanetes.cluster.
+pkg main
+
+import (
+    kudanetes.cluster
+    std.json
+    std.text
+)
+
+var g_v21_body: [65536]u8
+var g_v21_out: [131072]u8
+var g_v21_file: [131072]u8
+
+func v21_cstr_len(buf: []u8) -> usize {
+    var n = 0usize
+    while n < buf.len && buf[n] != 0u8 { n = n + 1 }
+    return n
+}
+
+func v21_parse_i64(s: str) -> i64 {
+    return text.ParseInt(s.as_bytes()) ?? 0i64
+}
+
+func v21_parse_i64_strict(s: str, mut out: &mut i64) -> bool {
+    let b = s.as_bytes()
+    if b.len == 0 { return false }
+    var neg = false
+    var i = 0usize
+    if b[0] == 45u8 {
+        if b.len == 1 { return false }
+        neg = true
+        i = 1
+    }
+    var acc = 0i64
+    while i < b.len {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return false }
+        if acc > 922337203685477580i64 { return false }
+        acc = acc * 10i64 + ((ch - 48u8) as i64)
+        i = i + 1
+    }
+    if neg { *out = -acc } else { *out = acc }
+    return true
+}
+
+func v21_resolve_conn(
+    dir: str,
+    server_addr: str,
+    token: str,
+    local_mode: bool,
+    mut a_buf: []mut u8,
+    mut t_buf: []mut u8,
+    mut r_addr: &mut str,
+    mut r_tok: &mut str,
+) -> bool uses /fs:ro, /env:ro {
+    if local_mode {
+        *r_addr = ""
+        *r_tok = ""
+        return false
+    }
+    var has_ep = false
+    if server_addr.len > 0 {
+        has_ep = resolve_cluster_conn(dir, server_addr, token, a_buf, t_buf, r_addr, r_tok)
+    } else {
+        has_ep = resolve_cluster_conn(dir, "auto", token, a_buf, t_buf, r_addr, r_tok)
+    }
+    return has_ep && (*r_addr).len > 0
+}
+
+func v21_append(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    return pos + copy_bytes_into(dst[pos..dst.len], src)
+}
+
+func cmd_cluster_fn(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster fn <deploy|list|invoke|traffic|stats|rm> [options]")
+        return 2
+    }
+    let op = os.argv(start_i)
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_mode = false
+    var name = ""
+    var image = "local"
+    var iso = "local"
+    var min_s = 0i64
+    var max_s = 4i64
+    var idle_sec = 30i64
+    var conc = 8i64
+    var canary = 0i64
+    var canary_set = false
+    var gpu = 0i64
+    var gpu_set = false
+    var data = ""
+    var method = "POST"
+    var fpath = "/"
+    var ce_type = ""
+    var ce_src = ""
+    var ce_id = ""
+    var split_s = ""
+    var fed_reg = ""
+    var fed_tier = ""
+    var fed_spill = false
+    var sec_name = ""
+    var vol_spec = ""
+    var bind_svc = ""
+    var argv_b: [8]str
+    var argv_n = 0usize
+    var dashdash = false
+    var pos0 = ""
+    var i = start_i + 1
+    while i < argc {
+        let a = os.argv(i)
+        if dashdash {
+            if argv_n < 8 { argv_b[argv_n] = a; argv_n = argv_n + 1 }
+            i = i + 1; continue
+        }
+        if a == "--" { dashdash = true; i = i + 1; continue }
+        let mr = maybe_consume_mtls_flag(a, argc, &mut i)
+        if mr == 2 { eprintln("eusocia cluster fn: missing value for {}", a); return 2 }
+        if mr == 1 { i = i + 1; continue }
+        if a == "--local" { local_mode = true; i = i + 1; continue }
+        if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--dir=") { dir = str.slice(a, 6, a.len); i = i + 1; continue }
+        if a == "--server" && i + 1 < argc { server_addr = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--server=") { server_addr = str.slice(a, 9, a.len); i = i + 1; continue }
+        if a == "--token" && i + 1 < argc { token = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--token=") { token = str.slice(a, 8, a.len); i = i + 1; continue }
+        if a == "--name" && i + 1 < argc { name = os.argv(i + 1); i = i + 2; continue }
+        if a == "--image" && i + 1 < argc { image = os.argv(i + 1); i = i + 2; continue }
+        if a == "--isolation" && i + 1 < argc { iso = os.argv(i + 1); i = i + 2; continue }
+        if a == "--min-scale" && i + 1 < argc { min_s = v21_parse_i64(os.argv(i + 1)); i = i + 2; continue }
+        if a == "--max-scale" && i + 1 < argc { max_s = v21_parse_i64(os.argv(i + 1)); i = i + 2; continue }
+        if a == "--idle-sec" && i + 1 < argc { idle_sec = v21_parse_i64(os.argv(i + 1)); i = i + 2; continue }
+        if a == "--concurrency" && i + 1 < argc { conc = v21_parse_i64(os.argv(i + 1)); i = i + 2; continue }
+        if a == "--canary" && i + 1 < argc {
+            if !v21_parse_i64_strict(os.argv(i + 1), &mut canary) || canary < 0i64 || canary > 100i64 {
+                eprintln("eusocia cluster fn deploy: --canary must be an integer between 0 and 100")
+                return 2
+            }
+            canary_set = true; i = i + 2; continue
+        }
+        if a == "--gpu" && i + 1 < argc {
+            if !v21_parse_i64_strict(os.argv(i + 1), &mut gpu) || gpu < 0i64 || gpu > 8i64 {
+                eprintln("eusocia cluster fn deploy: --gpu must be an integer between 0 and 8")
+                return 2
+            }
+            gpu_set = true; i = i + 2; continue
+        }
+        if a == "--data" && i + 1 < argc { data = os.argv(i + 1); i = i + 2; continue }
+        if a == "--method" && i + 1 < argc { method = os.argv(i + 1); i = i + 2; continue }
+        if a == "--path" && i + 1 < argc { fpath = os.argv(i + 1); i = i + 2; continue }
+        if a == "--ce-type" && i + 1 < argc { ce_type = os.argv(i + 1); i = i + 2; continue }
+        if a == "--ce-source" && i + 1 < argc { ce_src = os.argv(i + 1); i = i + 2; continue }
+        if a == "--ce-id" && i + 1 < argc { ce_id = os.argv(i + 1); i = i + 2; continue }
+        if a == "--split" && i + 1 < argc { split_s = os.argv(i + 1); i = i + 2; continue }
+        if a == "--fed-region" && i + 1 < argc { fed_reg = os.argv(i + 1); i = i + 2; continue }
+        if a == "--fed-tier" && i + 1 < argc { fed_tier = os.argv(i + 1); i = i + 2; continue }
+        if a == "--fed-spillover" { fed_spill = true; i = i + 1; continue }
+        if a == "--secret" && i + 1 < argc { sec_name = os.argv(i + 1); i = i + 2; continue }
+        if a == "--vol" && i + 1 < argc { vol_spec = os.argv(i + 1); i = i + 2; continue }
+        if a == "--bind-svc" && i + 1 < argc { bind_svc = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "-") { eprintln("eusocia cluster fn: unknown flag {}", a); return 2 }
+        if pos0.len == 0 { pos0 = a }
+        i = i + 1
+    }
+    if name.len == 0 && pos0.len > 0 { name = pos0 }
+
+    if local_mode && server_addr.len > 0 { eprintln("eusocia cluster fn: --local and --server cannot be used together"); return 2 }
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    let use_remote = v21_resolve_conn(dir, server_addr, token, local_mode, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+    var st = 0i32
+
+    if op == "list" {
+        if use_remote {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/functions", r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        let _ = cluster.LoadFunctions(cdir)
+        let n = cluster.FnWriteListJSON(g_v21_out[0..g_v21_out.len])
+        println("{}", str.from_bytes(g_v21_out[0..n]))
+        return 0
+    }
+    if op == "deploy" {
+        if name.len == 0 || argv_n == 0 {
+            eprintln("usage: eusocia cluster fn deploy --name <n> [opts] -- <argv...>")
+            return 2
+        }
+        var bw = json.JsonInit(g_v21_body.len)
+        json.ObjBegin(&mut bw, g_v21_body[0..g_v21_body.len])
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"name")
+        json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], name.as_bytes())
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"image")
+        json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], image.as_bytes())
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"isolation")
+        json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], iso.as_bytes())
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"min_scale")
+        json.I64Val(&mut bw, g_v21_body[0..g_v21_body.len], min_s)
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"max_scale")
+        json.I64Val(&mut bw, g_v21_body[0..g_v21_body.len], max_s)
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"idle_sec")
+        json.I64Val(&mut bw, g_v21_body[0..g_v21_body.len], idle_sec)
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"concurrency")
+        json.I64Val(&mut bw, g_v21_body[0..g_v21_body.len], conc)
+        if canary_set { json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"canary_weight"); json.I64Val(&mut bw, g_v21_body[0..g_v21_body.len], canary) }
+        if gpu_set { json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"gpu"); json.I64Val(&mut bw, g_v21_body[0..g_v21_body.len], gpu) }
+        if fed_spill {
+            json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"fed_spillover")
+            json.BoolVal(&mut bw, g_v21_body[0..g_v21_body.len], true)
+            if fed_reg.len > 0 { json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"fed_region"); json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], fed_reg.as_bytes()) }
+            if fed_tier.len > 0 { json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"fed_tier"); json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], fed_tier.as_bytes()) }
+        }
+        if sec_name.len > 0 {
+            json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"secrets")
+            json.ArrBegin(&mut bw, g_v21_body[0..g_v21_body.len])
+            json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], sec_name.as_bytes())
+            json.ArrEnd(&mut bw, g_v21_body[0..g_v21_body.len])
+        }
+        if vol_spec.len > 0 {
+            json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"volume")
+            json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], vol_spec.as_bytes())
+        }
+        if bind_svc.len > 0 {
+            json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"service_binds")
+            json.ArrBegin(&mut bw, g_v21_body[0..g_v21_body.len])
+            json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], bind_svc.as_bytes())
+            json.ArrEnd(&mut bw, g_v21_body[0..g_v21_body.len])
+        }
+        json.Key(&mut bw, g_v21_body[0..g_v21_body.len], b"argv")
+        json.ArrBegin(&mut bw, g_v21_body[0..g_v21_body.len])
+        for ai in 0usize..argv_n { json.StrVal(&mut bw, g_v21_body[0..g_v21_body.len], argv_b[ai].as_bytes()) }
+        json.ArrEnd(&mut bw, g_v21_body[0..g_v21_body.len])
+        json.ObjEnd(&mut bw, g_v21_body[0..g_v21_body.len])
+        if use_remote {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/functions", r_tok.as_bytes(), b"application/json", g_v21_body[0..bw.pos], g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) { return 1 }
+        let _ = cluster.LoadFunctions(cdir)
+        g_v21_out[0] = 0u8
+        let rc = cluster.FnDeploy(cdir, &mut t, g_v21_body[0..bw.pos], now_ms, g_v21_out[0..g_v21_out.len])
+        let saved = cluster.Save(cdir)
+        println("{}", str.from_bytes(g_v21_out[0..v21_cstr_len(g_v21_out[0..g_v21_out.len])]))
+        if rc == 0 && saved { return 0 }
+        return 1
+    }
+    if op == "invoke" {
+        if name.len == 0 { eprintln("usage: eusocia cluster fn invoke <name> [opts]"); return 2 }
+        if use_remote {
+            var pb: [256]u8
+            var pp = v21_append(pb[0..256], 0, b"/fn/")
+            pp = v21_append(pb[0..256], pp, name.as_bytes())
+            if fpath.len > 1 { pp = v21_append(pb[0..256], pp, fpath.as_bytes()) }
+            var hb: [512]u8
+            var hp = 0usize
+            if ce_type.len > 0 {
+                hp = v21_append(hb[0..512], hp, b"ce-type: ")
+                hp = v21_append(hb[0..512], hp, ce_type.as_bytes())
+                hp = v21_append(hb[0..512], hp, b"\r\n")
+            }
+            if ce_src.len > 0 {
+                hp = v21_append(hb[0..512], hp, b"ce-source: ")
+                hp = v21_append(hb[0..512], hp, ce_src.as_bytes())
+                hp = v21_append(hb[0..512], hp, b"\r\n")
+            }
+            if ce_id.len > 0 {
+                hp = v21_append(hb[0..512], hp, b"ce-id: ")
+                hp = v21_append(hb[0..512], hp, ce_id.as_bytes())
+                hp = v21_append(hb[0..512], hp, b"\r\n")
+            }
+            let rn = cluster.HttpCallWithHeadersTimeout(r_addr, method.as_bytes(), pb[0..pp], r_tok.as_bytes(), b"application/json", hb[0..hp], data.as_bytes(), g_v21_out[0..g_v21_out.len], &mut st, 30000u32)
+            if rn > 0 { print("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) { return 1 }
+        let _ = cluster.LoadFunctions(cdir)
+        let _ = cluster.LoadVolumes(cdir)
+        let _ = cluster.LoadSvcMesh(cdir)
+        let _ = cluster.GpuProbeLocal()
+        var rev_b: [48]u8
+        var rev_n = 0usize
+        var cold = false
+        var dur = 0i64
+        var olen = 0usize
+        let rc = cluster.FnInvoke(cdir, &mut t, name.as_bytes(), method.as_bytes(), fpath.as_bytes(), ce_type.as_bytes(), ce_src.as_bytes(), ce_id.as_bytes(), data.as_bytes(), now_ms, rev_b[0..48], &mut rev_n, &mut cold, &mut dur, g_v21_out[0..g_v21_out.len], &mut olen)
+        let _ = cluster.Save(cdir)
+        if olen > 0 { print("{}", str.from_bytes(g_v21_out[0..olen])) }
+        if rc == 0 { return 0 }
+        return 1
+    }
+    if op == "traffic" {
+        if name.len == 0 || split_s.len == 0 {
+            eprintln("usage: eusocia cluster fn traffic <name> --split r1=80,r2=20")
+            return 2
+        }
+        var bw = json.JsonInit(1024)
+        json.ObjBegin(&mut bw, g_v21_body[0..1024])
+        let sb = split_s.as_bytes()
+        var sp = 0usize
+        while sp < sb.len {
+            var ce = sp
+            while ce < sb.len && sb[ce] != 44u8 { ce = ce + 1 }
+            let pair = sb[sp..ce]
+            var eq = -1i64
+            for k in 0usize..pair.len { if pair[k] == 61u8 { eq = k as i64; break } }
+            if eq > 0 {
+                let rk = pair[0..eq as usize]
+                let rv = v21_parse_i64(str.from_bytes(pair[(eq as usize) + 1..pair.len]))
+                json.Key(&mut bw, g_v21_body[0..1024], rk)
+                json.I64Val(&mut bw, g_v21_body[0..1024], rv)
+            }
+            sp = ce + 1
+        }
+        json.ObjEnd(&mut bw, g_v21_body[0..1024])
+        if use_remote {
+            var pb: [160]u8
+            var pp = v21_append(pb[0..160], 0, b"/api/v1/functions/")
+            pp = v21_append(pb[0..160], pp, name.as_bytes())
+            pp = v21_append(pb[0..160], pp, b"/traffic")
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", pb[0..pp], r_tok.as_bytes(), b"application/json", g_v21_body[0..bw.pos], g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        let _ = cluster.LoadFunctions(cdir)
+        g_v21_out[0] = 0u8
+        let rc = cluster.FnSetTraffic(cdir, name.as_bytes(), g_v21_body[0..bw.pos], now_ms, g_v21_out[0..g_v21_out.len])
+        println("{}", str.from_bytes(g_v21_out[0..v21_cstr_len(g_v21_out[0..g_v21_out.len])]))
+        if rc == 0 { return 0 }
+        return 1
+    }
+    if op == "stats" {
+        if use_remote {
+            var pb: [160]u8
+            var pp = v21_append(pb[0..160], 0, b"/api/v1/functions/")
+            pp = v21_append(pb[0..160], pp, name.as_bytes())
+            pp = v21_append(pb[0..160], pp, b"/stats")
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", pb[0..pp], r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        let _ = cluster.LoadFunctions(cdir)
+        let n = cluster.FnWriteStatsJSON(name.as_bytes(), g_v21_out[0..g_v21_out.len])
+        if n == 0 { eprintln("eusocia cluster fn stats: not found: {}", name); return 1 }
+        println("{}", str.from_bytes(g_v21_out[0..n]))
+        return 0
+    }
+    if op == "rm" {
+        if use_remote {
+            var pb: [160]u8
+            var pp = v21_append(pb[0..160], 0, b"/api/v1/functions/")
+            pp = v21_append(pb[0..160], pp, name.as_bytes())
+            let _ = cluster.HttpCallFollowRedirect(r_addr, b"DELETE", pb[0..pp], r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        var t: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t) { return 1 }
+        let _ = cluster.LoadFunctions(cdir)
+        if !cluster.FnDelete(cdir, &mut t, name.as_bytes(), now_ms) { return 1 }
+        if !cluster.Save(cdir) { return 1 }
+        return 0
+    }
+    eprintln("eusocia cluster fn: unknown op {}", op)
+    return 2
+}
+
+func cmd_cluster_vol(start_i: usize, argc: usize) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster vol <create|list|put|get|snapshot|clone|sync|rm> [options]")
+        return 2
+    }
+    let op = os.argv(start_i)
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_mode = false
+    var snap_id = ""
+    var peer_id = ""
+    var from_file = ""
+    var pos: [4]str
+    var pn = 0usize
+    var i = start_i + 1
+    while i < argc {
+        let a = os.argv(i)
+        let mr = maybe_consume_mtls_flag(a, argc, &mut i)
+        if mr == 2 { eprintln("eusocia cluster vol: missing value for {}", a); return 2 }
+        if mr == 1 { i = i + 1; continue }
+        if a == "--local" { local_mode = true; i = i + 1; continue }
+        if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--dir=") { dir = str.slice(a, 6, a.len); i = i + 1; continue }
+        if a == "--server" && i + 1 < argc { server_addr = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--server=") { server_addr = str.slice(a, 9, a.len); i = i + 1; continue }
+        if a == "--token" && i + 1 < argc { token = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--token=") { token = str.slice(a, 8, a.len); i = i + 1; continue }
+        if a == "--snap" && i + 1 < argc { snap_id = os.argv(i + 1); i = i + 2; continue }
+        if a == "--peer" && i + 1 < argc { peer_id = os.argv(i + 1); i = i + 2; continue }
+        if a == "--file" && i + 1 < argc { from_file = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "-") { eprintln("eusocia cluster vol: unknown flag {}", a); return 2 }
+        if pn < 4 { pos[pn] = a; pn = pn + 1 }
+        i = i + 1
+    }
+
+    if local_mode && server_addr.len > 0 { eprintln("eusocia cluster vol: --local and --server cannot be used together"); return 2 }
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    let use_remote = v21_resolve_conn(dir, server_addr, token, local_mode, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    // Strict remote isolation: never fall back to local DeltaDB/FS when targeting a remote server.
+    if use_remote {
+        var st = 0i32
+        if op == "list" {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/volumes", r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "create" && pn >= 1 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_body[0..512])
+            json.Key(&mut bw, g_v21_body[0..512], b"name")
+            json.StrVal(&mut bw, g_v21_body[0..512], pos[0].as_bytes())
+            json.ObjEnd(&mut bw, g_v21_body[0..512])
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/volumes", r_tok.as_bytes(), b"application/json", g_v21_body[0..bw.pos], g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "put" && pn >= 2 && (from_file.len > 0 || pn >= 3) {
+            var payload: []u8 = b""
+            if from_file.len > 0 {
+                let fn_n = read_file_into(from_file, g_v21_file[0..g_v21_file.len])
+                if fn_n < 0 { eprintln("cannot read {}", from_file); return 1 }
+                payload = g_v21_file[0..fn_n as usize]
+            } else {
+                payload = pos[2].as_bytes()
+            }
+            var pb: [384]u8
+            var pp = v21_append(pb[0..384], 0, b"/api/v1/volumes/")
+            pp = v21_append(pb[0..384], pp, pos[0].as_bytes())
+            pp = v21_append(pb[0..384], pp, b"/files/")
+            pp = v21_append(pb[0..384], pp, pos[1].as_bytes())
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"PUT", pb[0..pp], r_tok.as_bytes(), b"application/octet-stream", payload, g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "get" && pn >= 2 {
+            var pb: [384]u8
+            var pp = v21_append(pb[0..384], 0, b"/api/v1/volumes/")
+            pp = v21_append(pb[0..384], pp, pos[0].as_bytes())
+            pp = v21_append(pb[0..384], pp, b"/files/")
+            pp = v21_append(pb[0..384], pp, pos[1].as_bytes())
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", pb[0..pp], r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if st >= 200 && st < 300 {
+                if rn > 0 { print("{}", str.from_bytes(g_v21_out[0..rn])) }
+                return 0
+            }
+            if rn > 0 { eprintln("{}", str.from_bytes(g_v21_out[0..rn])) }
+            return 1
+        }
+        if op == "snapshot" && pn >= 2 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_body[0..512])
+            json.Key(&mut bw, g_v21_body[0..512], b"id")
+            json.StrVal(&mut bw, g_v21_body[0..512], pos[1].as_bytes())
+            json.ObjEnd(&mut bw, g_v21_body[0..512])
+            var pb: [256]u8
+            var pp = v21_append(pb[0..256], 0, b"/api/v1/volumes/")
+            pp = v21_append(pb[0..256], pp, pos[0].as_bytes())
+            pp = v21_append(pb[0..256], pp, b"/snapshot")
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", pb[0..pp], r_tok.as_bytes(), b"application/json", g_v21_body[0..bw.pos], g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "clone" && pn >= 3 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_body[0..512])
+            json.Key(&mut bw, g_v21_body[0..512], b"snapshot")
+            json.StrVal(&mut bw, g_v21_body[0..512], pos[1].as_bytes())
+            json.Key(&mut bw, g_v21_body[0..512], b"target")
+            json.StrVal(&mut bw, g_v21_body[0..512], pos[2].as_bytes())
+            json.ObjEnd(&mut bw, g_v21_body[0..512])
+            var pb: [256]u8
+            var pp = v21_append(pb[0..256], 0, b"/api/v1/volumes/")
+            pp = v21_append(pb[0..256], pp, pos[0].as_bytes())
+            pp = v21_append(pb[0..256], pp, b"/clone")
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", pb[0..pp], r_tok.as_bytes(), b"application/json", g_v21_body[0..bw.pos], g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "sync" && pn >= 1 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_body[0..512])
+            json.Key(&mut bw, g_v21_body[0..512], b"peer_id")
+            json.StrVal(&mut bw, g_v21_body[0..512], peer_id.as_bytes())
+            json.Key(&mut bw, g_v21_body[0..512], b"snapshot")
+            json.StrVal(&mut bw, g_v21_body[0..512], snap_id.as_bytes())
+            json.ObjEnd(&mut bw, g_v21_body[0..512])
+            var pb: [256]u8
+            var pp = v21_append(pb[0..256], 0, b"/api/v1/volumes/")
+            pp = v21_append(pb[0..256], pp, pos[0].as_bytes())
+            pp = v21_append(pb[0..256], pp, b"/sync")
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", pb[0..pp], r_tok.as_bytes(), b"application/json", g_v21_body[0..bw.pos], g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "rm" && pn >= 1 {
+            var pb: [256]u8
+            var pp = v21_append(pb[0..256], 0, b"/api/v1/volumes/")
+            pp = v21_append(pb[0..256], pp, pos[0].as_bytes())
+            let _ = cluster.HttpCallFollowRedirect(r_addr, b"DELETE", pb[0..pp], r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        eprintln("eusocia cluster vol: invalid arguments for {}", op)
+        return 2
+    }
+
+    let _ = cluster.LoadVolumes(cdir)
+    if op == "list" {
+        let n = cluster.VolWriteListJSON(g_v21_out[0..g_v21_out.len])
+        println("{}", str.from_bytes(g_v21_out[0..n]))
+        return 0
+    }
+    if op == "create" && pn >= 1 {
+        if !cluster.VolCreate(cdir, pos[0].as_bytes(), b"k8d-admin", false, 0i64, now_ms) { eprintln("eusocia cluster vol create: failed"); return 1 }
+        println("{\"ok\":true,\"name\":\"{}\"}", pos[0])
+        return 0
+    }
+    if op == "put" && pn >= 2 && (from_file.len > 0 || pn >= 3) {
+        var payload: []u8 = b""
+        if from_file.len > 0 {
+            let fn_n = read_file_into(from_file, g_v21_file[0..g_v21_file.len])
+            if fn_n < 0 { eprintln("cannot read {}", from_file); return 1 }
+            payload = g_v21_file[0..fn_n as usize]
+        } else {
+            payload = pos[2].as_bytes()
+        }
+        if !cluster.VolPutFile(cdir, pos[0].as_bytes(), pos[1].as_bytes(), payload, now_ms) { eprintln("eusocia cluster vol put: failed"); return 1 }
+        println("{\"ok\":true}")
+        return 0
+    }
+    if op == "get" && pn >= 2 {
+        let gn = cluster.VolGetFile(cdir, pos[0].as_bytes(), pos[1].as_bytes(), g_v21_out[0..g_v21_out.len])
+        if gn < 0 { eprintln("eusocia cluster vol get: failed"); return 1 }
+        print("{}", str.from_bytes(g_v21_out[0..gn as usize]))
+        return 0
+    }
+    if op == "snapshot" && pn >= 2 {
+        var dig: [64]u8
+        if !cluster.VolSnapshot(cdir, pos[0].as_bytes(), pos[1].as_bytes(), now_ms, dig[0..64]) { eprintln("eusocia cluster vol snapshot: failed"); return 1 }
+        println("{\"ok\":true,\"sha256\":\"{}\"}", str.from_bytes(dig[0..64]))
+        return 0
+    }
+    if op == "clone" && pn >= 3 {
+        if !cluster.VolClone(cdir, pos[0].as_bytes(), pos[1].as_bytes(), pos[2].as_bytes(), b"k8d-admin", now_ms) { eprintln("eusocia cluster vol clone: failed"); return 1 }
+        println("{\"ok\":true}")
+        return 0
+    }
+    if op == "sync" && pn >= 1 {
+        let _ = cluster.LoadFedPeers(cdir)
+        var olen = 0usize
+        let st = cluster.VolSyncFromPeer(cdir, peer_id.as_bytes(), pos[0].as_bytes(), snap_id.as_bytes(), b"k8d-admin", now_ms, g_v21_out[0..4096], &mut olen)
+        println("{}", str.from_bytes(g_v21_out[0..olen]))
+        if st >= 200 && st < 300 { return 0 }
+        return 1
+    }
+    if op == "rm" && pn >= 1 {
+        if !cluster.VolDelete(cdir, pos[0].as_bytes()) { return 1 }
+        return 0
+    }
+    eprintln("eusocia cluster vol: invalid arguments for {}", op)
+    return 2
+}
+
+func cmd_cluster_svcmesh(start_i: usize, argc: usize) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia cluster svc-mesh <register|list|call|rm> [options]")
+        return 2
+    }
+    let op = os.argv(start_i)
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_mode = false
+    var name = ""
+    var kind = "http"
+    var target_s = ""
+    var peer = ""
+    var allow_cn = ""
+    var data = ""
+    var req_mtls = false
+    var i = start_i + 1
+    while i < argc {
+        let a = os.argv(i)
+        let mr = maybe_consume_mtls_flag(a, argc, &mut i)
+        if mr == 2 { eprintln("eusocia cluster svc-mesh: missing value for {}", a); return 2 }
+        if mr == 1 { i = i + 1; continue }
+        if a == "--local" { local_mode = true; i = i + 1; continue }
+        if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--dir=") { dir = str.slice(a, 6, a.len); i = i + 1; continue }
+        if a == "--server" && i + 1 < argc { server_addr = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--server=") { server_addr = str.slice(a, 9, a.len); i = i + 1; continue }
+        if a == "--token" && i + 1 < argc { token = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--token=") { token = str.slice(a, 8, a.len); i = i + 1; continue }
+        if a == "--name" && i + 1 < argc { name = os.argv(i + 1); i = i + 2; continue }
+        if a == "--kind" && i + 1 < argc { kind = os.argv(i + 1); i = i + 2; continue }
+        if a == "--target" && i + 1 < argc { target_s = os.argv(i + 1); i = i + 2; continue }
+        if a == "--peer" && i + 1 < argc { peer = os.argv(i + 1); i = i + 2; continue }
+        if a == "--allow-cn" && i + 1 < argc { allow_cn = os.argv(i + 1); i = i + 2; continue }
+        if a == "--data" && i + 1 < argc { data = os.argv(i + 1); i = i + 2; continue }
+        if a == "--require-mtls" { req_mtls = true; i = i + 1; continue }
+        if str.starts_with(a, "-") { eprintln("eusocia cluster svc-mesh: unknown flag {}", a); return 2 }
+        if name.len == 0 { name = a }
+        i = i + 1
+    }
+
+    if local_mode && server_addr.len > 0 { eprintln("eusocia cluster svc-mesh: --local and --server cannot be used together"); return 2 }
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    let use_remote = v21_resolve_conn(dir, server_addr, token, local_mode, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+
+    // Strict remote isolation: never fall back to local state when targeting a remote server.
+    if use_remote {
+        var st = 0i32
+        if op == "list" {
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/mesh/services", r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "register" {
+            if name.len == 0 { eprintln("eusocia cluster svc-mesh register: missing --name"); return 2 }
+            var bw = json.JsonInit(2048)
+            json.ObjBegin(&mut bw, g_v21_body[0..2048])
+            json.Key(&mut bw, g_v21_body[0..2048], b"name")
+            json.StrVal(&mut bw, g_v21_body[0..2048], name.as_bytes())
+            json.Key(&mut bw, g_v21_body[0..2048], b"kind")
+            json.StrVal(&mut bw, g_v21_body[0..2048], kind.as_bytes())
+            json.Key(&mut bw, g_v21_body[0..2048], b"target")
+            json.StrVal(&mut bw, g_v21_body[0..2048], target_s.as_bytes())
+            if peer.len > 0 { json.Key(&mut bw, g_v21_body[0..2048], b"peer_id"); json.StrVal(&mut bw, g_v21_body[0..2048], peer.as_bytes()) }
+            json.Key(&mut bw, g_v21_body[0..2048], b"require_mtls")
+            json.BoolVal(&mut bw, g_v21_body[0..2048], req_mtls)
+            if allow_cn.len > 0 {
+                json.Key(&mut bw, g_v21_body[0..2048], b"allowed_callers")
+                json.ArrBegin(&mut bw, g_v21_body[0..2048])
+                json.StrVal(&mut bw, g_v21_body[0..2048], allow_cn.as_bytes())
+                json.ArrEnd(&mut bw, g_v21_body[0..2048])
+            }
+            json.ObjEnd(&mut bw, g_v21_body[0..2048])
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/mesh/services", r_tok.as_bytes(), b"application/json", g_v21_body[0..bw.pos], g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "call" {
+            if name.len == 0 { eprintln("eusocia cluster svc-mesh call: missing service name"); return 2 }
+            var pb: [160]u8
+            var pp = v21_append(pb[0..160], 0, b"/api/v1/mesh/call/")
+            pp = v21_append(pb[0..160], pp, name.as_bytes())
+            let rn = cluster.HttpCallFollowRedirect(r_addr, b"POST", pb[0..pp], r_tok.as_bytes(), b"application/json", data.as_bytes(), g_v21_out[0..g_v21_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "rm" {
+            if name.len == 0 { eprintln("eusocia cluster svc-mesh rm: missing service name"); return 2 }
+            var pb: [160]u8
+            var pp = v21_append(pb[0..160], 0, b"/api/v1/mesh/services/")
+            pp = v21_append(pb[0..160], pp, name.as_bytes())
+            let _ = cluster.HttpCallFollowRedirect(r_addr, b"DELETE", pb[0..pp], r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        eprintln("eusocia cluster svc-mesh: invalid args for {}", op)
+        return 2
+    }
+
+    let _ = cluster.LoadSvcMesh(cdir)
+    if op == "list" {
+        let n = cluster.SvcMeshWriteListJSON(g_v21_out[0..g_v21_out.len])
+        println("{}", str.from_bytes(g_v21_out[0..n]))
+        return 0
+    }
+    if op == "register" {
+        if name.len == 0 { eprintln("eusocia cluster svc-mesh register: missing --name"); return 2 }
+        var bw = json.JsonInit(2048)
+        json.ObjBegin(&mut bw, g_v21_body[0..2048])
+        json.Key(&mut bw, g_v21_body[0..2048], b"name")
+        json.StrVal(&mut bw, g_v21_body[0..2048], name.as_bytes())
+        json.Key(&mut bw, g_v21_body[0..2048], b"kind")
+        json.StrVal(&mut bw, g_v21_body[0..2048], kind.as_bytes())
+        json.Key(&mut bw, g_v21_body[0..2048], b"target")
+        json.StrVal(&mut bw, g_v21_body[0..2048], target_s.as_bytes())
+        if peer.len > 0 { json.Key(&mut bw, g_v21_body[0..2048], b"peer_id"); json.StrVal(&mut bw, g_v21_body[0..2048], peer.as_bytes()) }
+        json.Key(&mut bw, g_v21_body[0..2048], b"require_mtls")
+        json.BoolVal(&mut bw, g_v21_body[0..2048], req_mtls)
+        if allow_cn.len > 0 {
+            json.Key(&mut bw, g_v21_body[0..2048], b"allowed_callers")
+            json.ArrBegin(&mut bw, g_v21_body[0..2048])
+            json.StrVal(&mut bw, g_v21_body[0..2048], allow_cn.as_bytes())
+            json.ArrEnd(&mut bw, g_v21_body[0..2048])
+        }
+        json.ObjEnd(&mut bw, g_v21_body[0..2048])
+        if !cluster.SvcMeshRegisterJSON(cdir, g_v21_body[0..bw.pos]) { eprintln("eusocia cluster svc-mesh register: failed"); return 1 }
+        println("{\"ok\":true}")
+        return 0
+    }
+    if op == "rm" {
+        if name.len == 0 { eprintln("eusocia cluster svc-mesh rm: missing service name"); return 2 }
+        if !cluster.SvcMeshDelete(cdir, name.as_bytes()) { return 1 }
+        return 0
+    }
+    eprintln("eusocia cluster svc-mesh: invalid args for {}", op)
+    return 2
+}
+
+func cmd_cluster_gpu(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env:ro, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_mode = false
+    var i = start_i
+    while i < argc {
+        let a = os.argv(i)
+        let mr = maybe_consume_mtls_flag(a, argc, &mut i)
+        if mr == 2 { eprintln("eusocia cluster gpu: missing value for {}", a); return 2 }
+        if mr == 1 { i = i + 1; continue }
+        if a == "--local" { local_mode = true; i = i + 1; continue }
+        if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--dir=") { dir = str.slice(a, 6, a.len); i = i + 1; continue }
+        if a == "--server" && i + 1 < argc { server_addr = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--server=") { server_addr = str.slice(a, 9, a.len); i = i + 1; continue }
+        if a == "--token" && i + 1 < argc { token = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--token=") { token = str.slice(a, 8, a.len); i = i + 1; continue }
+        i = i + 1
+    }
+    if local_mode && server_addr.len > 0 { eprintln("eusocia cluster gpu: --local and --server cannot be used together"); return 2 }
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    let use_remote = v21_resolve_conn(dir, server_addr, token, local_mode, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+    if use_remote {
+        var st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(r_addr, b"GET", b"/api/v1/gpus", r_tok.as_bytes(), b"", b"", g_v21_out[0..g_v21_out.len], &mut st)
+        if rn > 0 { println("{}", str.from_bytes(g_v21_out[0..rn])) }
+        if st >= 200 && st < 300 { return 0 }
+        return 1
+    }
+    let _ = cluster.GpuProbeLocal()
+    let n = cluster.WriteGpusJSON(now_ms, g_v21_out[0..g_v21_out.len])
+    println("{}", str.from_bytes(g_v21_out[0..n]))
+    return 0
+}
+
+func cmd_import(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+    if start_i + 1 >= argc || os.argv(start_i) != "k8s" {
+        eprintln("usage: eusocia import k8s <manifest.yaml> [--apply] [--skip-secrets] [--dir DIR] [--server ADDR] [--token TOK] [--local] [--no-mtls]")
+        return 2
+    }
+    let path = os.argv(start_i + 1)
+    var dir = "."
+    var server_addr = ""
+    var token = ""
+    var local_mode = false
+    var apply = false
+    var skip_secrets = false
+    var i = start_i + 2
+    while i < argc {
+        let a = os.argv(i)
+        let mr = maybe_consume_mtls_flag(a, argc, &mut i)
+        if mr == 2 { eprintln("eusocia import k8s: missing value for {}", a); return 2 }
+        if mr == 1 { i = i + 1; continue }
+        if a == "--apply" { apply = true; i = i + 1; continue }
+        if a == "--skip-secrets" { skip_secrets = true; i = i + 1; continue }
+        if a == "--local" { local_mode = true; i = i + 1; continue }
+        if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--dir=") { dir = str.slice(a, 6, a.len); i = i + 1; continue }
+        if a == "--server" && i + 1 < argc { server_addr = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--server=") { server_addr = str.slice(a, 9, a.len); i = i + 1; continue }
+        if a == "--token" && i + 1 < argc { token = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--token=") { token = str.slice(a, 8, a.len); i = i + 1; continue }
+        eprintln("eusocia import k8s: unexpected argument {}", a)
+        return 2
+    }
+    if local_mode && server_addr.len > 0 { eprintln("eusocia import k8s: --local and --server cannot be used together"); return 2 }
+    let rn = read_file_into(path, g_v21_file[0..g_v21_file.len])
+    if rn <= 0 { eprintln("eusocia import k8s: cannot read {}", path); return 1 }
+
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
+    var a_buf: [256]u8
+    var t_buf: [256]u8
+    var r_addr = ""
+    var r_tok = ""
+    let use_remote = v21_resolve_conn(dir, server_addr, token, local_mode, a_buf[0..256], t_buf[0..256], &mut r_addr, &mut r_tok)
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    if use_remote && !apply {
+        var st = 0i32
+        let out_n = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/import/k8s", r_tok.as_bytes(), b"application/yaml", g_v21_file[0..rn as usize], g_v21_out[0..g_v21_out.len], &mut st)
+        if out_n > 0 { println("{}", str.from_bytes(g_v21_out[0..out_n])) }
+        if st >= 200 && st < 300 { return 0 }
+        return 1
+    }
+
+    let out_n = cluster.K8sImportYAML(g_v21_file[0..rn as usize], g_v21_out[0..g_v21_out.len])
+    if out_n == 0 { eprintln("eusocia import k8s: parse failed"); return 1 }
+    var apply_failed = false
+    if apply {
+        let doc = g_v21_out[0..out_n]
+        let rf = json.Field(doc, b"resources")
+        if rf.err != 0 || rf.val.start >= doc.len || doc[rf.val.start] != 91u8 {
+            eprintln("eusocia import k8s --apply: invalid resources payload")
+            return 1
+        }
+        var t: cluster.Tables
+        if !use_remote {
+            if !cluster.LoadOrInit(cdir, &mut t) {
+                eprintln("eusocia import k8s --apply: failed to load cluster state in {}", cdir)
+                return 1
+            }
+            let _ = cluster.LoadFunctions(cdir)
+            let _ = cluster.GpuProbeLocal()
+        }
+        var p = json.SkipWs(doc, rf.val.start + 1)
+        while p < rf.val.end && doc[p] != 93u8 {
+            if doc[p] == 44u8 { p = json.SkipWs(doc, p + 1); continue }
+            let rv = json.ReadValue(doc, p)
+            if rv.err != 0 { apply_failed = true; break }
+            let robj = doc[rv.val.start..rv.val.end]
+            p = json.SkipWs(doc, rv.val.end)
+            let kf = json.Field(robj, b"kind")
+            let sf = json.Field(robj, b"spec")
+            if kf.err != 0 || sf.err != 0 {
+                eprintln("eusocia import k8s --apply: malformed resource entry")
+                apply_failed = true
+                continue
+            }
+            var kraw = robj[kf.val.start..kf.val.end]
+            if kraw.len >= 2 && kraw[0] == 34u8 && kraw[kraw.len - 1] == 34u8 {
+                kraw = kraw[1..kraw.len - 1]
+            }
+            let spec = robj[sf.val.start..sf.val.end]
+            let ks = str.from_bytes(kraw)
+            if ks == "function" {
+                if use_remote {
+                    var st = 0i32
+                    let _ = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/functions", r_tok.as_bytes(), b"application/json", spec, g_v21_body[0..g_v21_body.len], &mut st)
+                    if st < 200 || st >= 300 {
+                        eprintln("eusocia import k8s --apply: function deploy failed (HTTP {})", st)
+                        apply_failed = true
+                    }
+                } else {
+                    g_v21_body[0] = 0u8
+                    if cluster.FnDeploy(cdir, &mut t, spec, now_ms, g_v21_body[0..g_v21_body.len]) != 0 {
+                        eprintln("eusocia import k8s --apply: function deploy failed: {}", str.from_bytes(g_v21_body[0..v21_cstr_len(g_v21_body[0..g_v21_body.len])]))
+                        apply_failed = true
+                    }
+                }
+            } else if ks == "job" {
+                if use_remote {
+                    var st = 0i32
+                    let jr = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/jobs/submit", r_tok.as_bytes(), b"application/json", spec, g_v21_body[0..g_v21_body.len], &mut st)
+                    if st < 200 || st >= 300 || cluster.BytesHasSub(g_v21_body[0..jr], b"\"status\":\"domain_failed\"") {
+                        eprintln("eusocia import k8s --apply: job submit failed (HTTP {})", st)
+                        apply_failed = true
+                    }
+                } else {
+                    g_v21_body[0] = 0u8
+                    if cluster.SubmitJobJSON(cdir, &mut t, spec, now_ms, g_v21_body[0..g_v21_body.len]) != 0 {
+                        eprintln("eusocia import k8s --apply: job submit failed: {}", str.from_bytes(g_v21_body[0..v21_cstr_len(g_v21_body[0..g_v21_body.len])]))
+                        apply_failed = true
+                    }
+                }
+            } else if ks == "cron" {
+                var cname_b: [128]u8
+                var cname_n = 0usize
+                var civ_ms = 0i64
+                if use_remote {
+                    var st = 0i32
+                    let _ = cluster.HttpCallFollowRedirect(r_addr, b"POST", b"/api/v1/cron", r_tok.as_bytes(), b"application/json", spec, g_v21_body[0..g_v21_body.len], &mut st)
+                    if st < 200 || st >= 300 {
+                        eprintln("eusocia import k8s --apply: cron apply failed (HTTP {})", st)
+                        apply_failed = true
+                    }
+                } else if !cluster.CreateCronJobFromJSON(&mut t, spec, cname_b[0..128], &mut cname_n, &mut civ_ms) {
+                    eprintln("eusocia import k8s --apply: cron resource requires explicit interval_ms/every_seconds and command/argv")
+                    apply_failed = true
+                }
+            } else if ks == "secret" {
+                if !skip_secrets {
+                    eprintln("eusocia import k8s --apply: redacted secret requires manual `eusocia cluster secret set` (or pass --skip-secrets)")
+                    apply_failed = true
+                }
+            } else {
+                eprintln("eusocia import k8s --apply: unsupported resource kind '{}'", ks)
+                apply_failed = true
+            }
+        }
+        if !use_remote && !cluster.Save(cdir) {
+            eprintln("eusocia import k8s --apply: failed to persist cluster state")
+            apply_failed = true
+        }
+    }
+    println("{}", str.from_bytes(g_v21_out[0..out_n]))
+    if apply_failed { return 1 }
+    return 0
+}

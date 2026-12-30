@@ -1836,7 +1836,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
             eprintln("eusocia cluster self-check failed (code {})", rc)
             return 1
         }
-        println("eusocia cluster self-check ok (deltadb-v0.6.0, 9 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm verified)")
+        println("eusocia cluster self-check ok (deltadb-v0.8.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
         return 0
     }
     if sub == "doctor" {
@@ -1862,6 +1862,10 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "ca" { return cmd_cluster_ca(i, argc) }
     if sub == "join" { return cmd_cluster_join(i, argc) }
     if sub == "fed" { return cmd_cluster_fed(i, argc) }
+    if sub == "fn" { return cmd_cluster_fn(i, argc) }
+    if sub == "vol" { return cmd_cluster_vol(i, argc) }
+    if sub == "svc-mesh" { return cmd_cluster_svcmesh(i, argc) }
+    if sub == "gpu" { return cmd_cluster_gpu(i, argc) }
     if sub == "rollout" { return cmd_cluster_rollout(i, argc) }
     if sub == "9p" { return cmd_cluster_9p(i, argc) }
     if sub == "cpu" { return cmd_cluster_cpu(i, argc) }

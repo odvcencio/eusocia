@@ -1,13 +1,13 @@
 [package]
 name = "eusocia"
 module = "github.com/odvcencio/eusocia"
-version = "0.10.2"
+version = "0.11.0"
 edition = "2026"
 
 [dependencies]
-deltadb = "github.com/odvcencio/deltadb@v0.6.0"
-kudanetes = "github.com/odvcencio/kudanetes@v0.20.0"
-shimu = "github.com/odvcencio/shimu@v0.6.1"
+deltadb = "github.com/odvcencio/deltadb@v0.8.0"
+kudanetes = "github.com/odvcencio/kudanetes@v0.21.0"
+shimu = "github.com/odvcencio/shimu@v0.8.1"
 
 [targets]
 enabled = ["bin"]
