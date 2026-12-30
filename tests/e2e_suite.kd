@@ -554,7 +554,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if !must_ok("cluster self-check", b, csc[0..2], &mut out_n) { return 1 }
     var csc_st: [3]str; csc_st[0] = "cluster"; csc_st[1] = "status"; csc_st[2] = "--json"
     if !must_ok("cluster status --json", b, csc_st[0..3], &mut out_n) { return 1 }
-    if !b_has(g_out[0..out_n], b"\"tables\":15") || !b_has(g_out[0..out_n], b"\"secrets\":0") { return fail("expected 15 cluster tables including secrets", g_out[0..out_n]) }
+    if !b_has(g_out[0..out_n], b"\"tables\":16") || !b_has(g_out[0..out_n], b"\"secrets\":0") || !b_has(g_out[0..out_n], b"\"cert_revocations\":0") { return fail("expected 16 cluster tables including secrets and cert_revocations", g_out[0..out_n]) }
 
     var cdir_b: [512]u8
     let cdir = join_p(tmp, b"clust", cdir_b[0..512])
@@ -664,7 +664,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     }
     // WebMCP JSON-RPC: inspect_cluster, get_cluster_events & -32009 revision conflict
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_cluster\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
-    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":15") || !b_has(g_http[0..hn], b"\"secrets\":1") {
+    if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":16") || !b_has(g_http[0..hn], b"\"secrets\":1") || !b_has(g_http[0..hn], b"\"cert_revocations\":0") {
         kill_bg(ui_pid)
         return fail("MCP inspect_cluster", g_http[0..hn])
     }
@@ -898,11 +898,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.18.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.20.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.18.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable v0.20.0 cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1256,28 +1256,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster exec expected exit code 7", g_out[0..out_n])
         }
 
-        // 13l. v0.18.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
+        // 13l. v0.20.0 `eusocia doctor` (live version/repos/last_event) & `eusocia cluster top` (text, --json, --local)
         var lc_doc_j: [4]str
         lc_doc_j[0] = "doctor"; lc_doc_j[1] = "--dir"; lc_doc_j[2] = lc_dir; lc_doc_j[3] = "--format=json"
-        if !must_ok("doctor v0.18.0 live json", b, lc_doc_j[0..4], &mut out_n) {
+        if !must_ok("doctor v0.20.0 live json", b, lc_doc_j[0..4], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.18.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.20.0\"") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.18.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor v0.20.0 json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.18.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor v0.20.0 live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.18.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.20.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.18.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor v0.20.0 text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -1979,11 +1979,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         }
 
         // Unseal with 2 of 3 shares (share 0 and share 2).
-        var lv_unseal: [7]str
+        // While Vault is sealed, kudanetes v0.20 wipes in-memory PKI signer keys so unseal runs with --no-mtls.
+        var lv_unseal: [8]str
         lv_unseal[0] = "cluster"; lv_unseal[1] = "vault"; lv_unseal[2] = "unseal"
         lv_unseal[3] = str.from_bytes(vsh[0][0..vsh_l[0]])
-        lv_unseal[4] = "--dir"; lv_unseal[5] = lv_dir; lv_unseal[6] = "--json"
-        if !must_ok("cluster vault unseal share 1", b, lv_unseal[0..7], &mut out_n) {
+        lv_unseal[4] = "--dir"; lv_unseal[5] = lv_dir; lv_unseal[6] = "--no-mtls"; lv_unseal[7] = "--json"
+        if !must_ok("cluster vault unseal share 1", b, lv_unseal[0..8], &mut out_n) {
             let _ = run_cmd(b, lv_down[0..4], &mut out_n)
             return 1
         }
@@ -1992,7 +1993,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("vault unseal share 1 should stay sealed", g_out[0..out_n])
         }
         lv_unseal[3] = str.from_bytes(vsh[2][0..vsh_l[2]])
-        if !must_ok("cluster vault unseal share 2", b, lv_unseal[0..7], &mut out_n) {
+        if !must_ok("cluster vault unseal share 2", b, lv_unseal[0..8], &mut out_n) {
             let _ = run_cmd(b, lv_down[0..4], &mut out_n)
             return 1
         }
@@ -2220,7 +2221,178 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("expected peer_cn worker-eus-test with explicit mTLS cert", g_out[0..out_n])
         }
 
+        // v0.20.0 `eusocia cluster ca join-token`, `crl`, `rotate` against --mtls-only k8d.
+        var ca_jt: [7]str
+        ca_jt[0] = "cluster"; ca_jt[1] = "ca"; ca_jt[2] = "join-token"
+        ca_jt[3] = "--node-hint"; ca_jt[4] = "worker-fed"
+        ca_jt[5] = "--dir"; ca_jt[6] = mtls_dir
+        if !must_ok("cluster ca join-token", b, ca_jt[0..7], &mut out_n) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"join_token") {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("cluster ca join-token missing join_token field", g_out[0..out_n])
+        }
+
+        var ca_crl: [5]str
+        ca_crl[0] = "cluster"; ca_crl[1] = "ca"; ca_crl[2] = "crl"
+        ca_crl[3] = "--dir"; ca_crl[4] = mtls_dir
+        if !must_ok("cluster ca crl", b, ca_crl[0..5], &mut out_n) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return 1
+        }
+        if out_n == 0 || g_out[0] != 91u8 {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("cluster ca crl expected JSON array", g_out[0..out_n])
+        }
+
+        var ca_rot: [5]str
+        ca_rot[0] = "cluster"; ca_rot[1] = "ca"; ca_rot[2] = "rotate"
+        ca_rot[3] = "--dir"; ca_rot[4] = mtls_dir
+        if !must_ok("cluster ca rotate", b, ca_rot[0..5], &mut out_n) {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"rotated\":true") {
+            let _ = run_cmd(b, mtls_down[0..4], &mut out_n)
+            return fail("cluster ca rotate missing rotated:true", g_out[0..out_n])
+        }
+
         if !must_ok("mtls-only cluster down", b, mtls_down[0..4], &mut out_n) { return 1 }
+
+        // 13y. v0.20.0 pure `emit --target kudanetes --fed-*` and live 2-cluster federation.
+        var emit_fed: [11]str
+        emit_fed[0] = "emit"; emit_fed[1] = "--target"; emit_fed[2] = "kudanetes"
+        emit_fed[3] = "--fed-region"; emit_fed[4] = "us-west"
+        emit_fed[5] = "--fed-tier"; emit_fed[6] = "gpu"
+        emit_fed[7] = "--fed-max-cost-micros"; emit_fed[8] = "1000"
+        emit_fed[9] = "--fed-spillover"
+        emit_fed[10] = "examples/release.eus"
+        if !must_ok("emit --target kudanetes --fed-*", b, emit_fed[0..11], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"federation\"") ||
+           !b_has(g_out[0..out_n], b"\"regions\":[\"us-west\"]") ||
+           !b_has(g_out[0..out_n], b"\"tier\":\"gpu\"") ||
+           !b_has(g_out[0..out_n], b"\"max_cost_micros\":1000") ||
+           !b_has(g_out[0..out_n], b"\"spillover\":true") {
+            return fail("emit --target kudanetes --fed-* missing federation JSON fields", g_out[0..out_n])
+        }
+
+        var fed_a_b: [512]u8
+        let fed_a = join_p(tmp, b"eus_fed_a", fed_a_b[0..512])
+        var fed_b_b: [512]u8
+        let fed_b = join_p(tmp, b"eus_fed_b", fed_b_b[0..512])
+        var rm_args: [4]str
+        rm_args[0] = "-rf"; rm_args[1] = fed_a; rm_args[2] = fed_b; rm_args[3] = ""
+        let _ = proc.run("/bin/rm", rm_args[0..3], b"", g_out[0..g_out.len], &mut out_n, 10000)
+        let _ = fs.mkdir_all(fed_a)
+        let _ = fs.mkdir_all(fed_b)
+
+        var fed_a_up: [15]str
+        fed_a_up[0] = "cluster"; fed_a_up[1] = "up"; fed_a_up[2] = "--detach"
+        fed_a_up[3] = "--cluster-id"; fed_a_up[4] = "fed-a"
+        fed_a_up[5] = "--region"; fed_a_up[6] = "us-east"
+        fed_a_up[7] = "--tier"; fed_a_up[8] = "cpu"
+        fed_a_up[9] = "--mtls-only"; fed_a_up[10] = "--no-auth"
+        fed_a_up[11] = "--dir"; fed_a_up[12] = fed_a
+        fed_a_up[13] = "--listen"; fed_a_up[14] = "127.0.0.1:19611"
+        var fed_a_down: [4]str
+        fed_a_down[0] = "cluster"; fed_a_down[1] = "down"; fed_a_down[2] = "--dir"; fed_a_down[3] = fed_a
+
+        var fed_b_up: [15]str
+        fed_b_up[0] = "cluster"; fed_b_up[1] = "up"; fed_b_up[2] = "--detach"
+        fed_b_up[3] = "--cluster-id"; fed_b_up[4] = "fed-b"
+        fed_b_up[5] = "--region"; fed_b_up[6] = "us-west"
+        fed_b_up[7] = "--tier"; fed_b_up[8] = "gpu"
+        fed_b_up[9] = "--mtls-only"; fed_b_up[10] = "--no-auth"
+        fed_b_up[11] = "--dir"; fed_b_up[12] = fed_b
+        fed_b_up[13] = "--listen"; fed_b_up[14] = "127.0.0.1:19612"
+        var fed_b_down: [4]str
+        fed_b_down[0] = "cluster"; fed_b_down[1] = "down"; fed_b_down[2] = "--dir"; fed_b_down[3] = fed_b
+
+        if !must_ok("fed cluster A up --detach", b, fed_a_up[0..15], &mut out_n) { return 1 }
+        if !must_ok("fed cluster B up --detach", b, fed_b_up[0..15], &mut out_n) {
+            let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
+            return 1
+        }
+
+        var fed_b_ca_b: [600]u8
+        let fed_b_ca = join_p(fed_b, b".k8d/pki/ca.pem", fed_b_ca_b[0..600])
+        var fed_a_ca_b: [600]u8
+        let fed_a_ca = join_p(fed_a, b".k8d/pki/ca.pem", fed_a_ca_b[0..600])
+        var fed_peer: [17]str
+        fed_peer[0] = "cluster"; fed_peer[1] = "fed"; fed_peer[2] = "peer"
+        fed_peer[3] = "--dir"; fed_peer[4] = fed_a
+        fed_peer[5] = "--id"; fed_peer[6] = "fed-b"
+        fed_peer[7] = "--endpoint"; fed_peer[8] = "127.0.0.1:19612"
+        fed_peer[9] = "--ca-file"; fed_peer[10] = fed_b_ca
+        fed_peer[11] = "--region"; fed_peer[12] = "us-west"
+        fed_peer[13] = "--tier"; fed_peer[14] = "gpu"
+        fed_peer[15] = "--cost-micros"; fed_peer[16] = "500"
+        if !must_ok("cluster fed peer A->B", b, fed_peer[0..17], &mut out_n) {
+            let _ = run_cmd(b, fed_b_down[0..4], &mut out_n)
+            let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
+            return 1
+        }
+        var fed_peer_b: [17]str
+        fed_peer_b[0] = "cluster"; fed_peer_b[1] = "fed"; fed_peer_b[2] = "peer"
+        fed_peer_b[3] = "--dir"; fed_peer_b[4] = fed_b
+        fed_peer_b[5] = "--id"; fed_peer_b[6] = "fed-a"
+        fed_peer_b[7] = "--endpoint"; fed_peer_b[8] = "127.0.0.1:19611"
+        fed_peer_b[9] = "--ca-file"; fed_peer_b[10] = fed_a_ca
+        fed_peer_b[11] = "--region"; fed_peer_b[12] = "us-east"
+        fed_peer_b[13] = "--tier"; fed_peer_b[14] = "cpu"
+        fed_peer_b[15] = "--cost-micros"; fed_peer_b[16] = "200"
+        if !must_ok("cluster fed peer B->A", b, fed_peer_b[0..17], &mut out_n) {
+            let _ = run_cmd(b, fed_b_down[0..4], &mut out_n)
+            let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
+            return 1
+        }
+
+        var fed_probe: [5]str
+        fed_probe[0] = "cluster"; fed_probe[1] = "fed"; fed_probe[2] = "probe"
+        fed_probe[3] = "--dir"; fed_probe[4] = fed_a
+        if !must_ok("cluster fed probe", b, fed_probe[0..5], &mut out_n) {
+            let _ = run_cmd(b, fed_b_down[0..4], &mut out_n)
+            let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"healthy\":1") {
+            let saved_n = b_copy(g_http[0..g_http.len], g_out[0..out_n])
+            let _ = run_cmd(b, fed_b_down[0..4], &mut out_n)
+            let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
+            return fail("cluster fed probe expected healthy:1", g_http[0..saved_n])
+        }
+
+        var fed_job_b: [600]u8
+        let fed_job_path = join_p(tmp, b"fed_job.json", fed_job_b[0..600])
+        let fed_job_json = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"fed-smoke\",\"mode\":\"dag\",\"allowlist\":\"*\",\"budget_micros\":5000,\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"FED_E2E_OK\"],\"cost_micros\":100}]}"
+        let _ = fs.write_file(fed_job_path, fed_job_json)
+
+        var fed_disp: [13]str
+        fed_disp[0] = "cluster"; fed_disp[1] = "fed"; fed_disp[2] = "dispatch"
+        fed_disp[3] = fed_job_path
+        fed_disp[4] = "--dir"; fed_disp[5] = fed_a
+        fed_disp[6] = "--region"; fed_disp[7] = "us-west"
+        fed_disp[8] = "--tier"; fed_disp[9] = "gpu"
+        fed_disp[10] = "--max-cost-micros"; fed_disp[11] = "1000"
+        fed_disp[12] = "--spillover"
+        if !must_ok("cluster fed dispatch", b, fed_disp[0..13], &mut out_n) {
+            let _ = run_cmd(b, fed_b_down[0..4], &mut out_n)
+            let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") ||
+           !b_has(g_out[0..out_n], b"\"executed_on\":\"fed-b\"") ||
+           !b_has(g_out[0..out_n], b"FED_E2E_OK") {
+            let saved_n = b_copy(g_http[0..g_http.len], g_out[0..out_n])
+            let _ = run_cmd(b, fed_b_down[0..4], &mut out_n)
+            let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
+            return fail("cluster fed dispatch unexpected response", g_http[0..saved_n])
+        }
+
+        let _ = run_cmd(b, fed_b_down[0..4], &mut out_n)
+        let _ = run_cmd(b, fed_a_down[0..4], &mut out_n)
     }
 
     println("ALL PURE-KUDA E2E TESTS PASSED")
