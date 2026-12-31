@@ -414,6 +414,16 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         return fail("partitions.eus output", g_out[0..out_n])
     }
 
+    // Neither exec can finish until its peer has started.
+    var pair_buf: [512]u8
+    let pair_eus = join_p(tmp, b"pair.eus", pair_buf[..])
+    let _ = fs.write_file(pair_eus, b"swarm \"pair\" {\n  concurrency = 2\n  exec \"birch\" {\n    timeout = 0ms\n    argv = [\"/bin/sh\", \"-c\", \"touch birch.ready && for i in $(seq 1 100); do if test -f cedar.ready; then echo birch-joined; exit 0; fi; sleep 0.02; done; exit 1\"]\n  }\n  exec \"cedar\" {\n    timeout = 0ms\n    argv = [\"/bin/sh\", \"-c\", \"touch cedar.ready && for i in $(seq 1 100); do if test -f birch.ready; then echo cedar-joined; exit 0; fi; sleep 0.02; done; exit 1\"]\n  }\n  exec \"done\" {\n    after birch\n    timeout = 0ms\n    argv = [\"/bin/echo\", \"peer-complete\"]\n  }\n}\n")
+    rpipe[5] = pair_eus
+    if !must_ok("run concurrent exec pair", b, rpipe[..], &mut out_n) { return 1 }
+    if !b_has(g_out[..out_n], b"birch-joined") || !b_has(g_out[..out_n], b"cedar-joined") || !b_has(g_out[..out_n], b"peer-complete") {
+        return fail("concurrent exec did not finish both workers and dependent", g_out[..out_n])
+    }
+
     var race_buf: [512]u8
     let race_eus = join_p(tmp, b"race.eus", race_buf[0..512])
     let _ = fs.write_file(race_eus, b"race \"r\" {\n  exec \"win\" { argv = [\"echo\", \"won\"] }\n  exec \"lose\" { argv = [\"false\"] }\n}\n")

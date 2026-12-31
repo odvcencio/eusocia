@@ -8,6 +8,7 @@ import (
     eusocia.dataset
     eusocia.diag
     eusocia.dialect
+    eusocia.engine
     eusocia.explain
     eusocia.history
     eusocia.ir
@@ -33,6 +34,12 @@ var g_big_webhook: [24576]u8
 var g_unit_snap: [262144]u8
 
 func test_units() -> i32 {
+    if engine.LocalTimeoutMs(false, 0) != 60000 { return 121 }
+    if engine.LocalTimeoutMs(true, 0) != 0 { return 122 }
+    if engine.LocalTimeoutMs(true, 1) != 1 { return 123 }
+    if engine.LocalTimeoutMs(true, 1000001) != 2 { return 124 }
+    if engine.LocalTimeoutMs(true, 90000000000i64) != 90000 { return 125 }
+    if engine.LocalTimeoutMs(true, 9223372036854775807i64) != 2147483647 { return 126 }
     let m1 = units.ParseMoneyUSD("$12.50")
     if m1.Status != units.Status.OK || m1.Micros != 12500000 { return 101 }
     let m2 = units.ParseMoneyUSD("-$0.000001")

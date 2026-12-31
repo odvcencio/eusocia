@@ -489,7 +489,17 @@ func has_live_worker_origin(needle: []u8) -> bool uses /fs:ro {
     return false
 }
 
-func run_argv_scrubbed(bin: str, args: []str, work_dir: str, idemp_len: usize, origin_len: usize, mut out_len: &mut usize) -> i32 uses /proc:exec {
+// Preserve the historical minute when omitted. Explicit zero follows
+// proc.run semantics. Round positive fractions up so they never disable
+// the timeout, and saturate before narrowing to the process API's i32.
+func LocalTimeoutMs(has_timeout: bool, ns: i64) -> i32 {
+    if !has_timeout || ns < 0 { return 60000 }
+    if ns == 0 { return 0 }
+    if ns >= 2147483647000000i64 { return 2147483647 }
+    return ((ns + 999999) / 1000000) as i32
+}
+
+func run_argv_scrubbed(bin: str, args: []str, timeout_ms: i32, work_dir: str, idemp_len: usize, origin_len: usize, mut out_len: &mut usize) -> i32 uses /proc:exec {
     var wrap: [80]str
     var wn = 0usize
     // GNU env options (-u, -C) must precede NAME=VALUE assignments and command.
@@ -523,7 +533,7 @@ func run_argv_scrubbed(bin: str, args: []str, work_dir: str, idemp_len: usize, o
         }
     }
     var n = 0usize
-    let rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_cmd_out[0..g_cmd_out.len], &mut n, 60000) ?? -1i32
+    let rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_cmd_out[0..g_cmd_out.len], &mut n, timeout_ms) ?? -1i32
     *out_len = n
     return rc
 }
@@ -585,6 +595,7 @@ func exec_single_node(
     bind_cnt: usize,
     loop_iter: usize,
 ) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+    let timeout_ms = LocalTimeoutMs(n.Controls.HasTimeout, n.Controls.TimeoutNs)
     let nid = ir.GetBytes(p, n.ID)
     let kn = ir.GetStr(p, n.KindName)
 
@@ -830,7 +841,7 @@ func exec_single_node(
         let kb_env = os.env("KUDA") ?? ""
         if kb_env.len > 0 { kbin = kb_env }
         try_idx = 1u32
-        exit_code = run_argv_scrubbed(kbin, kargs[0..kc], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
+        exit_code = run_argv_scrubbed(kbin, kargs[0..kc], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
     } else {
         let argv_ex = find_attr(p, n, "argv")
         let cmd_ex = find_attr(p, n, "command")
@@ -860,14 +871,14 @@ func exec_single_node(
                         tail[tn] = arg_strs[k]
                         tn = tn + 1
                     }
-                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
+                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
                 }
             } else if cmd_ex != ir.NONE_IDX {
                 let cmd_str = resolve_expr_str(p, st, opts, cmd_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
                 var sargs: [2]str
                 sargs[0] = "-c"
                 sargs[1] = cmd_str
-                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
+                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
             } else {
                 exit_code = 0
             }
@@ -892,13 +903,13 @@ func exec_single_node(
                     var tail: [31]str
                     var tn = 0usize
                     for k in 1usize..arg_cnt { tail[tn] = arg_strs[k]; tn = tn + 1 }
-                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
+                    exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
                 }
             } else if fb_cmd != ir.NONE_IDX {
                 var sargs: [2]str
                 sargs[0] = "-c"
                 sargs[1] = resolve_expr_str(p, st, opts, fb_cmd, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
-                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
+                exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
             }
         }
     }
@@ -1291,6 +1302,7 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
 
     // 2. General DAG execution for remaining nodes and topological Loop/Race regions.
     if !handled_special {
+        let width = literal_width(p, opts)
         var reg_done: [64]bool
         for ri in 0usize..64 { reg_done[ri] = false }
         var progress = true
@@ -1337,6 +1349,8 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
                 progress = true
             }
             if final_rc != 0 { break }
+            var wave: [32]usize
+            var selected = 0usize
             for i in 0usize..p.NodeCount {
                 let n = p.Nodes[i]
                 if find_special_region_by_id(p, ir.GetBytes(p, n.RegionID)) >= 0 { continue }
@@ -1365,6 +1379,12 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
                     break
                 }
                 if !deps_ready { continue }
+                if width > 1 {
+                    wave[selected] = i
+                    selected += 1
+                    if selected == width { break }
+                    continue
+                }
                 let rc = exec_single_node(p, &n, st, opts, b"", b"", 0, 0, 0)
                 if rc == 2 {
                     journal.ReleaseClaim(opts.RunsDir, run_id)
@@ -1375,6 +1395,10 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
                     progress = false
                     break
                 }
+                progress = true
+            }
+            if selected > 0 && final_rc == 0 {
+                final_rc = run_literal_wave(p, st, opts, wave[..selected])
                 progress = true
             }
             if all_done || final_rc != 0 { break }

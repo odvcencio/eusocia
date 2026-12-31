@@ -1,0 +1,142 @@
+pkg engine
+
+import (
+    eusocia.ir
+    eusocia.journal
+)
+
+// Independent literal exec steps with explicit unlimited timeouts can run
+// together. Keep dynamic arguments, policies and recovery on the general
+// executor, where they can inspect all the preceding journal entries.
+func literal_width(p: &ir.Program, opts: &RunOptions) -> usize {
+    if opts.ResumeExisting || p.NodeCount < 2 || g_all_secret_cnt != 0 { return 0 }
+    let region = p.Nodes[0].RegionID
+    var width = 0usize
+    for i in 0..p.RegionCount {
+        let r = p.Regions[i]
+        let c = r.Controls
+        if r.Kind != ir.RegionKind.Graph || r.HasCollection || c.HasBudget || c.HasCondition || c.HasTimeout || c.HasRetry || c.HasFallback || c.HasCache { return 0 }
+        if c.HasConcurrency {
+            if !ir.StrEq(p, region, r.ID) || c.Concurrency < 2 || c.Concurrency > 32 { return 0 }
+            width = c.Concurrency as usize
+        }
+    }
+    if width == 0 { return 0 }
+    for i in 0..p.NodeCount {
+        let n = p.Nodes[i]
+        let c = n.Controls
+        if !ir.StrEq(p, n.RegionID, region) || !ir.StrEqLit(p, n.KindDialect, "core") || !ir.StrEqLit(p, n.KindName, "exec") || n.ClaimCount != 0 { return 0 }
+        for j in 0u32..n.ConfigCount {
+            let name = ir.GetStr(p, p.Attrs[(n.ConfigStart + j) as usize].Name)
+            if name != "argv" && name != "timeout" && name != "after" { return 0 }
+        }
+        if !c.HasTimeout || c.TimeoutNs != 0 || c.HasRetry || c.HasCondition || c.HasBudget || c.HasFallback || c.HasCache { return 0 }
+        let idx = find_attr(p, &n, "argv")
+        if idx == ir.NONE_IDX { return 0 }
+        let list = p.Exprs[idx as usize]
+        if list.Kind != ir.ExprKind.List || list.ArgCount < 1 || list.ArgCount > 32 { return 0 }
+        for j in 0u32..list.ArgCount {
+            let ex = p.Exprs[p.ExprArgs[(list.ArgStart + j) as usize] as usize]
+            if ex.Kind != ir.ExprKind.Literal || ex.LitIdx == ir.NONE_IDX || p.Values[ex.LitIdx as usize].Kind != ir.ValueKind.String { return 0 }
+        }
+    }
+    return width
+}
+
+struct LiveExec {
+    pid: i32,
+    pipe: i32,
+    node: usize,
+    slot: usize,
+}
+
+func launch_literal(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, i: usize) -> LiveExec uses /proc:exec, /fs:rw, /clock:ro {
+    let n = p.Nodes[i]
+    let nid = ir.GetBytes(p, n.ID)
+    let slot = journal.FindOrAddNode(st, nid)
+    let list = p.Exprs[find_attr(p, &n, "argv") as usize]
+    let key = compute_idempotency_key(st.RunID[..st.RunIDLen], nid, b"", 0, 0)
+    var origin: [256]u8
+    var id: [64]u8
+    var wrap: [34]str
+    wrap[0] = format(id, "EUSOCIA_IDEMPOTENCY_KEY={}", g_idemp_buf[..key].as_str()) ?? ""
+    wrap[1] = format(origin, "EUSOCIA_WORKER_ORIGIN={}:{}", st.RunID[..st.RunIDLen].as_str(), nid.as_str()) ?? ""
+    for j in 0u32..list.ArgCount {
+        let ex = p.Exprs[p.ExprArgs[(list.ArgStart + j) as usize] as usize]
+        wrap[2 + j as usize] = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+    }
+    st.Nodes[slot].Started = true
+    let _ = journal.RecordEvent(opts.RunsDir, st, "node_started", nid, b"running", b"")
+    var child = LiveExec.{ pid: -1, pipe: -1, node: i, slot: slot }
+    if wrap[0].len == 0 || wrap[1].len == 0 { return child }
+    var input = -1i32
+    var output = -1i32
+    let pid = proc.start_pipes("/usr/bin/env", wrap[..2 + list.ArgCount as usize], wrap[..0], opts.WorkDir, &mut input, &mut output) ?? -1i32
+    if pid > 0 {
+        fs.close(input)
+        child.pid = pid
+        child.pipe = output
+    }
+    return child
+}
+
+// Drain all pipes while the children run, even past the journal's output
+// limit. Waiting for one process first could block its peers on full pipes.
+func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, nodes: []usize) -> i32 uses /proc:exec, /fs:rw, /net:rw, /clock:ro {
+    var active: [32]LiveExec
+    var pipes: [32]i32
+    var events: [32]u16
+    var ready: [32]u16
+    var rc = 0i32
+    var left = nodes.len
+    for i in 0..nodes.len {
+        active[i] = launch_literal(p, st, opts, nodes[i])
+        pipes[i] = active[i].pipe
+        events[i] = 1
+    }
+    while left > 0 {
+        let polled = net.poll(pipes[..nodes.len], events[..nodes.len], ready[..nodes.len], 20)
+        for i in 0..nodes.len {
+            let child = active[i]
+            if child.pid == 0 { continue }
+            if pipes[i] >= 0 {
+                if polled.err == 0 && ready[i] == 0 { continue }
+                if polled.err == 0 {
+                    let count = fs.read_fd(pipes[i], g_cmd_out[..]) ?? 0usize
+                    if count > 0 {
+                        let off = st.Nodes[child.slot].StdoutLen
+                        let added = copy_b(st.Nodes[child.slot].Stdout[off..], g_cmd_out[..count])
+                        st.Nodes[child.slot].StdoutLen = off + added
+                        continue
+                    }
+                } else {
+                    rc = 1
+                }
+                fs.close(pipes[i])
+                pipes[i] = -1
+            }
+            var code = 125i32
+            if child.pid > 0 {
+                let waited = proc.wait_nb(child.pid, &mut code)
+                if waited.err == 0 && !waited.val { continue }
+                if waited.err != 0 { code = 125 }
+            }
+            let slot = child.slot
+            let nid = ir.GetBytes(p, p.Nodes[child.node].ID)
+            st.Nodes[slot].Started = false
+            st.Nodes[slot].Done = true
+            st.Nodes[slot].Attempts = 1
+            st.Nodes[slot].ExitCode = code
+            var status = b"ok"
+            if code != 0 {
+                rc = 1
+                status = b"domain_failed"
+            }
+            st.Nodes[slot].StatusLen = copy_b(st.Nodes[slot].Status[..], status)
+            let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, status, b"")
+            active[i].pid = 0
+            left -= 1
+        }
+    }
+    return rc
+}

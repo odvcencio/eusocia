@@ -209,6 +209,14 @@ pipeline "import" {
 }
 ```
 
+The native local executor can start a group of independent `exec` steps
+together on a fresh run. Set `concurrency` from 2 to 32 on the enclosing
+graph and set `timeout = 0ms` on each step. This path accepts literal
+string argument lists and dependencies. It drains each worker’s output
+while its peers run and waits for the group before starting dependents.
+Steps with deadlines, dynamic arguments, resource claims, budgets, or
+retries use the sequential executor. Resume also uses that executor.
+
 Only local runs apply `concurrency`. The other targets ignore it.
 
 A whole run has a limit too: twice the number of CPUs, but at least 16 steps at once. Change it with `--max-parallel`, for example `eusocia run --max-parallel 4 import.eus`.
