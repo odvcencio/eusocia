@@ -189,7 +189,7 @@ func WriteProvenanceForRun(
     lockfile_path: str,
     hmac_key: []u8,
     mut out_buf: []mut u8,
-) -> usize uses /fs:rw {
+) -> usize uses /fs:rw, /rand:ro {
     var env: EnvSnapshot
     CaptureEnv(env_target, &mut env)
     var lock_hex: [64]u8

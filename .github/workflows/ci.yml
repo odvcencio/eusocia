@@ -30,23 +30,23 @@ jobs:
           install -m 0755 "$KUDA_BIN" "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build and install Cells v0.9.0 dataplane
+      - name: Build and install Cells v0.10.0 dataplane
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          git clone --depth 1 --branch v0.9.0 https://github.com/odvcencio/cells.git /tmp/cells-src
+          git clone --depth 1 --branch v0.10.0 https://github.com/odvcencio/cells.git /tmp/cells-src
           (cd /tmp/cells-src && KUDA_BIN="$HOME/.local/bin/kuda" "$HOME/.local/bin/kuda" run build.kd -- build)
           for bin in cells cells-shim cells-zygote cells-guest-init cells-cellmount cells-vm-zygote; do
             install -m 0755 "/tmp/cells-src/dist/$bin" "$HOME/.local/bin/$bin"
           done
 
-      - name: Fetch Kuda dependencies and build Kudanetes v0.24.0
+      - name: Fetch Kuda dependencies and build Kudanetes v0.25.0
         run: |
           set -euo pipefail
           kuda get github.com/odvcencio/deltadb@v0.9.0 --git
-          kuda get github.com/odvcencio/kudanetes@v0.24.0 --git
+          kuda get github.com/odvcencio/kudanetes@v0.25.0 --git
           kuda get github.com/odvcencio/shimu@v0.11.0 --git
-          git clone --depth 1 --branch v0.24.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
+          git clone --depth 1 --branch v0.25.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
           (cd /tmp/kudanetes && kuda run build.kd -- build)
 
       - name: Verify lockfile, build, test, e2e, and zero Go/sh/py

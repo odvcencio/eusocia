@@ -58,6 +58,8 @@ struct RunOptions {
     ParamVals: [32]str,
     ParamCount: usize,
     ResumeExisting: bool,
+    RecordTapePath: str,
+    EgressTapeRef: str,
 }
 
 func SetActiveLockfile(l: &adapter.Lockfile) {
@@ -77,7 +79,7 @@ func SetActiveLockfilePath(path: str) {
     g_active_lock_path_len = copy_b(g_active_lock_path[0..512], path.as_bytes())
 }
 
-func write_run_provenance(st: &journal.RunState, opts: &RunOptions) uses /fs:rw, /env:ro {
+func write_run_provenance(st: &journal.RunState, opts: &RunOptions) uses /fs:rw, /env:ro, /rand:ro {
     var lpath = ""
     var lbuf: [512]u8
     if g_active_lock_path_len > 0 {
@@ -644,6 +646,8 @@ func exec_single_node(
         st.Nodes[ni].Done = true
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"skipped")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"skipped", b"")
+        var empty_tail: [1]str
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), "", empty_tail[0..0], "", 0, b"skipped", 0, b"", b"")
         return 0
     }
 
@@ -776,6 +780,11 @@ func exec_single_node(
     var out_len = 0usize
     var step_cost = 0i64
     var try_idx = 0u32
+    var rec_bin = ""
+    var rec_tail: [31]str
+    var rec_tail_n = 0usize
+    var rec_cmd = ""
+    var plat_flag: [128]u8
 
     // Static cost attribute (exact integer micro-USD).
     let cost_ex = find_attr(p, n, "cost")
@@ -841,7 +850,6 @@ func exec_single_node(
             if ncv == "true" && kc < 16 { kargs[kc] = "--no-cache"; kc = kc + 1 }
         }
         let plat_ex = find_attr(p, n, "platform")
-        var plat_flag: [128]u8
         if plat_ex != ir.NONE_IDX {
             let pv = resolve_expr_str(p, st, opts, plat_ex, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
             if pv.len > 0 && kc < 16 {
@@ -880,6 +888,11 @@ func exec_single_node(
         var kbin = "kuda"
         let kb_env = os.env("KUDA") ?? ""
         if kb_env.len > 0 { kbin = kb_env }
+        rec_bin = "kuda"
+        rec_tail_n = 0
+        for rk in 0usize..kc {
+            if rec_tail_n < 31 { rec_tail[rec_tail_n] = kargs[rk]; rec_tail_n = rec_tail_n + 1 }
+        }
         try_idx = 1u32
         exit_code = run_argv_scrubbed(kbin, kargs[0..kc], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
     } else {
@@ -911,6 +924,10 @@ func exec_single_node(
                         tail[tn] = arg_strs[k]
                         tn = tn + 1
                     }
+                    rec_bin = arg_strs[0]
+                    rec_tail_n = tn
+                    for rk in 0usize..tn { rec_tail[rk] = tail[rk] }
+                    rec_cmd = ""
                     exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
                 }
             } else if cmd_ex != ir.NONE_IDX {
@@ -918,6 +935,9 @@ func exec_single_node(
                 var sargs: [2]str
                 sargs[0] = "-c"
                 sargs[1] = cmd_str
+                rec_bin = ""
+                rec_tail_n = 0
+                rec_cmd = cmd_str
                 exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
             } else {
                 exit_code = 0
@@ -943,12 +963,20 @@ func exec_single_node(
                     var tail: [31]str
                     var tn = 0usize
                     for k in 1usize..arg_cnt { tail[tn] = arg_strs[k]; tn = tn + 1 }
+                    rec_bin = arg_strs[0]
+                    rec_tail_n = tn
+                    for rk in 0usize..tn { rec_tail[rk] = tail[rk] }
+                    rec_cmd = ""
                     exit_code = run_argv_scrubbed(arg_strs[0], tail[0..tn], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
                 }
             } else if fb_cmd != ir.NONE_IDX {
                 var sargs: [2]str
                 sargs[0] = "-c"
-                sargs[1] = resolve_expr_str(p, st, opts, fb_cmd, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+                let fb_s = resolve_expr_str(p, st, opts, fb_cmd, bind_name, bind_key, bind_idx, bind_cnt, loop_iter)
+                sargs[1] = fb_s
+                rec_bin = ""
+                rec_tail_n = 0
+                rec_cmd = fb_s
                 exit_code = run_argv_scrubbed("/bin/sh", sargs[0..2], timeout_ms, opts.WorkDir, idemp_env_len, origin_env_len, &mut out_len)
             }
         }
@@ -967,15 +995,18 @@ func exec_single_node(
     if !check_budget(p, n, st, step_cost) {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"EUS5101: budget ceiling exceeded")
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
         return 1
     }
     if exit_code == 0 {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"ok", step_cost, st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
         return 0
     }
     st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
     let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"")
+    TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
     return 1
 }
 
@@ -1248,13 +1279,14 @@ func special_region_deps_ready(p: &ir.Program, st: &journal.RunState, r: &ir.Reg
 // ExecutePlan runs ir.Program durably against st, honoring dependencies, adapters,
 // secrets scrubbing, budgets, retries/fallback, on_interrupt, loop, race, CSV partitions,
 // static list scatter/matrix, approvals, signals, and exclusive claim locking.
-func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, mut stdout_buf: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, mut stdout_buf: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let run_id = str.from_bytes(st.RunID[0..st.RunIDLen])
     if !journal.AcquireClaim(opts.RunsDir, run_id) {
         return 3 // already claimed
     }
     adapter.ClearRunVerifyCache()
     collect_all_program_secrets(p)
+    TapeBegin(opts.WorkDir, b"local-shell", opts.EgressTapeRef, p)
     if !opts.ResumeExisting {
         let _ = journal.RecordEvent(opts.RunsDir, st, "run_started", b"", b"running", b"")
     } else {
@@ -1455,6 +1487,9 @@ func ExecutePlan(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, m
         let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"domain_failed", b"")
     }
     write_run_provenance(st, opts)
+    if !TapeFinalizeAndWrite(st, opts, b"") && opts.RecordTapePath.len > 0 {
+        final_rc = 1
+    }
     journal.ReleaseClaim(opts.RunsDir, run_id)
     return final_rc
 }

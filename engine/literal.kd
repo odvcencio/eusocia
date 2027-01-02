@@ -82,7 +82,7 @@ func launch_literal(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions
 
 // Drain all pipes while the children run, even past the journal's output
 // limit. Waiting for one process first could block its peers on full pipes.
-func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, nodes: []usize) -> i32 uses /proc:exec, /fs:rw, /net:rw, /clock:ro {
+func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, nodes: []usize) -> i32 uses /proc:exec, /fs:rw, /net:rw, /env:ro, /clock:ro {
     var active: [32]LiveExec
     var pipes: [32]i32
     var events: [32]u16
@@ -134,6 +134,18 @@ func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptio
             }
             st.Nodes[slot].StatusLen = copy_b(st.Nodes[slot].Status[..], status)
             let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, status, b"")
+            let nref = p.Nodes[child.node]
+            let list = p.Exprs[find_attr(p, &nref, "argv") as usize]
+            var rbin = ""
+            var rtail: [31]str
+            var rtn = 0usize
+            for j in 0u32..list.ArgCount {
+                let ex = p.Exprs[p.ExprArgs[(list.ArgStart + j) as usize] as usize]
+                let sv = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                if j == 0u32 { rbin = sv }
+                else if rtn < 31 { rtail[rtn] = sv; rtn = rtn + 1 }
+            }
+            TapeRecordStep(nid, ir.GetBytes(p, nref.KindName), rbin, rtail[0..rtn], "", code, status, 0, st.Nodes[slot].Stdout[0..st.Nodes[slot].StdoutLen], b"")
             active[i].pid = 0
             left -= 1
         }

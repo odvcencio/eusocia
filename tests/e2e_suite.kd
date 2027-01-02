@@ -153,7 +153,7 @@ func kill_bg(pid_file: str) uses /fs:rw, /proc:exec, /clock:ro {
     fs.unlink(pid_file)
 }
 
-func wait_http(addr: str, path: []u8, mut status_out: &mut i32) -> usize uses /net:rw, /clock:ro {
+func wait_http(addr: str, path: []u8, mut status_out: &mut i32) -> usize uses /net:rw, /clock:ro, /rand:ro {
     for _ in 0usize..60 {
         var st = 0i32
         let n = cluster.HttpCall(addr, b"GET", path, b"", b"", b"", g_http[0..g_http.len], &mut st)
@@ -180,6 +180,34 @@ func hmac_sha256_sig_header(secret: []u8, body: []u8, mut dst: []mut u8) -> usiz
         p = p + 2
     }
     return p
+}
+
+func extract_csrf_from_html(html: []u8, mut dst: []mut u8) -> usize {
+    let needle = b"name='eusocia-csrf' content='"
+    if html.len <= needle.len { return 0 }
+    var i = 0usize
+    while i + needle.len < html.len {
+        var ok = true
+        for j in 0usize..needle.len {
+            if html[i + j] != needle[j] { ok = false; break }
+        }
+        if ok {
+            let start = i + needle.len
+            var end = start
+            while end < html.len && html[end] != 39u8 && html[end] != 34u8 { end = end + 1 }
+            return b_copy(dst, html[start..end])
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+func extract_json_str_field(doc: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let f = json.Field(doc, key)
+    if f.err != 0 { return 0 }
+    let raw = doc[f.val.start..f.val.end]
+    if raw.len < 2 || raw[0] != 34u8 { return 0 }
+    return b_copy(dst, raw[1..raw.len - 1])
 }
 
 func count_json_array_objects(arr: []u8) -> usize {
@@ -237,7 +265,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     // 1. Version, doctor, guide, init, new
     var a1: [1]str; a1[0] = "version"
     if !must_ok("version", b, a1[0..1], &mut out_n) { return 1 }
-    if !b_has(g_out[0..out_n], b"eusocia v0.12.0") { return fail("version prefix", g_out[0..out_n]) }
+    if !b_has(g_out[0..out_n], b"eusocia v0.13.0") { return fail("version prefix", g_out[0..out_n]) }
     var doc_args: [4]str; doc_args[0] = "doctor"; doc_args[1] = "--dir"; doc_args[2] = tmp; doc_args[3] = "--format=json"
     if !must_ok("doctor --format=json", b, doc_args[0..4], &mut out_n) { return 1 }
     if !b_has(g_out[0..out_n], b"\"landlock_abi\":") || !b_has(g_out[0..out_n], b"\"version\":") {
@@ -2960,6 +2988,561 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         chk_bv[0] = "check"; chk_bv[1] = badv_eus
         if run_cmd(b, chk_bv[0..2], &mut out_n) == 0 {
             return fail("eusocia check should reject invalid volume spec in .eus", g_out[0..out_n])
+        }
+    }
+
+    // 16. v0.13.0 Frontiers 1+2:
+    //     16a. Deterministic .eus.tape recording (with secret redaction), offline airgapped replay,
+    //          tamper rejection, --from-step time-travel fork, and `eusocia diff-runs`.
+    //     16b. Live Reactive Shimu Control Center (/races, /runs, /events SSE, warm-VM pool,
+    //          micro-USD burn gauge, CSRF/Bearer/Origin/revision-guarded approve & promote + path traversal tests).
+    //     16c. Autonomous `prbot race --agent inu` parallel CoW branches + kuda verify + budget + promote.
+    var v13_dir_b: [512]u8
+    let v13_dir = join_p(tmp, b"v13", v13_dir_b[0..512])
+    let _ = fs.mkdir_all(v13_dir)
+
+    // 16a. Deterministic time-travel replay + secret redaction + diff-runs.
+    var rep_base_b: [560]u8; var rep_runs_b: [560]u8; var rep_hist_b: [560]u8; var rep_tape_b: [560]u8; var rep_eus_b: [560]u8
+    let rep_base = join_p(v13_dir, b"rep-base", rep_base_b[0..560])
+    let rep_runs = join_p(v13_dir, b"rep-runs", rep_runs_b[0..560])
+    let rep_hist = join_p(v13_dir, b"rep-hist", rep_hist_b[0..560])
+    let rep_tape = join_p(v13_dir, b"recorded.eus.tape", rep_tape_b[0..560])
+    let rep_eus = join_p(v13_dir, b"tape_wf.eus", rep_eus_b[0..560])
+    let _ = fs.mkdir_all(rep_base)
+    var rftmp: [600]u8
+    let _ = fs.write_file(join_p(rep_base, b"seed.txt", rftmp[0..600]), b"SEED_42\n")
+    let _ = fs.write_file(rep_eus, b"pipeline \"tape_wf\" {\n  exec \"gen\" {\n    env = { TAPE_TEST_SECRET = secret(\"TAPE_TEST_SECRET\") }\n    argv = [\"/bin/sh\", \"-c\", \"cat seed.txt > out.txt && echo STEP1_GEN $TAPE_TEST_SECRET\"]\n  }\n  exec \"consume\" {\n    after gen\n    argv = [\"/bin/sh\", \"-c\", \"echo STEP2:$(cat out.txt)\"]\n  }\n}\n")
+
+    var tr_cmd: [15]str
+    tr_cmd[0] = "EUSOCIA_PROVENANCE_KEY=e2e-tape-hmac"
+    tr_cmd[1] = "TAPE_TEST_SECRET=SUPER_SECRET_TAPE_9988"
+    tr_cmd[2] = b
+    tr_cmd[3] = "ws"; tr_cmd[4] = "exec"; tr_cmd[5] = "--tier=1"
+    tr_cmd[6] = "--base"; tr_cmd[7] = rep_base
+    tr_cmd[8] = "--runs-dir"; tr_cmd[9] = rep_runs
+    tr_cmd[10] = "--history-dir"; tr_cmd[11] = rep_hist
+    tr_cmd[12] = "--record-tape"; tr_cmd[13] = rep_tape
+    tr_cmd[14] = "--format=json"
+    var tr_cmd16: [16]str
+    for ri in 0usize..15 { tr_cmd16[ri] = tr_cmd[ri] }
+    tr_cmd16[15] = rep_eus
+    if !must_ok("ws exec --record-tape", "/usr/bin/env", tr_cmd16[0..16], &mut out_n) { return 1 }
+    var orig_rid_b: [64]u8
+    let orig_rid_n = extract_json_str_field(g_out[0..out_n], b"run_id", orig_rid_b[0..64])
+    if orig_rid_n == 0 { return fail("ws exec missing run_id", g_out[0..out_n]) }
+    let orig_rid = str.from_bytes(orig_rid_b[0..orig_rid_n])
+
+    // Verify signed .eus.tape exists and NEVER leaks plaintext secret.
+    var tape_chk: [32768]u8
+    let tlen = read_file_all(rep_tape, tape_chk[0..32768])
+    if tlen <= 0 { return fail("recorded .eus.tape missing", b"") }
+    let tslice = tape_chk[0..tlen as usize]
+    if !b_has(tslice, b"\"schema\":\"eusocia.tape/v1\"") ||
+       !b_has(tslice, b"\"payload_sha256\":") ||
+       !b_has(tslice, b"\"hmac_sha256\":") ||
+       !b_has(tslice, b"[REDACTED]") ||
+       b_has(tslice, b"SUPER_SECRET_TAPE_9988") {
+        return fail("recorded .eus.tape schema/signature/redaction check failed", tslice)
+    }
+
+    // Also run a deterministic non-secret tape workflow for exact bit-for-bit offline replay + time-travel fork.
+    var det_eus_b: [560]u8; var det_tape_b: [560]u8
+    let det_eus = join_p(v13_dir, b"det_wf.eus", det_eus_b[0..560])
+    let det_tape = join_p(v13_dir, b"det.eus.tape", det_tape_b[0..560])
+    let _ = fs.write_file(det_eus, b"pipeline \"det_wf\" {\n  exec \"gen\" {\n    argv = [\"/bin/sh\", \"-c\", \"cat seed.txt > out.txt && echo GEN_OK\"]\n  }\n  exec \"consume\" {\n    after gen\n    argv = [\"/bin/sh\", \"-c\", \"echo CONSUME:$(cat out.txt)\"]\n  }\n}\n")
+    var det_cmd: [15]str
+    det_cmd[0] = "EUSOCIA_PROVENANCE_KEY=e2e-tape-hmac"
+    det_cmd[1] = b
+    det_cmd[2] = "ws"; det_cmd[3] = "exec"; det_cmd[4] = "--tier=1"
+    det_cmd[5] = "--base"; det_cmd[6] = rep_base
+    det_cmd[7] = "--runs-dir"; det_cmd[8] = rep_runs
+    det_cmd[9] = "--history-dir"; det_cmd[10] = rep_hist
+    det_cmd[11] = "--record-tape"; det_cmd[12] = det_tape
+    det_cmd[13] = "--format=json"; det_cmd[14] = det_eus
+    if !must_ok("ws exec det_wf --record-tape", "/usr/bin/env", det_cmd[0..15], &mut out_n) { return 1 }
+    var det_rid_b: [64]u8
+    let det_rid_n = extract_json_str_field(g_out[0..out_n], b"run_id", det_rid_b[0..64])
+    if det_rid_n == 0 { return fail("det_wf missing run_id", g_out[0..out_n]) }
+    let det_rid = str.from_bytes(det_rid_b[0..det_rid_n])
+
+    // Full offline deterministic airgapped replay -> EXACT MATCH.
+    var rep_ok_cmd: [5]str
+    rep_ok_cmd[0] = "replay"; rep_ok_cmd[1] = det_tape; rep_ok_cmd[2] = "--verify-key"; rep_ok_cmd[3] = "e2e-tape-hmac"; rep_ok_cmd[4] = "--json"
+    if !must_ok("eusocia replay exact match", b, rep_ok_cmd[0..5], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"matched\":true") || !b_has(g_out[0..out_n], b"\"airgapped\":true") {
+        return fail("eusocia replay expected matched=true airgapped=true", g_out[0..out_n])
+    }
+
+    // Wrong HMAC key must fail closed.
+    rep_ok_cmd[3] = "wrong-hmac-key"
+    if run_cmd(b, rep_ok_cmd[0..5], &mut out_n) == 0 {
+        return fail("eusocia replay should fail closed on wrong --verify-key", g_out[0..out_n])
+    }
+
+    // Tampered tape file must fail closed.
+    var tamp_path_b: [560]u8
+    let tamp_path = join_p(v13_dir, b"tampered.eus.tape", tamp_path_b[0..560])
+    let dt_n = read_file_all(det_tape, tape_chk[0..32768])
+    if dt_n > 30 {
+        tape_chk[25] = tape_chk[25] ^ 1u8
+        let _ = fs.write_file(tamp_path, tape_chk[0..dt_n as usize])
+        var rep_tamp: [3]str
+        rep_tamp[0] = "replay"; rep_tamp[1] = tamp_path; rep_tamp[2] = "--json"
+        if run_cmd(b, rep_tamp[0..3], &mut out_n) == 0 {
+            return fail("eusocia replay should reject tampered tape", g_out[0..out_n])
+        }
+    }
+
+    // Untrusted external tape pointing work_dir="/etc" must NOT mount /etc when --base omitted.
+    var evil_dir_b: [560]u8; var evil_tape_b: [560]u8
+    let evil_dir = join_p(v13_dir, b"empty-replay-dir", evil_dir_b[0..560])
+    let evil_tape = join_p(v13_dir, b"evil_workdir.eus.tape", evil_tape_b[0..560])
+    let _ = fs.mkdir_all(evil_dir)
+    let evil_canon = b"{\"schema\":\"eusocia.tape/v1\",\"run_id\":\"run-evil\",\"pipeline\":\"p\",\"source_path\":\"\",\"plan_hash\":\"\",\"target\":\"local-shell\",\"status\":\"ok\",\"work_dir\":\"/etc\",\"tree_digest\":\"\",\"post_tree_digest\":\"\",\"egress_tape_ref\":\"\",\"egress_tape_sha256\":\"\",\"factotum_digest\":\"\",\"total_cost_micros\":0,\"steps\":[{\"id\":\"s1\",\"kind\":\"exec\",\"argv\":[\"/bin/cat\",\"passwd\"],\"command\":\"\",\"exit_code\":0,\"status\":\"ok\",\"cost_micros\":0,\"stdout\":\"\",\"stdout_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"stderr\":\"\",\"stderr_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}]}"
+    var evil_dig: crypto.Sha256Digest
+    crypto.Sha256Oneshot(evil_canon, &mut evil_dig)
+    var evil_hex: [64]u8
+    let hch = b"0123456789abcdef"
+    for hi in 0usize..32 {
+        evil_hex[hi * 2] = hch[(evil_dig.bytes[hi] >> 4) as usize]
+        evil_hex[hi * 2 + 1] = hch[(evil_dig.bytes[hi] & 15u8) as usize]
+    }
+    var evil_doc: [1024]u8
+    var ep2 = b_copy(evil_doc[0..1024], evil_canon[0..evil_canon.len - 1])
+    ep2 = ep2 + b_copy(evil_doc[ep2..1024], b",\"payload_sha256\":\"")
+    ep2 = ep2 + b_copy(evil_doc[ep2..1024], evil_hex[0..64])
+    ep2 = ep2 + b_copy(evil_doc[ep2..1024], b"\"}")
+    let _ = fs.write_file(evil_tape, evil_doc[0..ep2])
+    var rep_evil: [5]str
+    rep_evil[0] = "replay"; rep_evil[1] = evil_tape; rep_evil[2] = "--dir"; rep_evil[3] = evil_dir; rep_evil[4] = "--json"
+    if run_cmd(b, rep_evil[0..5], &mut out_n) == 0 {
+        return fail("unsigned external tape should NOT mount untrusted work_dir=/etc!", g_out[0..out_n])
+    }
+    if b_has(g_out[0..out_n], b"root:x:0:0") {
+        return fail("untrusted external tape leaked /etc/passwd!", g_out[0..out_n])
+    }
+
+    // Mid-run time-travel fork from step `consume` with --override-cmd proving prefix state `out.txt` reconstructed.
+    var fork_cmd: [10]str
+    fork_cmd[0] = "EUSOCIA_PROVENANCE_KEY=e2e-tape-hmac"
+    fork_cmd[1] = b
+    fork_cmd[2] = "replay"; fork_cmd[3] = det_rid
+    fork_cmd[4] = "--runs-dir"; fork_cmd[5] = rep_runs
+    fork_cmd[6] = "--from-step"; fork_cmd[7] = "consume"
+    fork_cmd[8] = "--override-cmd"; fork_cmd[9] = "echo FORKED:$(cat out.txt)"
+    var fork_cmd11: [11]str
+    for ri in 0usize..10 { fork_cmd11[ri] = fork_cmd[ri] }
+    fork_cmd11[10] = "--json"
+    if !must_ok("eusocia replay --from-step time-travel fork", "/usr/bin/env", fork_cmd11[0..11], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"mode\":\"time_travel_fork\"") ||
+       !b_has(g_out[0..out_n], b"\"prefix_steps\":1") ||
+       !b_has(g_out[0..out_n], b"\"prefix_matched\":true") ||
+       !b_has(g_out[0..out_n], b"FORKED:SEED_42") {
+        return fail("eusocia replay --from-step output mismatch", g_out[0..out_n])
+    }
+    var fork_rid_b: [64]u8
+    let fork_rid_n = extract_json_str_field(g_out[0..out_n], b"new_run_id", fork_rid_b[0..64])
+    if fork_rid_n == 0 { return fail("replay fork missing new_run_id", g_out[0..out_n]) }
+    let fork_rid = str.from_bytes(fork_rid_b[0..fork_rid_n])
+
+    // `eusocia diff-runs`: det_rid vs det_rid == identical, det_rid vs fork_rid == diverged at `consume`.
+    var diff_same: [6]str
+    diff_same[0] = "diff-runs"; diff_same[1] = det_rid; diff_same[2] = det_rid
+    diff_same[3] = "--runs-dir"; diff_same[4] = rep_runs; diff_same[5] = "--json"
+    if !must_ok("eusocia diff-runs identical", b, diff_same[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"identical\":true") {
+        return fail("diff-runs same run should be identical", g_out[0..out_n])
+    }
+    diff_same[2] = fork_rid
+    if !must_ok("eusocia diff-runs diverged", b, diff_same[0..6], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"identical\":false") || !b_has(g_out[0..out_n], b"\"stdout_changed\"") || !b_has(g_out[0..out_n], b"consume") {
+        return fail("diff-runs orig vs fork mismatch", g_out[0..out_n])
+    }
+
+    // Divergence check on offline replay when base file changes.
+    let _ = fs.write_file(join_p(rep_base, b"seed.txt", rftmp[0..600]), b"MUTATED_SEED\n")
+    var rep_div: [5]str
+    rep_div[0] = "replay"; rep_div[1] = det_tape; rep_div[2] = "--verify-key"; rep_div[3] = "e2e-tape-hmac"; rep_div[4] = "--json"
+    if run_cmd(b, rep_div[0..5], &mut out_n) == 0 {
+        return fail("eusocia replay should exit non-zero on divergence", g_out[0..out_n])
+    }
+    if !b_has(g_out[0..out_n], b"\"matched\":false") || !b_has(g_out[0..out_n], b"\"first_divergence\"") {
+        return fail("eusocia replay divergence missing details", g_out[0..out_n])
+    }
+    let _ = orig_rid
+
+    // 16b. Live Reactive Shimu Control Center (/races, /runs, /events SSE, approve + promote security).
+    if fs.exists(prbot) {
+        var ui_root_b: [560]u8; var ui_runs_b: [560]u8; var ui_races_b: [560]u8; var ui_state_b: [560]u8
+        var ui_repo_b: [560]u8; var ui_tgt_b: [560]u8; var ui_ov_b: [560]u8; var ui_wf_b: [560]u8
+        let ui_root = join_p(v13_dir, b"ui-root", ui_root_b[0..560])
+        let ui_runs = join_p(ui_root, b"runs", ui_runs_b[0..560])
+        let ui_races = join_p(ui_root, b"races", ui_races_b[0..560])
+        let ui_state = join_p(v13_dir, b"ui-ws-state", ui_state_b[0..560])
+        let ui_repo = join_p(ui_root, b"repo", ui_repo_b[0..560])
+        let ui_tgt = join_p(ui_root, b"target", ui_tgt_b[0..560])
+        let ui_ov = join_p(v13_dir, b"ui-good-ov", ui_ov_b[0..560])
+        let ui_wf = join_p(ui_root, b"gate.eus", ui_wf_b[0..560])
+        let _ = fs.mkdir_all(ui_runs); let _ = fs.mkdir_all(ui_races); let _ = fs.mkdir_all(ui_state)
+        let _ = fs.mkdir_all(ui_repo); let _ = fs.mkdir_all(ui_tgt); let _ = fs.mkdir_all(ui_ov)
+
+        let buggy_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a - b }\ntest \"add\" { assert(add(2, 3) == 5) }\n"
+        let fixed_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\n"
+        let _ = fs.write_file(join_p(ui_repo, b"math.kd", rftmp[0..600]), buggy_kd)
+        let _ = fs.write_file(join_p(ui_tgt, b"math.kd", rftmp[0..600]), buggy_kd)
+        let _ = fs.write_file(join_p(ui_ov, b"math.kd", rftmp[0..600]), fixed_kd)
+        let _ = fs.write_file(ui_wf, b"pipeline \"gate_demo\" {\n  approve \"ship_gate\" { message = \"approve release\" }\n  exec \"done\" { after ship_gate\n argv = [\"/bin/echo\", \"SHIPPED\"] }\n}\n")
+
+        // Create a waiting approval run in ui_runs.
+        var gr_cmd: [6]str
+        gr_cmd[0] = "run"; gr_cmd[1] = "--runs-dir"; gr_cmd[2] = ui_runs; gr_cmd[3] = "--dir"; gr_cmd[4] = ui_root; gr_cmd[5] = "--format=json"
+        var gr_cmd7: [7]str
+        for ri in 0usize..6 { gr_cmd7[ri] = gr_cmd[ri] }
+        gr_cmd7[6] = ui_wf
+        if !must_ok("create waiting approval run", b, gr_cmd7[0..7], &mut out_n) { return 1 }
+        var wait_rid_b: [64]u8
+        let wait_rid_n = extract_json_str_field(g_out[0..out_n], b"run_id", wait_rid_b[0..64])
+        if wait_rid_n == 0 { return fail("waiting run missing run_id", g_out[0..out_n]) }
+        let wait_rid = str.from_bytes(wait_rid_b[0..wait_rid_n])
+
+        // Create a promotable CoW race record with --races-dir + --keep-winner.
+        var ov_arg: [600]u8
+        var op = b_copy(ov_arg[0..600], b"good=")
+        op = op + b_copy(ov_arg[op..600], ui_ov.as_bytes())
+        var mk_race: [15]str
+        mk_race[0] = "race"; mk_race[1] = "--base"; mk_race[2] = ui_repo
+        mk_race[3] = "--candidate"; mk_race[4] = str.from_bytes(ov_arg[0..op])
+        mk_race[5] = "--pkg"; mk_race[6] = "math.kd"
+        mk_race[7] = "--state-dir"; mk_race[8] = ui_state
+        mk_race[9] = "--races-dir"; mk_race[10] = ui_races
+        mk_race[11] = "--keep-winner"; mk_race[12] = "--budget"; mk_race[13] = "$0.05"; mk_race[14] = "--format=json"
+        if !must_ok("prbot race --races-dir --keep-winner", prbot, mk_race[0..15], &mut out_n) { return 1 }
+        var race_id_b: [64]u8
+        let race_id_n = extract_json_str_field(g_out[0..out_n], b"run_id", race_id_b[0..64])
+        if race_id_n == 0 { return fail("prbot race missing run_id", g_out[0..out_n]) }
+        let race_id = str.from_bytes(race_id_b[0..race_id_n])
+
+        // Create a symlink inside ui_root pointing outside ui_root (for traversal reject test).
+        let _ = fs.symlink("/tmp", join_p(ui_root, b"escape_link", rftmp[0..600]))
+
+        // Start v0.13 Control Center UI server with --token and --dir ui_root.
+        var ui2_addr_b: [64]u8; var ui2_pid_b: [560]u8
+        let ui2_addr = next_addr(ui2_addr_b[0..64])
+        let ui2_port = str.slice(ui2_addr, 10, ui2_addr.len)
+        let ui2_pid = join_p(v13_dir, b"ui2.pid", ui2_pid_b[0..560])
+        var ui2_args: [12]str
+        ui2_args[0] = "ui"; ui2_args[1] = "--port"; ui2_args[2] = ui2_port
+        ui2_args[3] = "--dir"; ui2_args[4] = ui_root
+        ui2_args[5] = "--runs-dir"; ui2_args[6] = ui_runs
+        ui2_args[7] = "--races-dir"; ui2_args[8] = ui_races
+        ui2_args[9] = "--token"; ui2_args[10] = "e2e-ui-secret"
+        ui2_args[11] = ui_wf
+        if !spawn_bg(ui2_pid, b, ui2_args[0..12]) { return fail("spawn v13 ui", b"") }
+
+        var hst2 = 0i32
+        var hn2 = wait_http(ui2_addr, b"/races", &mut hst2)
+        if hst2 != 200 || !b_has(g_http[0..hn2], b"Speculative CoW Races") ||
+           !b_has(g_http[0..hn2], b"Micro-USD Burn Gauge") ||
+           !b_has(g_http[0..hn2], b"Side-by-Side Branch Diffs") ||
+           !b_has(g_http[0..hn2], b"Promote Winning CoW Diff") {
+            kill_bg(ui2_pid)
+            return fail("GET /races missing expected v0.13 Shimu sections", g_http[0..hn2])
+        }
+        var csrf_b: [64]u8
+        let csrf_n = extract_csrf_from_html(g_http[0..hn2], csrf_b[0..64])
+        if csrf_n != 32 {
+            kill_bg(ui2_pid)
+            return fail("GET /races missing 32-hex CSRF meta token", g_http[0..hn2])
+        }
+
+        // Verify /runs renders live approve button and /events streams enriched SSE snapshot.
+        hn2 = cluster.HttpCall(ui2_addr, b"GET", b"/runs", b"", b"", b"", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 200 || !b_has(g_http[0..hn2], b"Approve Gate") || !b_has(g_http[0..hn2], wait_rid.as_bytes()) {
+            kill_bg(ui2_pid)
+            return fail("GET /runs missing live approval gate", g_http[0..hn2])
+        }
+        hn2 = cluster.HttpCall(ui2_addr, b"GET", b"/events", b"", b"", b"", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 200 || !b_has(g_http[0..hn2], b"\"race_count\":1") || !b_has(g_http[0..hn2], b"\"total_burn_micros\":") || !b_has(g_http[0..hn2], b"\"vm_pool\":") {
+            kill_bg(ui2_pid)
+            return fail("GET /events missing enriched SSE fields", g_http[0..hn2])
+        }
+        // Static path traversal check.
+        hn2 = cluster.HttpCall(ui2_addr, b"GET", b"/static/../kuda.toml", b"", b"", b"", g_http[0..g_http.len], &mut hst2)
+        if b_has(g_http[0..hn2], b"[package]") {
+            kill_bg(ui2_pid)
+            return fail("static path traversal leaked kuda.toml!", g_http[0..hn2])
+        }
+
+        // Build approve path and CSRF header.
+        var app_path_b: [160]u8
+        var app_p = b_copy(app_path_b[0..160], b"/api/runs/")
+        app_p = app_p + b_copy(app_path_b[app_p..160], wait_rid.as_bytes())
+        app_p = app_p + b_copy(app_path_b[app_p..160], b"/approve")
+        let app_path = app_path_b[0..app_p]
+
+        var csrf_hdr_b: [96]u8
+        var chp = b_copy(csrf_hdr_b[0..96], b"X-Eusocia-CSRF: ")
+        chp = chp + b_copy(csrf_hdr_b[chp..96], csrf_b[0..csrf_n])
+        chp = chp + b_copy(csrf_hdr_b[chp..96], b"\r\n")
+        let csrf_hdr = csrf_hdr_b[0..chp]
+
+        var auth_hdr_b: [96]u8
+        let auth_hdr = b"Authorization: Bearer e2e-ui-secret\r\n"
+        var auth_csrf_b: [160]u8
+        var acp = b_copy(auth_csrf_b[0..160], auth_hdr)
+        acp = acp + b_copy(auth_csrf_b[acp..160], csrf_hdr)
+        let auth_csrf = auth_csrf_b[0..acp]
+        let _ = auth_hdr_b
+
+        // 1. Missing Bearer token -> 401.
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", app_path, b"", b"application/json", csrf_hdr, b"{\"decision\":\"approve\",\"expected_revision\":2}", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 401 { kill_bg(ui2_pid); return fail("approve without Bearer should return 401", g_http[0..hn2]) }
+
+        // 2. Valid Bearer, missing CSRF -> 403.
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", app_path, b"", b"application/json", auth_hdr, b"{\"decision\":\"approve\",\"expected_revision\":2}", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 403 || !b_has(g_http[0..hn2], b"csrf_invalid") { kill_bg(ui2_pid); return fail("approve without CSRF should return 403", g_http[0..hn2]) }
+
+        // 3. Cross-site Origin -> 403.
+        var bad_orig_b: [220]u8
+        var bop = b_copy(bad_orig_b[0..220], auth_csrf)
+        bop = bop + b_copy(bad_orig_b[bop..220], b"Origin: https://evil.example\r\n")
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", app_path, b"", b"application/json", bad_orig_b[0..bop], b"{\"decision\":\"approve\",\"expected_revision\":2}", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 403 || !b_has(g_http[0..hn2], b"origin_mismatch") { kill_bg(ui2_pid); return fail("approve cross-origin should return 403", g_http[0..hn2]) }
+
+        // 4. Stale revision -> 409 (-32009).
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", app_path, b"", b"application/json", auth_csrf, b"{\"decision\":\"approve\",\"expected_revision\":999}", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 409 || !b_has(g_http[0..hn2], b"-32009") { kill_bg(ui2_pid); return fail("approve stale revision should return 409 -32009", g_http[0..hn2]) }
+
+        // 5. Valid approve with exact revision (run_started=1, node_waiting=2 -> rev 2).
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", app_path, b"", b"application/json", auth_csrf, b"{\"decision\":\"approve\",\"expected_revision\":2}", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 200 || !b_has(g_http[0..hn2], b"\"approved\":true") { kill_bg(ui2_pid); return fail("valid UI approve failed", g_http[0..hn2]) }
+
+        // Promote security & success tests on POST /api/races/<id>/promote.
+        var prom_path_b: [160]u8
+        var pp2 = b_copy(prom_path_b[0..160], b"/api/races/")
+        pp2 = pp2 + b_copy(prom_path_b[pp2..160], race_id.as_bytes())
+        pp2 = pp2 + b_copy(prom_path_b[pp2..160], b"/promote")
+        let prom_path = prom_path_b[0..pp2]
+
+        // 6. Traversal outside promote_root (/tmp) and Unicode-escaped \u002e\u002e -> 403 unsafe_target_path.
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", prom_path, b"", b"application/json", auth_csrf, b"{\"expected_revision\":1,\"target\":\"/tmp\"}", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 403 || !b_has(g_http[0..hn2], b"unsafe_target_path") { kill_bg(ui2_pid); return fail("promote /tmp should return 403 unsafe_target_path", g_http[0..hn2]) }
+        var uni_body_b: [640]u8
+        var ubp = b_copy(uni_body_b[0..640], b"{\"expected_revision\":1,\"target\":\"")
+        ubp = ubp + b_copy(uni_body_b[ubp..640], ui_root.as_bytes())
+        ubp = ubp + b_copy(uni_body_b[ubp..640], b"/\\u002e\\u002e\"}")
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", prom_path, b"", b"application/json", auth_csrf, uni_body_b[0..ubp], g_http[0..g_http.len], &mut hst2)
+        if hst2 != 403 || !b_has(g_http[0..hn2], b"unsafe_target_path") { kill_bg(ui2_pid); return fail("promote unicode-escaped .. should return 403", g_http[0..hn2]) }
+
+        // 7. Symlink escape inside promote_root -> 403 unsafe_target_path.
+        var sym_body_b: [640]u8
+        var sbp = b_copy(sym_body_b[0..640], b"{\"expected_revision\":1,\"target\":\"")
+        sbp = sbp + b_copy(sym_body_b[sbp..640], ui_root.as_bytes())
+        sbp = sbp + b_copy(sym_body_b[sbp..640], b"/escape_link\"}")
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", prom_path, b"", b"application/json", auth_csrf, sym_body_b[0..sbp], g_http[0..g_http.len], &mut hst2)
+        if hst2 != 403 || !b_has(g_http[0..hn2], b"unsafe_target_path") { kill_bg(ui2_pid); return fail("promote symlink escape should return 403", g_http[0..hn2]) }
+
+        // 8. Valid promote to safe target inside ui_root -> 200 & math.kd fixed!
+        var ok_body_b: [640]u8
+        var obp = b_copy(ok_body_b[0..640], b"{\"expected_revision\":1,\"target\":\"")
+        obp = obp + b_copy(ok_body_b[obp..640], ui_tgt.as_bytes())
+        obp = obp + b_copy(ok_body_b[obp..640], b"\"}")
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", prom_path, b"", b"application/json", auth_csrf, ok_body_b[0..obp], g_http[0..g_http.len], &mut hst2)
+        if hst2 != 200 || !b_has(g_http[0..hn2], b"\"promoted\":true") { kill_bg(ui2_pid); return fail("valid UI promote failed", g_http[0..hn2]) }
+        var chk_m: [512]u8
+        let cmn = read_file_all(join_p(ui_tgt, b"math.kd", rftmp[0..600]), chk_m[0..512])
+        if cmn <= 0 || !b_has(chk_m[0..cmn as usize], b"a + b") { kill_bg(ui2_pid); return fail("UI promote did not apply fix to target", chk_m[0..512]) }
+
+        // 9. Double-promote rejected with 409.
+        hn2 = cluster.HttpCallWithHeaders(ui2_addr, b"POST", prom_path, b"", b"application/json", auth_csrf, b"{\"expected_revision\":2}", g_http[0..g_http.len], &mut hst2)
+        if hst2 != 409 { kill_bg(ui2_pid); return fail("double promote should return 409", g_http[0..hn2]) }
+
+        kill_bg(ui2_pid)
+    }
+
+    // 16c. Autonomous `prbot race --agent inu` (runs whenever `inu` binary is installed/available).
+    var inu_bin_b: [512]u8
+    var inu_bin = ""
+    let inu_env = os.env("INU_BIN") ?? ""
+    if inu_env.len > 0 && fs.exists(inu_env) {
+        inu_bin = inu_env
+    } else {
+        let home_v13 = os.env("HOME") ?? ""
+        if home_v13.len > 0 {
+            let c1 = join_p(home_v13, b".local/bin/inu", inu_bin_b[0..512])
+            if fs.exists(c1) { inu_bin = c1 }
+            else {
+                let c2 = join_p(home_v13, b"work/inu/dist/inu", inu_bin_b[0..512])
+                if fs.exists(c2) { inu_bin = c2 }
+            }
+        }
+    }
+    if fs.exists(prbot) && inu_bin.len > 0 {
+        var inu_base_b: [560]u8; var inu_tgt_b: [560]u8; var inu_races_b: [560]u8; var inu_prov_b: [560]u8; var inu_har_b: [560]u8
+        let inu_base = join_p(v13_dir, b"inu-base", inu_base_b[0..560])
+        let inu_tgt = join_p(v13_dir, b"inu-tgt", inu_tgt_b[0..560])
+        let inu_races = join_p(v13_dir, b"inu-races", inu_races_b[0..560])
+        let inu_prov = join_p(v13_dir, b"inu-prov.json", inu_prov_b[0..560])
+        let inu_har = join_p(v13_dir, b"mock-inu-harness", inu_har_b[0..560])
+        let _ = fs.mkdir_all(inu_base); let _ = fs.mkdir_all(inu_tgt); let _ = fs.mkdir_all(inu_races)
+
+        let buggy2 = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a - b }\ntest \"add\" { assert(add(2, 3) == 5) }\n"
+        let proof_ok = b"pkg main\nverify \"add_monotone\"(x: u16, y: u16) {\n  let s: u64 = (x as u64) + (y as u64)\n  verify.invariant(s >= (x as u64), \"sum must not underflow\")\n}\n"
+        let _ = fs.write_file(join_p(inu_base, b"math.kd", rftmp[0..600]), buggy2)
+        let _ = fs.write_file(join_p(inu_base, b"proof.kd", rftmp[0..600]), proof_ok)
+        let _ = fs.write_file(join_p(inu_tgt, b"math.kd", rftmp[0..600]), buggy2)
+        let _ = fs.write_file(join_p(inu_tgt, b"proof.kd", rftmp[0..600]), proof_ok)
+
+        // Offline deterministic harness script written to /tmp (zero .sh in repo).
+        let harness_src = b"#!/bin/sh\nprompt=\"$(cat)\"\ncase \"$prompt\" in\n  *FIX_GOOD*)\n    printf 'pkg main\\nfunc add(a: i64, b: i64) -> i64 { return a + b }\\ntest \"add\" { assert(add(2, 3) == 5) }\\n' > math.kd\n    echo 'applied good patch'\n    ;;\n  *FIX_BAD*)\n    printf 'pkg main\\nfunc add(a: i64, b: i64) -> i64 { return a * b }\\ntest \"add\" { assert(add(2, 3) == 5) }\\n' > math.kd\n    echo 'applied bad patch'\n    ;;\n  *FIX_SLOW*)\n    sleep 8\n    printf 'pkg main\\nfunc add(a: i64, b: i64) -> i64 { return a + b }\\ntest \"add\" { assert(add(2, 3) == 5) }\\n' > math.kd\n    echo 'slow patch'\n    ;;\n  *)\n    echo 'unknown prompt' >&2\n    exit 1\n    ;;\nesac\n"
+        let _ = fs.write_file(inu_har, harness_src)
+        let _ = fs.chmod(inu_har, 493usize) // 0755
+
+        var inu_race: [27]str
+        inu_race[0] = "race"
+        inu_race[1] = "--agent"; inu_race[2] = "inu"
+        inu_race[3] = "--agent-bin"; inu_race[4] = inu_bin
+        inu_race[5] = "--agent-harness"; inu_race[6] = inu_har
+        inu_race[7] = "--base"; inu_race[8] = inu_base
+        inu_race[9] = "--candidate"; inu_race[10] = "wrong=FIX_BAD"
+        inu_race[11] = "--candidate"; inu_race[12] = "good=FIX_GOOD"
+        inu_race[13] = "--pkg"; inu_race[14] = "math.kd"
+        inu_race[15] = "--verify"; inu_race[16] = "proof.kd"
+        inu_race[17] = "--test"; inu_race[18] = "math.kd"
+        inu_race[19] = "--budget"; inu_race[20] = "$0.05"
+        inu_race[21] = "--candidate-cost"; inu_race[22] = "$0.01"
+        inu_race[23] = "--target"; inu_race[24] = inu_tgt
+        inu_race[25] = "--races-dir"; inu_race[26] = inu_races
+        var inu_race32: [32]str
+        for ri in 0usize..27 { inu_race32[ri] = inu_race[ri] }
+        inu_race32[27] = "--provenance"; inu_race32[28] = inu_prov
+        inu_race32[29] = "--provenance-key"; inu_race32[30] = "e2e-inu-hmac"
+        inu_race32[31] = "--format=json"
+
+        // Only execute live inu race if `inu --help` shows `--tier` (v0.6.0 contract from @inu-eng).
+        var ih_args: [1]str
+        ih_args[0] = "--help"
+        let ih_rc = run_cmd(inu_bin, ih_args[0..1], &mut out_n)
+        if ih_rc == 0 && b_has(g_out[0..out_n], b"--tier") {
+            if !must_ok("prbot race --agent inu parallel CoW + verify + promote", prbot, inu_race32[0..32], &mut out_n) { return 1 }
+            if !b_has(g_out[0..out_n], b"\"agent\":\"inu\"") ||
+               !b_has(g_out[0..out_n], b"\"winner\":\"good\"") ||
+               !b_has(g_out[0..out_n], b"\"promoted\":true") ||
+               !b_has(g_out[0..out_n], b"\"verify_rc\":0") ||
+               !b_has(g_out[0..out_n], b"\"provenance_signed\":true") {
+                return fail("prbot race --agent inu response mismatch", g_out[0..out_n])
+            }
+            var chk_i: [512]u8
+            let itn = read_file_all(join_p(inu_tgt, b"math.kd", rftmp[0..600]), chk_i[0..512])
+            if itn <= 0 || !b_has(chk_i[0..itn as usize], b"a + b") {
+                return fail("prbot race --agent inu did not promote fix to target", chk_i[0..512])
+            }
+            let ibn = read_file_all(join_p(inu_base, b"math.kd", rftmp[0..600]), chk_i[0..512])
+            if ibn <= 0 || !b_has(chk_i[0..ibn as usize], b"a - b") {
+                return fail("prbot race --agent inu modified host base!", chk_i[0..512])
+            }
+            var vp_i: [4]str
+            vp_i[0] = "EUSOCIA_PROVENANCE_KEY=e2e-inu-hmac"; vp_i[1] = b; vp_i[2] = "verify-provenance"; vp_i[3] = inu_prov
+            if !must_ok("verify prbot --agent inu provenance", "/usr/bin/env", vp_i[0..4], &mut out_n) { return 1 }
+
+            // Budget ceiling enforcement with --agent inu: $0.01 ceiling blocks 2nd candidate with EUS5101.
+            var inu_bud: [20]str
+            inu_bud[0] = "race"; inu_bud[1] = "--agent"; inu_bud[2] = "inu"
+            inu_bud[3] = "--agent-bin"; inu_bud[4] = inu_bin
+            inu_bud[5] = "--agent-harness"; inu_bud[6] = inu_har
+            inu_bud[7] = "--base"; inu_bud[8] = inu_base
+            inu_bud[9] = "--candidate"; inu_bud[10] = "wrong=FIX_BAD"
+            inu_bud[11] = "--candidate"; inu_bud[12] = "good=FIX_GOOD"
+            inu_bud[13] = "--pkg"; inu_bud[14] = "math.kd"
+            inu_bud[15] = "--budget"; inu_bud[16] = "$0.01"
+            inu_bud[17] = "--candidate-cost"; inu_bud[18] = "$0.01"
+            inu_bud[19] = "--format=json"
+            if run_cmd(prbot, inu_bud[0..20], &mut out_n) == 0 {
+                return fail("prbot race --agent inu should fail when budget exceeded", g_out[0..out_n])
+            }
+            if !b_has(g_out[0..out_n], b"\"status\":\"budget_exceeded\"") {
+                return fail("prbot race --agent inu missing budget_exceeded status", g_out[0..out_n])
+            }
+
+            // Fail-closed S_IFSOCK check on --egress-sock / --factotum-sock.
+            var bad_sock: [11]str
+            bad_sock[0] = "race"; bad_sock[1] = "--agent"; bad_sock[2] = "inu"
+            bad_sock[3] = "--agent-bin"; bad_sock[4] = inu_bin
+            bad_sock[5] = "--agent-harness"; bad_sock[6] = inu_har
+            bad_sock[7] = "--base"; bad_sock[8] = inu_base
+            bad_sock[9] = "--egress-sock=/etc/hosts"; bad_sock[10] = "--candidate=good=FIX_GOOD"
+            if run_cmd(prbot, bad_sock[0..11], &mut out_n) == 0 {
+                return fail("prbot race should fail closed on non-socket --egress-sock", g_out[0..out_n])
+            }
+
+            // Speculative loser cancellation: `slow=FIX_SLOW` (sleeps 8s) is immediately canceled when `good=FIX_GOOD` wins.
+            var spec_race: [18]str
+            spec_race[0] = "race"; spec_race[1] = "--agent"; spec_race[2] = "inu"
+            spec_race[3] = "--agent-bin"; spec_race[4] = inu_bin
+            spec_race[5] = "--agent-harness"; spec_race[6] = inu_har
+            spec_race[7] = "--base"; spec_race[8] = inu_base
+            spec_race[9] = "--candidate"; spec_race[10] = "slow=FIX_SLOW"
+            spec_race[11] = "--candidate"; spec_race[12] = "good=FIX_GOOD"
+            spec_race[13] = "--pkg"; spec_race[14] = "math.kd"
+            spec_race[15] = "--budget"; spec_race[16] = "$0.05"
+            spec_race[17] = "--format=json"
+            let t_spec0 = clock.mono_ns()
+            if !must_ok("prbot race --agent inu speculative cancel", prbot, spec_race[0..18], &mut out_n) { return 1 }
+            let spec_ms = (clock.mono_ns() - t_spec0) / 1000000u64
+            if !b_has(g_out[0..out_n], b"\"winner\":\"good\"") || !b_has(g_out[0..out_n], b"\"skipped_race_lost\"") || spec_ms > 6000u64 {
+                return fail("speculative race did not cancel slow loser promptly", g_out[0..out_n])
+            }
+
+            // Live Tier-2 warm KVM test for BOTH `prbot race --agent inu --tier=2 --warm` AND `eusocia replay --tier=2 --warm` (KVM hosts only).
+            if cluster.Tier2KvmReady() {
+                var vmp_sock_b: [560]u8
+                let vmp_sock = join_p(v13_dir, b"vmp.sock", vmp_sock_b[0..560])
+                var vp_up: [8]str
+                vp_up[0] = "vm-pool"; vp_up[1] = "up"; vp_up[2] = "--sock"; vp_up[3] = vmp_sock
+                vp_up[4] = "--slots"; vp_up[5] = "2"; vp_up[6] = "--prewarm"; vp_up[7] = "1"
+                var vp_up9: [9]str
+                for ri in 0usize..8 { vp_up9[ri] = vp_up[ri] }
+                vp_up9[8] = "--kuda"
+                let cells_b = "/home/draco/.local/bin/cells"
+                if fs.exists(cells_b) && run_cmd(cells_b, vp_up9[0..9], &mut out_n) == 0 {
+                    var vp_dn: [4]str
+                    vp_dn[0] = "vm-pool"; vp_dn[1] = "down"; vp_dn[2] = "--sock"; vp_dn[3] = vmp_sock
+
+                    var t2_race: [22]str
+                    t2_race[0] = "race"; t2_race[1] = "--agent"; t2_race[2] = "inu"
+                    t2_race[3] = "--agent-bin"; t2_race[4] = inu_bin
+                    t2_race[5] = "--agent-harness"; t2_race[6] = inu_har
+                    t2_race[7] = "--base"; t2_race[8] = inu_base
+                    t2_race[9] = "--candidate"; t2_race[10] = "good=FIX_GOOD"
+                    t2_race[11] = "--pkg"; t2_race[12] = "math.kd"
+                    t2_race[13] = "--tier=2"; t2_race[14] = "--warm"
+                    t2_race[15] = "--vm-pool-sock"; t2_race[16] = vmp_sock
+                    t2_race[17] = "--budget"; t2_race[18] = "$0.05"
+                    t2_race[19] = "--candidate-cost"; t2_race[20] = "$0.01"
+                    t2_race[21] = "--format=json"
+                    let t2_rc = run_cmd(prbot, t2_race[0..22], &mut out_n)
+                    let t2_ok = t2_rc == 0 && b_has(g_out[0..out_n], b"\"tier\":2") && b_has(g_out[0..out_n], b"\"winner\":\"good\"")
+                    if !t2_ok {
+                        let _ = run_cmd(cells_b, vp_dn[0..4], &mut out_n)
+                        return fail("prbot race --agent inu --tier=2 --warm failed", g_out[0..out_n])
+                    }
+
+                    // Restore rep_base/seed.txt to SEED_42 for Tier-2 warm replay check.
+                    let _ = fs.write_file(join_p(rep_base, b"seed.txt", rftmp[0..600]), b"SEED_42\n")
+                    var t2_rep: [9]str
+                    t2_rep[0] = "replay"; t2_rep[1] = det_tape
+                    t2_rep[2] = "--verify-key"; t2_rep[3] = "e2e-tape-hmac"
+                    t2_rep[4] = "--tier=2"; t2_rep[5] = "--warm"
+                    t2_rep[6] = "--vm-pool-sock"; t2_rep[7] = vmp_sock
+                    t2_rep[8] = "--json"
+                    let tr_rc = run_cmd(b, t2_rep[0..9], &mut out_n)
+                    var tr_out_n = b_copy(g_out2[0..g_out2.len], g_out[0..out_n])
+                    let _ = run_cmd(cells_b, vp_dn[0..4], &mut out_n)
+                    if tr_rc != 0 || !b_has(g_out2[0..tr_out_n], b"\"tier\":2") || !b_has(g_out2[0..tr_out_n], b"\"matched\":true") {
+                        return fail("eusocia replay --tier=2 --warm failed", g_out2[0..tr_out_n])
+                    }
+                }
+            }
         }
     }
 

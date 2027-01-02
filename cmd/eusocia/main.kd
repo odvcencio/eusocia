@@ -14,7 +14,7 @@ import (
     std.text
 )
 
-const VERSION: str = "0.12.0"
+const VERSION: str = "0.13.0"
 const MAX_SOURCE: usize = 8388608
 
 var g_ir: ir.Program
@@ -752,13 +752,15 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if cmd == "serve" { return cmd_serve(2, argc) }
     if cmd == "import" { return cmd_import(2, argc) }
     if cmd == "ws" { return cmd_ws(2, argc) }
+    if cmd == "replay" { return cmd_replay(2, argc) }
+    if cmd == "diff-runs" { return cmd_diff_runs(2, argc) }
     if cmd == "cluster" { return cmd_cluster(2, argc) }
     if cmd == "inspect" { return cmd_inspect(2, argc) }
     if cmd == "verify-provenance" { return cmd_verify_provenance(2, argc) }
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         println("eusocia v{} — durable workflow & agent orchestrator", VERSION)
         println("  core:    parse, fmt, check, explain, emit, import, init, new, doctor, guide")
-        println("  run:     run, resume, runs, status, approve, signal, pause, stop, recover, backfill, cron")
+        println("  run:     run, resume, runs, status, replay, diff-runs, approve, signal, pause, stop, recover, backfill, cron")
         println("  ws:      ws create|list|branch|run|exec|diff|apply|sync|rm (zero-checkout CoW worktrees)")
         println("  ops:     adapters, cache, history, sunset, inspect, verify-provenance, ui, serve")
         println("  cluster: up, down, status, top, search, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, join, fed, fn, vol, svc-mesh, gpu, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor")

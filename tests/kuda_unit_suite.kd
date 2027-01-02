@@ -106,7 +106,7 @@ func test_journal_reducer() -> i32 {
     return 0
 }
 
-func test_deltadb_history_and_cluster() -> i32 {
+func test_deltadb_history_and_cluster() -> i32 uses /rand:ro {
     let htbl = history.InitDeltaDBTables()
     if htbl < 0 { return 501 }
     if history.DeltaDBRecordRun(htbl, 1, b"run-1", b"ci", b"abc", b"ok", b"500") < 0 { return 502 }
@@ -145,7 +145,7 @@ func test_effect_policies_and_secrets() -> i32 {
     return 0
 }
 
-func test_adapter_pin_roundtrip() -> i32 {
+func test_adapter_pin_roundtrip() -> i32 uses /fs:ro {
     var l: adapter.Lockfile
     adapter.Reset(&mut l)
     var buf: [4096]u8
@@ -162,7 +162,7 @@ func test_adapter_pin_roundtrip() -> i32 {
     return 0
 }
 
-func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     // 1. ExtractURLHostPort + EgressForwardHTTP (EUS5102 deny + EUS5101 budget + allowed).
     var host_b: [256]u8
     var hlen = 0usize
@@ -432,7 +432,7 @@ func test_kuda_dialect_and_scatter_k8d() -> i32 {
     return 0
 }
 
-func test_provenance_and_warm_pool() -> i32 {
+func test_provenance_and_warm_pool() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /rand:ro {
     // 1. RFC 2104 HMAC-SHA256 known vector (RFC 4231 test case 2: key="Jefe", data="what do ya want for nothing?").
     var hhex: [64]u8
     let hn = history.HmacSha256Hex(b"Jefe", b"what do ya want for nothing?", hhex[0..64])
@@ -599,7 +599,7 @@ func test_uuid_and_stdfs() -> i32 uses /fs:rw, /clock:ro, /rand:ro {
     return 0
 }
 
-func test_v011_wave8_to_10() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /proc:exec {
+func test_v011_wave8_to_10() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /proc:exec, /env:ro {
     // 1. Pure K8sImportYAML with and without trailing newline.
     let y_nl = b"apiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\nstringData:\n  pw: s3cr3t\n"
     let y_nonl = b"apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: hello-job\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        command: [\"/bin/echo\", \"ok\"]"
@@ -764,6 +764,162 @@ func test_v012_ws_helpers() -> i32 uses /fs:ro, /env:ro {
     return 0
 }
 
+func test_v013_tape_sign_verify_and_diff() -> i32 uses /fs:rw {
+    let dir1 = "/tmp/eusocia-unit-v13-t1"
+    let dir2 = "/tmp/eusocia-unit-v13-t2"
+    let _ = stdfs.RemoveAll(dir1)
+    let _ = stdfs.RemoveAll(dir2)
+    let _ = fs.mkdir_all(dir1)
+    let _ = fs.mkdir_all(dir2)
+    defer {
+        let _ = stdfs.RemoveAll(dir1)
+        let _ = stdfs.RemoveAll(dir2)
+    }
+
+    let _ = fs.write_file("/tmp/eusocia-unit-v13-t1/a.txt", b"hello")
+    let _ = fs.write_file("/tmp/eusocia-unit-v13-t1/b.txt", b"world")
+    let _ = fs.write_file("/tmp/eusocia-unit-v13-t2/b.txt", b"world")
+    let _ = fs.write_file("/tmp/eusocia-unit-v13-t2/a.txt", b"hello")
+    var d1: [64]u8; var d2: [64]u8; var d3: [64]u8
+    let n1 = engine.ComputeTreeDigest(dir1, d1[0..64])
+    let n2 = engine.ComputeTreeDigest(dir2, d2[0..64])
+    if n1 != 64 || n2 != 64 || str.from_bytes(d1[0..64]) != str.from_bytes(d2[0..64]) { return 1401 }
+
+    // Mutate file -> TreeDigest must change deterministically.
+    let _ = fs.write_file("/tmp/eusocia-unit-v13-t2/b.txt", b"world2")
+    let n3 = engine.ComputeTreeDigest(dir2, d3[0..64])
+    if n3 != 64 || str.from_bytes(d1[0..64]) == str.from_bytes(d3[0..64]) { return 1402 }
+
+    // Build a ParsedTape, serialize with HMAC, verify, tamper-check, parse, and diff.
+    var ta: engine.ParsedTape
+    ta.RunIDLen = 5; ta.RunID[0] = 114u8; ta.RunID[1] = 117u8; ta.RunID[2] = 110u8; ta.RunID[3] = 45u8; ta.RunID[4] = 49u8
+    ta.PipelineLen = 4; ta.Pipeline[0] = 112u8; ta.Pipeline[1] = 105u8; ta.Pipeline[2] = 112u8; ta.Pipeline[3] = 101u8
+    ta.SourcePathLen = 0
+    ta.PlanHashLen = 0
+    ta.TargetLen = 8; let t_ws = b"cells-ws"
+    for k in 0usize..8 { ta.Target[k] = t_ws[k] }
+    ta.StatusLen = 2; ta.Status[0] = 111u8; ta.Status[1] = 107u8
+    ta.WorkDirLen = 0
+    ta.TreeDigestLen = 64
+    for k in 0usize..64 { ta.TreeDigest[k] = d1[k] }
+    ta.PostTreeDigestLen = 64
+    for k in 0usize..64 { ta.PostTreeDigest[k] = d2[k] }
+    ta.EgressTapeRefLen = 0
+    ta.EgressTapeSha256Len = 0
+    ta.FactotumDigestLen = 0
+    ta.ForkedFromLen = 0
+    ta.ForkStepLen = 0
+    ta.TotalCostMicros = 2500
+    ta.StepCount = 1
+    ta.Steps[0].IDLen = 2; ta.Steps[0].ID[0] = 115u8; ta.Steps[0].ID[1] = 49u8
+    ta.Steps[0].KindLen = 4; ta.Steps[0].Kind[0] = 101u8; ta.Steps[0].Kind[1] = 120u8; ta.Steps[0].Kind[2] = 101u8; ta.Steps[0].Kind[3] = 99u8
+    ta.Steps[0].ArgvCount = 2
+    ta.Steps[0].ArgvLens[0] = 9; let b_echo = b"/bin/echo"
+    for k in 0usize..9 { ta.Steps[0].Argv[0][k] = b_echo[k] }
+    ta.Steps[0].ArgvLens[1] = 2; ta.Steps[0].Argv[1][0] = 104u8; ta.Steps[0].Argv[1][1] = 105u8
+    ta.Steps[0].CommandLen = 0
+    ta.Steps[0].ExitCode = 0
+    ta.Steps[0].StatusLen = 2; ta.Steps[0].Status[0] = 111u8; ta.Steps[0].Status[1] = 107u8
+    ta.Steps[0].CostMicros = 2500
+    ta.Steps[0].StdoutLen = 3; ta.Steps[0].Stdout[0] = 104u8; ta.Steps[0].Stdout[1] = 105u8; ta.Steps[0].Stdout[2] = 10u8
+    let _ = history.Sha256Hex(b"hi\n", ta.Steps[0].StdoutSha256[0..64])
+    ta.Steps[0].StderrLen = 0
+    let _ = history.Sha256Hex(b"", ta.Steps[0].StderrSha256[0..64])
+
+    var jbuf: [32768]u8
+    let jn = engine.WriteTapeJSON(&ta, b"unit-tape-key", jbuf[0..32768])
+    if jn == 0 { return 1403 }
+    var vmsg: [128]u8
+    if !engine.VerifyTapeBytes(jbuf[0..jn], b"unit-tape-key", vmsg[0..128]) { return 1404 }
+    if engine.VerifyTapeBytes(jbuf[0..jn], b"wrong-key", vmsg[0..128]) { return 1405 }
+
+    // Tamper 1 byte -> must fail closed.
+    jbuf[25] = jbuf[25] ^ 1u8
+    if engine.VerifyTapeBytes(jbuf[0..jn], b"", vmsg[0..128]) { return 1406 }
+    jbuf[25] = jbuf[25] ^ 1u8
+
+    var parsed: engine.ParsedTape
+    if !engine.ParseTapeBytes(jbuf[0..jn], &mut parsed) { return 1407 }
+    if parsed.StepCount != 1 || parsed.Steps[0].ArgvCount != 2 || parsed.TotalCostMicros != 2500 { return 1408 }
+    if str.from_bytes(parsed.Steps[0].Stdout[0..parsed.Steps[0].StdoutLen]) != "hi\n" { return 1409 }
+
+    // Diff identical vs modified tape.
+    var dbuf: [16384]u8
+    var ident = false
+    let dn1 = engine.DiffTapesJSON(&ta, &parsed, dbuf[0..16384], &mut ident)
+    if dn1 == 0 || !ident { return 1410 }
+
+    parsed.Steps[0].ExitCode = 1
+    parsed.TotalCostMicros = 5000
+    let dn2 = engine.DiffTapesJSON(&ta, &parsed, dbuf[0..16384], &mut ident)
+    if dn2 == 0 || ident { return 1411 }
+    if !cluster.BytesHasSub(dbuf[0..dn2], b"\"exit_code_changed\"") || !cluster.BytesHasSub(dbuf[0..dn2], b"\"cost_delta_micros\":2500") { return 1412 }
+    return 0
+}
+
+func test_v013_ui_races_and_path_safety() -> i32 uses /fs:rw, /rand:ro {
+    if !ui.ValidSafeID("race-1.a_b") || ui.ValidSafeID("") || ui.ValidSafeID("..") || ui.ValidSafeID("../x") || ui.ValidSafeID("a/b") {
+        return 1421
+    }
+    var ub: [48]u8
+    let u0 = ui.FormatMicrosUSD(0, ub[0..48])
+    if str.from_bytes(ub[0..u0]) != "$0.000000" { return 1422 }
+    let u1 = ui.FormatMicrosUSD(1250000, ub[0..48])
+    if str.from_bytes(ub[0..u1]) != "$1.250000" { return 1423 }
+
+    // Path traversal & symlink containment tests for promote.
+    let root = "/tmp/eusocia-unit-v13-root"
+    let sib = "/tmp/eusocia-unit-v13-root2"
+    let _ = stdfs.RemoveAll(root)
+    let _ = stdfs.RemoveAll(sib)
+    let _ = fs.mkdir_all("/tmp/eusocia-unit-v13-root/sub")
+    let _ = fs.mkdir_all(sib)
+    let _ = fs.symlink(sib, "/tmp/eusocia-unit-v13-root/link_out")
+    defer {
+        let _ = stdfs.RemoveAll(root)
+        let _ = stdfs.RemoveAll(sib)
+    }
+
+    if !ui.IsSafePromotePath("/tmp/eusocia-unit-v13-root/sub", root) { return 1424 }
+    if ui.IsSafePromotePath("/tmp/eusocia-unit-v13-root2", root) { return 1425 }
+    if ui.IsSafePromotePath("/tmp/eusocia-unit-v13-root/../eusocia-unit-v13-root2", root) { return 1426 }
+    if ui.IsSafePromotePath("/tmp/eusocia-unit-v13-root/link_out", root) { return 1427 }
+    if ui.IsSafePromotePath("/etc", root) { return 1428 }
+
+    // SaveRaceAtomic + LoadRace + ListRaceIDs roundtrip.
+    let rdir = "/tmp/eusocia-unit-v13-root/races"
+    var rec: ui.RaceRecord
+    let rid_b = b"race-ut-1"
+    for k in 0usize..rid_b.len { rec.RaceID[k] = rid_b[k] }
+    rec.RaceIDLen = rid_b.len
+    rec.Status[0] = 111u8; rec.Status[1] = 107u8; rec.StatusLen = 2
+    rec.Revision = 1
+    rec.Agent[0] = 105u8; rec.Agent[1] = 110u8; rec.Agent[2] = 117u8; rec.AgentLen = 3
+    rec.Winner[0] = 103u8; rec.Winner[1] = 111u8; rec.Winner[2] = 111u8; rec.Winner[3] = 100u8; rec.WinnerLen = 4
+    rec.Tier = 1
+    rec.BudgetMicros = 50000
+    rec.SpentMicros = 10000
+    rec.CandCount = 1
+    rec.Cands[0].Name[0] = 103u8; rec.Cands[0].NameLen = 1
+    rec.Cands[0].Status[0] = 111u8; rec.Cands[0].Status[1] = 107u8; rec.Cands[0].StatusLen = 2
+    rec.Cands[0].CheckRC = 0; rec.Cands[0].VerifyRC = 0; rec.Cands[0].TestRC = 0; rec.Cands[0].CostMicros = 10000
+    if !ui.SaveRaceAtomic(rdir, &rec) { return 1429 }
+
+    var loaded: ui.RaceRecord
+    if !ui.LoadRace(rdir, "race-ut-1", &mut loaded) { return 1430 }
+    if loaded.SpentMicros != 10000 || loaded.BudgetMicros != 50000 || loaded.CandCount != 1 { return 1431 }
+    if ui.LoadRace(rdir, "../escape", &mut loaded) { return 1432 }
+
+    // Pure Shimu SSR rendering of /races & upgraded / nav.
+    var t: cluster.Tables
+    var html: [65536]u8
+    var hdr: [1024]u8
+    var hlen = 0usize
+    let rn = ui.RenderControlCenterPage(b"GET /races HTTP/1.1\r\nHost: x\r\n\r\n", 21usize, "/races", &g_ir, b"h123", ".eusocia/runs", 1u64, false, 3i32, &t, html[0..65536], hdr[0..1024], &mut hlen)
+    if rn == 0 || !cluster.BytesHasSub(html[0..rn], b"Speculative CoW Races") || !cluster.BytesHasSub(html[0..rn], b"/races") { return 1433 }
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
@@ -793,6 +949,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if rc != 0 { eprintln("FAIL test_v012_bm25_history_recall code={}", rc); return rc }
     rc = test_v012_ws_helpers()
     if rc != 0 { eprintln("FAIL test_v012_ws_helpers code={}", rc); return rc }
+    rc = test_v013_tape_sign_verify_and_diff()
+    if rc != 0 { eprintln("FAIL test_v013_tape_sign_verify_and_diff code={}", rc); return rc }
+    rc = test_v013_ui_races_and_path_safety()
+    if rc != 0 { eprintln("FAIL test_v013_ui_races_and_path_safety code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

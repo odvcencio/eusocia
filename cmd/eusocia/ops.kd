@@ -649,6 +649,16 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
             if i >= argc { return 2 }
             hist_override = os.argv(i) }
         else if flags && str.starts_with(arg, "--history-dir=") { hist_override = str.slice(arg, 14, arg.len) }
+        else if flags && arg == "--record-tape" {
+            i = i + 1
+            if i >= argc { return 2 }
+            opts.RecordTapePath = os.argv(i) }
+        else if flags && str.starts_with(arg, "--record-tape=") { opts.RecordTapePath = str.slice(arg, 14, arg.len) }
+        else if flags && arg == "--egress-tape" {
+            i = i + 1
+            if i >= argc { return 2 }
+            opts.EgressTapeRef = os.argv(i) }
+        else if flags && str.starts_with(arg, "--egress-tape=") { opts.EgressTapeRef = str.slice(arg, 14, arg.len) }
         else if flags && arg == "--lockfile" {
             i = i + 1
             if i >= argc { return 2 }
@@ -985,7 +995,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
     return rc
 }
 
-func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_resume(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var runs_override = ""
@@ -1209,7 +1219,7 @@ func cmd_runs(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo {
     return 0
 }
 
-func cmd_recover(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_recover(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var runs_override = ""
@@ -1285,7 +1295,7 @@ func cmd_recover(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /e
     return 0
 }
 
-func cmd_backfill(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_backfill(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
     var runs_override = ""
@@ -1966,6 +1976,8 @@ func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec
     var port = "7891"
     var dir = "."
     var runs_override = ""
+    var races_override = ""
+    var ui_token = ""
     var redact = false
     var path = ""
     while i < argc {
@@ -1974,14 +1986,27 @@ func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec
             i = i + 1
             if i >= argc { return 2 }
             port = os.argv(i) }
+        else if str.starts_with(arg, "--port=") { port = str.slice(arg, 7, arg.len) }
         else if arg == "--dir" {
             i = i + 1
             if i >= argc { return 2 }
             dir = os.argv(i) }
+        else if str.starts_with(arg, "--dir=") { dir = str.slice(arg, 6, arg.len) }
         else if arg == "--runs-dir" {
             i = i + 1
             if i >= argc { return 2 }
             runs_override = os.argv(i) }
+        else if str.starts_with(arg, "--runs-dir=") { runs_override = str.slice(arg, 11, arg.len) }
+        else if arg == "--races-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            races_override = os.argv(i) }
+        else if str.starts_with(arg, "--races-dir=") { races_override = str.slice(arg, 12, arg.len) }
+        else if arg == "--token" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ui_token = os.argv(i) }
+        else if str.starts_with(arg, "--token=") { ui_token = str.slice(arg, 8, arg.len) }
         else if arg == "--redact-labels" { redact = true }
         else if str.starts_with(arg, "-") { let _ = arg }
         else { path = arg }
@@ -1991,6 +2016,7 @@ func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec
     else { ir.Reset(&mut g_ir) }
     var rdbuf: [512]u8
     let runs_dir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    ui.SetUIOptions(dir, ui_token, races_override)
     var abuf: [128]u8
     var ap = 0usize
     let pre = b"127.0.0.1:"
@@ -2545,6 +2571,9 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
     var mtls_only = false
     var no_mtls = false
     var no_auth = false
+    var vm_pool = false
+    var record_tape = ""
+    var replay_tape = ""
     var cluster_id = ""
     var region = ""
     var tier = ""
@@ -2557,7 +2586,20 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
         else if flags && arg == "--mtls-only" { mtls_only = true }
         else if flags && arg == "--no-mtls" { no_mtls = true }
         else if flags && arg == "--no-auth" { no_auth = true }
-        else if flags && arg == "--dir" {
+        else if flags && arg == "--vm-pool" { vm_pool = true }
+        else if flags && arg == "--record-tape" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --record-tape value"); return 2 }
+            record_tape = os.argv(i)
+        } else if flags && str.starts_with(arg, "--record-tape=") {
+            record_tape = str.slice(arg, 14, arg.len)
+        } else if flags && arg == "--replay-tape" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster up: missing --replay-tape value"); return 2 }
+            replay_tape = os.argv(i)
+        } else if flags && str.starts_with(arg, "--replay-tape=") {
+            replay_tape = str.slice(arg, 14, arg.len)
+        } else if flags && arg == "--dir" {
             i = i + 1
             if i >= argc { eprintln("eusocia cluster up: missing --dir value"); return 2 }
             dir = os.argv(i)
@@ -2608,7 +2650,7 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
         }
         var cm_buf: [32]u8
         let cm_s = str.from_bytes(text.FormatI64(cost_micros, cm_buf[0..32]) ?? b"0")
-        var args: [24]str
+        var args: [32]str
         var ac = 0usize
         args[ac] = "up"; ac = ac + 1
         args[ac] = "--dir"; ac = ac + 1
@@ -2619,6 +2661,9 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
         if mtls_only { args[ac] = "--mtls-only"; ac = ac + 1 }
         if no_mtls { args[ac] = "--no-mtls"; ac = ac + 1 }
         if no_auth { args[ac] = "--no-auth"; ac = ac + 1 }
+        if vm_pool { args[ac] = "--vm-pool"; ac = ac + 1 }
+        if record_tape.len > 0 { args[ac] = "--record-tape"; ac = ac + 1; args[ac] = record_tape; ac = ac + 1 }
+        if replay_tape.len > 0 { args[ac] = "--replay-tape"; ac = ac + 1; args[ac] = replay_tape; ac = ac + 1 }
         if cluster_id.len > 0 { args[ac] = "--cluster-id"; ac = ac + 1; args[ac] = cluster_id; ac = ac + 1 }
         if region.len > 0 { args[ac] = "--region"; ac = ac + 1; args[ac] = region; ac = ac + 1 }
         if tier.len > 0 { args[ac] = "--tier"; ac = ac + 1; args[ac] = tier; ac = ac + 1 }
@@ -2636,6 +2681,9 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
     var peers_empty: [1]str
     cluster.SetServerMtlsOnly(mtls_only)
     cluster.SetServerNoMtls(no_mtls)
+    cluster.SetServerVmPool(vm_pool, "")
+    if record_tape.len > 0 { cluster.SetServerRecordTapePath(record_tape) }
+    if replay_tape.len > 0 { cluster.SetServerReplayTapePath(replay_tape) }
     cluster.SetClusterIdentity(cluster_id, region, tier, cost_micros)
     cluster.InitRaft(1u64, "", peers_empty[0..0])
     return cluster.ServeHTTP(cdir, listen)
@@ -7366,7 +7414,7 @@ func cmd_cluster_join(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, 
     return 0
 }
 
-func cmd_cluster_fed(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_fed(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     if start_i >= argc {
         eprintln("usage: eusocia cluster fed <peer|peers|remove|status|probe|dispatch|pull-artifact> [options]")
         return 2

@@ -180,6 +180,22 @@ func cmd_ws_exec(cells_bin: str, start_i: usize, argc: usize) -> i32 uses /fs:rw
             if i >= argc { return 2 }
             ws_opts.EgressSock = os.argv(i); i = i + 1; continue
         }
+        if flags && a == "--record-tape" {
+            i = i + 1
+            if i >= argc { return 2 }
+            run_opts.RecordTapePath = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--record-tape=") {
+            run_opts.RecordTapePath = str.slice(a, 14, a.len); i = i + 1; continue
+        }
+        if flags && a == "--egress-tape" {
+            i = i + 1
+            if i >= argc { return 2 }
+            run_opts.EgressTapeRef = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--egress-tape=") {
+            run_opts.EgressTapeRef = str.slice(a, 14, a.len); i = i + 1; continue
+        }
         if flags && a == "--timeout" {
             i = i + 1
             if i >= argc { return 2 }
