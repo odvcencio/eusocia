@@ -12,6 +12,7 @@ import (
 
 var g_out: [262144]u8
 var g_out2: [262144]u8
+var g_huge_txt: [270000]u8
 var g_http: [131072]u8
 var g_body: [65536]u8
 var g_tmp: [256]u8
@@ -248,8 +249,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         k8d = make_abs(k8d_arg, g_k8d[0..512])
     } else if k8d_env.len > 0 && fs.exists(k8d_env) {
         k8d = make_abs(k8d_env, g_k8d[0..512])
-    } else if fs.exists("/home/draco/work/kudanetes/dist/kudanetes") {
-        k8d = "/home/draco/work/kudanetes/dist/kudanetes"
+    } else {
+        let home_d = os.env("HOME") ?? ""
+        if home_d.len > 0 {
+            let cand_k8d = join_p(home_d, b"work/kudanetes/dist/kudanetes", g_k8d[0..512])
+            if fs.exists(cand_k8d) { k8d = cand_k8d }
+        }
     }
 
     // Create temp directory /tmp/eusocia-e2e-<pid>
@@ -265,7 +270,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     // 1. Version, doctor, guide, init, new
     var a1: [1]str; a1[0] = "version"
     if !must_ok("version", b, a1[0..1], &mut out_n) { return 1 }
-    if !b_has(g_out[0..out_n], b"eusocia v0.13.0") { return fail("version prefix", g_out[0..out_n]) }
+    if !b_has(g_out[0..out_n], b"eusocia v0.13.1") { return fail("version prefix", g_out[0..out_n]) }
     var doc_args: [4]str; doc_args[0] = "doctor"; doc_args[1] = "--dir"; doc_args[2] = tmp; doc_args[3] = "--format=json"
     if !must_ok("doctor --format=json", b, doc_args[0..4], &mut out_n) { return 1 }
     if !b_has(g_out[0..out_n], b"\"landlock_abi\":") || !b_has(g_out[0..out_n], b"\"version\":") {
@@ -3579,8 +3584,15 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                 var vp_up9: [9]str
                 for ri in 0usize..8 { vp_up9[ri] = vp_up[ri] }
                 vp_up9[8] = "--kuda"
-                let cells_b = "/home/draco/.local/bin/cells"
-                if fs.exists(cells_b) && run_cmd(cells_b, vp_up9[0..9], &mut out_n) == 0 {
+                var cells_b_buf: [512]u8
+                var cells_b = ""
+                let home_c = os.env("HOME") ?? ""
+                if home_c.len > 0 {
+                    let hc = join_p(home_c, b".local/bin/cells", cells_b_buf[0..512])
+                    if fs.exists(hc) { cells_b = hc }
+                }
+                if cells_b.len == 0 && fs.exists("/usr/local/bin/cells") { cells_b = "/usr/local/bin/cells" }
+                if cells_b.len > 0 && run_cmd(cells_b, vp_up9[0..9], &mut out_n) == 0 {
                     var vp_dn: [4]str
                     vp_dn[0] = "vm-pool"; vp_dn[1] = "down"; vp_dn[2] = "--sock"; vp_dn[3] = vmp_sock
 
@@ -3597,10 +3609,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                     t2_race[19] = "--candidate-cost"; t2_race[20] = "$0.01"
                     t2_race[21] = "--format=json"
                     let t2_rc = run_cmd(prbot, t2_race[0..22], &mut out_n)
-                    let t2_ok = t2_rc == 0 && b_has(g_out[0..out_n], b"\"tier\":2") && b_has(g_out[0..out_n], b"\"winner\":\"good\"")
+                    let t2_ok = t2_rc == 0 && b_has(g_out[0..out_n], b"\"tier\":2") && b_has(g_out[0..out_n], b"\"winner\":\"good\"") &&
+                        b_has(g_out[0..out_n], b"--- a/math.kd") && b_has(g_out[0..out_n], b"@@ -") &&
+                        b_has(g_out[0..out_n], b"+func add(a: i64, b: i64) -> i64 { return a + b }")
                     if !t2_ok {
                         let _ = run_cmd(cells_b, vp_dn[0..4], &mut out_n)
-                        return fail("prbot race --agent inu --tier=2 --warm failed", g_out[0..out_n])
+                        return fail("prbot race --agent inu --tier=2 --warm failed or missing unified diff hunks", g_out[0..out_n])
                     }
 
                     // Restore rep_base/seed.txt to SEED_42 for Tier-2 warm replay check.
@@ -3645,6 +3659,398 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                     }
                 }
             }
+        }
+    }
+
+    // 17. v0.13.1 prbot <-> inu v0.7.x interop, --record-tape, --require-tests, unified diffs, and --help UX.
+    if fs.exists(prbot) {
+        var v131_b: [512]u8
+        let v131_dir = join_p(tmp, b"v131-interop", v131_b[0..512])
+        let _ = fs.mkdir_all(v131_dir)
+
+        // 17a. --help / --version UX checks (must exit 0 immediately; `eusocia ui --help` must NOT start server).
+        var ph: [1]str; ph[0] = "--help"
+        if !must_ok("prbot --help", prbot, ph[0..1], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"usage: prbot") { return fail("prbot --help output", g_out[0..out_n]) }
+        ph[0] = "--version"
+        if !must_ok("prbot --version", prbot, ph[0..1], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"prbot v0.13.1") { return fail("prbot --version output", g_out[0..out_n]) }
+        var uh: [2]str; uh[0] = "ui"; uh[1] = "--help"
+        if !must_ok("eusocia ui --help", b, uh[0..2], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"usage: eusocia ui") { return fail("eusocia ui --help output", g_out[0..out_n]) }
+        uh[0] = "verify-provenance"; uh[1] = "--help"
+        if !must_ok("eusocia verify-provenance --help", b, uh[0..2], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"usage: eusocia verify-provenance") { return fail("eusocia verify-provenance --help output", g_out[0..out_n]) }
+
+        // 17b + 17c. `--require-tests` rejects test-deleting candidate; winning candidate produces
+        // unified diff hunks in JSON + Control Center `/races` AND a signed replayable `eusocia.tape/v1`.
+        var rbase_b: [560]u8; var rtgt_b: [560]u8; var rnotest_b: [560]u8; var rfix_b: [560]u8
+        var rraces_b: [560]u8; var rtape_b: [560]u8; var ftape_b: [560]u8; var rprov_b: [560]u8; var rf_b: [600]u8
+        let rbase = join_p(v131_dir, b"base", rbase_b[0..560])
+        let rtgt = join_p(v131_dir, b"tgt", rtgt_b[0..560])
+        let rnotest = join_p(v131_dir, b"cand-notest", rnotest_b[0..560])
+        let rfix = join_p(v131_dir, b"cand-fix", rfix_b[0..560])
+        let rraces = join_p(v131_dir, b"races", rraces_b[0..560])
+        let rtape = join_p(v131_dir, b"race.tape.json", rtape_b[0..560])
+        let ftape = join_p(v131_dir, b"race-fork.tape.json", ftape_b[0..560])
+        let rprov = join_p(v131_dir, b"race.prov.json", rprov_b[0..560])
+        let _ = fs.mkdir_all(rbase); let _ = fs.mkdir_all(rtgt)
+        let _ = fs.mkdir_all(rnotest); let _ = fs.mkdir_all(rfix); let _ = fs.mkdir_all(rraces)
+
+        let buggy_src = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a - b }\ntest \"add\" { assert(add(2, 3) == 5) }\n"
+        let notest_src = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a - b }\n"
+        let fixed_src = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\n"
+        let _ = fs.write_file(join_p(rbase, b"math.kd", rf_b[0..600]), buggy_src)
+        let _ = fs.write_file(join_p(rtgt, b"math.kd", rf_b[0..600]), buggy_src)
+        let _ = fs.write_file(join_p(rnotest, b"math.kd", rf_b[0..600]), notest_src)
+        let _ = fs.write_file(join_p(rfix, b"math.kd", rf_b[0..600]), fixed_src)
+
+        var c1_b: [600]u8; var c2_b: [600]u8
+        var p1 = b_copy(c1_b[0..600], b"notests="); p1 = p1 + b_copy(c1_b[p1..600], rnotest.as_bytes())
+        var p2 = b_copy(c2_b[0..600], b"fixed="); p2 = p2 + b_copy(c2_b[p2..600], rfix.as_bytes())
+        var pr_t: [24]str
+        pr_t[0] = "race"; pr_t[1] = "--base"; pr_t[2] = rbase
+        pr_t[3] = "--candidate"; pr_t[4] = str.from_bytes(c1_b[0..p1])
+        pr_t[5] = "--candidate"; pr_t[6] = str.from_bytes(c2_b[0..p2])
+        pr_t[7] = "--pkg"; pr_t[8] = "math.kd"
+        pr_t[9] = "--target"; pr_t[10] = rtgt
+        pr_t[11] = "--races-dir"; pr_t[12] = rraces
+        pr_t[13] = "--record-tape"; pr_t[14] = rtape
+        pr_t[15] = "--provenance"; pr_t[16] = rprov
+        pr_t[17] = "--provenance-key"; pr_t[18] = "e2e-v131-hmac"
+        pr_t[19] = "--budget"; pr_t[20] = "$0.10"
+        pr_t[21] = "--candidate-cost"; pr_t[22] = "$0.01"
+        pr_t[23] = "--format=json"
+        if !must_ok("prbot race --require-tests + unified diff + --record-tape", prbot, pr_t[0..24], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"winner\":\"fixed\"") ||
+           !b_has(g_out[0..out_n], b"\"status\":\"test_failed\"") ||
+           !b_has(g_out[0..out_n], b"\"tape_signed\":true") ||
+           !b_has(g_out[0..out_n], b"--- a/math.kd") ||
+           !b_has(g_out[0..out_n], b"+++ b/math.kd") ||
+           !b_has(g_out[0..out_n], b"+func add(a: i64, b: i64) -> i64 { return a + b }") {
+            return fail("prbot race v0.13.1 --require-tests/udiff/tape mismatch", g_out[0..out_n])
+        }
+
+        // Verify Control Center `/races` snapshot JSON persisted unified diff hunks.
+        var rid_v: [96]u8
+        let rid_vf = json.Field(g_out[0..out_n], b"run_id")
+        if rid_vf.err != 0 { return fail("v0.13.1 race missing run_id", g_out[0..out_n]) }
+        let rid_ur = json.UnescapeString(g_out[rid_vf.val.start..rid_vf.val.end], rid_v[0..96])
+        if rid_ur.err != 0 { return fail("v0.13.1 race invalid run_id", g_out[0..out_n]) }
+        var rjf_b: [128]u8; var rjp_b: [600]u8
+        var rjp = b_copy(rjf_b[0..128], rid_ur.val)
+        rjp = rjp + b_copy(rjf_b[rjp..128], b".json")
+        let rj_path = join_p(rraces, rjf_b[0..rjp], rjp_b[0..600])
+        var rj_raw: [32768]u8
+        let rjn = read_file_all(rj_path, rj_raw[0..32768])
+        if rjn <= 0 || !b_has(rj_raw[0..rjn as usize], b"--- a/math.kd") || !b_has(rj_raw[0..rjn as usize], b"@@ -") {
+            return fail("Control Center race snapshot missing unified diff hunks", rj_raw[0..64])
+        }
+
+        // Replay the prbot race tape directly via `eusocia replay --verify-key`!
+        var rrep: [9]str
+        rrep[0] = "replay"; rrep[1] = rtape
+        rrep[2] = "--verify-key"; rrep[3] = "e2e-v131-hmac"
+        rrep[4] = "--base"; rrep[5] = rtgt
+        rrep[6] = "--tier=1"; rrep[7] = "--kuda"; rrep[8] = "--json"
+        if !must_ok("eusocia replay on prbot race tape", b, rrep[0..9], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"matched\":true") || !b_has(g_out[0..out_n], b"\"base_tree_match\":true") {
+            return fail("eusocia replay on prbot race tape did not match", g_out[0..out_n])
+        }
+
+        // Time-travel fork from `fixed.test` and diff the two runs with `eusocia diff-runs`!
+        var rfk: [15]str
+        rfk[0] = "replay"; rfk[1] = rtape
+        rfk[2] = "--verify-key"; rfk[3] = "e2e-v131-hmac"
+        rfk[4] = "--base"; rfk[5] = rtgt
+        rfk[6] = "--from-step"; rfk[7] = "fixed.test"
+        rfk[8] = "--override-cmd"; rfk[9] = "echo prbot_race_fork_ok"
+        rfk[10] = "--record-tape"; rfk[11] = ftape
+        rfk[12] = "--tier=1"; rfk[13] = "--kuda"; rfk[14] = "--json"
+        if !must_ok("eusocia replay time-travel fork on prbot race tape", b, rfk[0..15], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"prbot_race_fork_ok") {
+            return fail("prbot race tape fork missing override stdout", g_out[0..out_n])
+        }
+        var rdf: [4]str
+        rdf[0] = "diff-runs"; rdf[1] = rtape; rdf[2] = ftape; rdf[3] = "--json"
+        if !must_ok("eusocia diff-runs on prbot race vs fork tape", b, rdf[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"identical\":false") || !b_has(g_out[0..out_n], b"\"step_id\":\"fixed.test\"") {
+            return fail("eusocia diff-runs on prbot race tape mismatch", g_out[0..out_n])
+        }
+
+        // Tamper 1 byte in race.tape.json -> replay --verify-key MUST fail closed!
+        var rt_raw: [32768]u8
+        let rtn = read_file_all(rtape, rt_raw[0..32768])
+        if rtn <= 20 { return fail("race.tape.json too small", b"") }
+        rt_raw[10] = rt_raw[10] ^ 1u8
+        var tamp_rt_b: [560]u8
+        let tamp_rt = join_p(v131_dir, b"race.tampered.tape.json", tamp_rt_b[0..560])
+        let _ = fs.write_file(tamp_rt, rt_raw[0..rtn as usize])
+        rrep[1] = tamp_rt
+        if run_cmd(b, rrep[0..9], &mut out_n) == 0 {
+            return fail("tampered prbot race tape should fail replay --verify-key!", g_out[0..out_n])
+        }
+
+        // 17d. Native `inu v0.7.x` backend flag pass-through, INU_BACKEND preservation,
+        // `log_excerpt` on `agent_failed`, and fail-closed validation (pure-Kuda mock `inu`!).
+        var mdir_b: [560]u8; var msrc_b: [600]u8; var mbin_b: [600]u8; var mlog_b: [600]u8
+        let mdir = join_p(v131_dir, b"mock-inu", mdir_b[0..560])
+        let _ = fs.mkdir_all(mdir)
+        let msrc = join_p(mdir, b"main.kd", msrc_b[0..600])
+        let mbin = join_p(mdir, b"mock-inu", mbin_b[0..600])
+        let mlog = join_p(v131_dir, b"mock-argv.txt", mlog_b[0..600])
+        let mock_kd = b"pkg main\nvar g_log: [8192]u8\nfunc main() -> i32 uses /fs:rw, /env:ro, /io/stdout:wo {\n  let lp = os.env(\"MOCK_INU_LOG\") ?? \"\"\n  let argc = os.argc()\n  var p = 0usize\n  for i in 1usize..argc {\n    let ab = os.argv(i).as_bytes()\n    for k in 0usize..ab.len { if p + 2 < g_log.len { g_log[p] = ab[k]; p = p + 1 } }\n    if p + 1 < g_log.len { g_log[p] = 10u8; p = p + 1 }\n  }\n  if lp.len > 0 { let _ = fs.write_file(lp, g_log[0..p]) }\n  println(\"MOCK_AGENT_BOOM_DIAG\")\n  return 2\n}\n"
+        let _ = fs.write_file(msrc, mock_kd)
+        var kuda_b_buf: [512]u8
+        var kuda_b = ""
+        let home_k = os.env("HOME") ?? ""
+        if home_k.len > 0 {
+            let hk = join_p(home_k, b".local/bin/kuda", kuda_b_buf[0..512])
+            if fs.exists(hk) { kuda_b = hk }
+        }
+        if kuda_b.len == 0 && fs.exists("/usr/local/bin/kuda") { kuda_b = "/usr/local/bin/kuda" }
+        if kuda_b.len > 0 {
+            var bmock: [7]str
+            bmock[0] = "-C"; bmock[1] = mdir; bmock[2] = kuda_b; bmock[3] = "build"; bmock[4] = "main.kd"; bmock[5] = "-o"; bmock[6] = mbin
+            if !must_ok("compile pure-Kuda mock-inu", "/usr/bin/env", bmock[0..7], &mut out_n) { return 1 }
+
+            var mlog_env_b: [640]u8
+            var mep = b_copy(mlog_env_b[0..640], b"MOCK_INU_LOG=")
+            mep = mep + b_copy(mlog_env_b[mep..640], mlog.as_bytes())
+            let mlog_env = str.from_bytes(mlog_env_b[0..mep])
+            var argv_buf: [4096]u8
+
+            // (i) `--cursor muse-ember-1.1-high` + `log_excerpt` in JSON!
+            var mc1: [16]str
+            mc1[0] = mlog_env; mc1[1] = prbot; mc1[2] = "race"
+            mc1[3] = "--agent"; mc1[4] = "inu"; mc1[5] = "--agent-bin"; mc1[6] = mbin
+            mc1[7] = "--cursor"; mc1[8] = "muse-ember-1.1-high"
+            mc1[9] = "--base"; mc1[10] = rbase
+            mc1[11] = "--candidate"; mc1[12] = "a=fix"
+            mc1[13] = "--pkg"; mc1[14] = "math.kd"; mc1[15] = "--format=json"
+            let _ = run_cmd("/usr/bin/env", mc1[0..16], &mut out_n)
+            if !b_has(g_out[0..out_n], b"\"log_excerpt\":\"MOCK_AGENT_BOOM_DIAG") {
+                return fail("prbot race json missing log_excerpt on agent_failed", g_out[0..out_n])
+            }
+            let an1 = read_file_all(mlog, argv_buf[0..4096])
+            if an1 <= 0 || !b_has(argv_buf[0..an1 as usize], b"--cursor\nmuse-ember-1.1-high\n") || b_has(argv_buf[0..an1 as usize], b"--local\n") {
+                return fail("prbot --cursor did not forward --cursor without --local", argv_buf[0..64])
+            }
+
+            // (ii) Bare `--cursor` before `--base` (must not swallow `--base`) + text `log:` excerpt!
+            var mc2: [14]str
+            mc2[0] = mlog_env; mc2[1] = prbot; mc2[2] = "race"
+            mc2[3] = "--agent"; mc2[4] = "inu"; mc2[5] = "--agent-bin"; mc2[6] = mbin
+            mc2[7] = "--cursor"; mc2[8] = "--base"; mc2[9] = rbase
+            mc2[10] = "--candidate"; mc2[11] = "a=fix"
+            mc2[12] = "--pkg"; mc2[13] = "math.kd"
+            let _ = run_cmd("/usr/bin/env", mc2[0..14], &mut out_n)
+            if !b_has(g_out[0..out_n], b"log: MOCK_AGENT_BOOM_DIAG") {
+                return fail("prbot race text missing compact log excerpt on agent_failed", g_out[0..out_n])
+            }
+            let an2 = read_file_all(mlog, argv_buf[0..4096])
+            if an2 <= 0 || !b_has(argv_buf[0..an2 as usize], b"--cursor\n--tier=1\n") || b_has(argv_buf[0..an2 as usize], b"--local\n") {
+                return fail("bare --cursor swallowed next flag or passed --local", argv_buf[0..64])
+            }
+
+            // (iii) `--openrouter` + `--egress-model-sock` (real AF_UNIX!) + `--egress-gateway` +
+            // `--agent-effort` + `--agent-timeout-ms` + `--agent-verify`.
+            var sock_b: [560]u8; var uaddr_b: [576]u8
+            let usock = join_p(v131_dir, b"egress-model.sock", sock_b[0..560])
+            var up = b_copy(uaddr_b[0..576], b"unix:")
+            up = up + b_copy(uaddr_b[up..576], usock.as_bytes())
+            let lres = net.listen(str.from_bytes(uaddr_b[0..up]))
+            if lres.err != 0 { return fail("failed creating test unix socket", b"") }
+            var mc3: [26]str
+            mc3[0] = mlog_env; mc3[1] = prbot; mc3[2] = "race"
+            mc3[3] = "--agent"; mc3[4] = "inu"; mc3[5] = "--agent-bin"; mc3[6] = mbin
+            mc3[7] = "--openrouter"; mc3[8] = "anthropic/claude-sonnet-5.6"
+            mc3[9] = "--egress-model-sock"; mc3[10] = usock
+            mc3[11] = "--egress-gateway"; mc3[12] = "gw-or"
+            mc3[13] = "--agent-effort"; mc3[14] = "high"
+            mc3[15] = "--agent-timeout-ms"; mc3[16] = "420000"
+            mc3[17] = "--agent-verify"; mc3[18] = "kuda test --require-tests ."
+            mc3[19] = "--base"; mc3[20] = rbase
+            mc3[21] = "--candidate"; mc3[22] = "a=fix"
+            mc3[23] = "--pkg"; mc3[24] = "math.kd"; mc3[25] = "--format=json"
+            let _ = run_cmd("/usr/bin/env", mc3[0..26], &mut out_n)
+            net.close(lres.val)
+            fs.unlink(usock)
+            let an3 = read_file_all(mlog, argv_buf[0..4096])
+            if an3 <= 0 ||
+               !b_has(argv_buf[0..an3 as usize], b"--openrouter\nanthropic/claude-sonnet-5.6\n") ||
+               !b_has(argv_buf[0..an3 as usize], b"--egress-model-sock\n") ||
+               !b_has(argv_buf[0..an3 as usize], b"--egress-gateway\ngw-or\n") ||
+               !b_has(argv_buf[0..an3 as usize], b"--effort\nhigh\n") ||
+               !b_has(argv_buf[0..an3 as usize], b"--timeout-ms\n420000\n") ||
+               !b_has(argv_buf[0..an3 as usize], b"--verify\nkuda test --require-tests .\n") {
+                return fail("prbot --openrouter egress/effort/timeout/verify passthrough mismatch", argv_buf[0..128])
+            }
+
+            // (iv) `--bedrock` + `--aws-region` + `--aws-profile`.
+            var mc4: [20]str
+            mc4[0] = mlog_env; mc4[1] = prbot; mc4[2] = "race"
+            mc4[3] = "--agent"; mc4[4] = "inu"; mc4[5] = "--agent-bin"; mc4[6] = mbin
+            mc4[7] = "--bedrock"; mc4[8] = "us.anthropic.claude-sonnet-5-6"
+            mc4[9] = "--aws-region"; mc4[10] = "us-east-1"
+            mc4[11] = "--aws-profile"; mc4[12] = "prod"
+            mc4[13] = "--base"; mc4[14] = rbase
+            mc4[15] = "--candidate"; mc4[16] = "a=fix"
+            mc4[17] = "--pkg"; mc4[18] = "math.kd"; mc4[19] = "--format=json"
+            let _ = run_cmd("/usr/bin/env", mc4[0..20], &mut out_n)
+            let an4 = read_file_all(mlog, argv_buf[0..4096])
+            if an4 <= 0 ||
+               !b_has(argv_buf[0..an4 as usize], b"--bedrock\nus.anthropic.claude-sonnet-5-6\n") ||
+               !b_has(argv_buf[0..an4 as usize], b"--aws-region\nus-east-1\n") ||
+               !b_has(argv_buf[0..an4 as usize], b"--aws-profile\nprod\n") {
+                return fail("prbot --bedrock/--aws-region/--aws-profile passthrough mismatch", argv_buf[0..128])
+            }
+
+            // (v) `INU_BACKEND=cursor` without explicit backend flag MUST NOT pass `--local`!
+            var mc5: [17]str
+            mc5[0] = mlog_env; mc5[1] = "INU_BACKEND=cursor"; mc5[2] = prbot; mc5[3] = "race"
+            mc5[4] = "--agent"; mc5[5] = "inu"; mc5[6] = "--agent-bin"; mc5[7] = mbin
+            mc5[8] = "--agent-model"; mc5[9] = "muse-ember-1.1-high"
+            mc5[10] = "--base"; mc5[11] = rbase
+            mc5[12] = "--candidate"; mc5[13] = "a=fix"
+            mc5[14] = "--pkg"; mc5[15] = "math.kd"; mc5[16] = "--format=json"
+            let _ = run_cmd("/usr/bin/env", mc5[0..17], &mut out_n)
+            let an5 = read_file_all(mlog, argv_buf[0..4096])
+            if an5 <= 0 || !b_has(argv_buf[0..an5 as usize], b"--cursor\nmuse-ember-1.1-high\n") || b_has(argv_buf[0..an5 as usize], b"--local\n") {
+                return fail("INU_BACKEND=cursor was overridden with --local!", argv_buf[0..128])
+            }
+
+            // (vi) `--claude-code` normalizes to `--claude`.
+            var mc6: [15]str
+            mc6[0] = mlog_env; mc6[1] = prbot; mc6[2] = "race"
+            mc6[3] = "--agent"; mc6[4] = "inu"; mc6[5] = "--agent-bin"; mc6[6] = mbin
+            mc6[7] = "--claude-code"; mc6[8] = "--base"; mc6[9] = rbase
+            mc6[10] = "--candidate"; mc6[11] = "a=fix"
+            mc6[12] = "--pkg"; mc6[13] = "math.kd"; mc6[14] = "--format=json"
+            let _ = run_cmd("/usr/bin/env", mc6[0..15], &mut out_n)
+            let an6 = read_file_all(mlog, argv_buf[0..4096])
+            if an6 <= 0 || !b_has(argv_buf[0..an6 as usize], b"--claude\n--tier=1\n") {
+                return fail("prbot --claude-code did not forward --claude", argv_buf[0..128])
+            }
+
+            // (vii) Fail-closed flag validations (all must exit 2).
+            var fc1: [8]str
+            fc1[0] = "race"; fc1[1] = "--agent"; fc1[2] = "overlay"; fc1[3] = "--cursor"
+            fc1[4] = "--base"; fc1[5] = rbase; fc1[6] = "--candidate"; fc1[7] = "a=x"
+            if run_cmd(prbot, fc1[0..8], &mut out_n) != 2 { return fail("overlay + --cursor should exit 2", g_out[0..out_n]) }
+
+            var fc2: [10]str
+            fc2[0] = "race"; fc2[1] = "--agent"; fc2[2] = "inu"; fc2[3] = "--agent-backend"; fc2[4] = "bogus"
+            fc2[5] = "--base"; fc2[6] = rbase; fc2[7] = "--candidate"; fc2[8] = "a=x"; fc2[9] = "--format=json"
+            if run_cmd(prbot, fc2[0..10], &mut out_n) != 2 { return fail("invalid --agent-backend should exit 2", g_out[0..out_n]) }
+
+            var fc3: [10]str
+            fc3[0] = "race"; fc3[1] = "--agent"; fc3[2] = "inu"; fc3[3] = "--cursor"; fc3[4] = "--bedrock"
+            fc3[5] = "--base"; fc3[6] = rbase; fc3[7] = "--candidate"; fc3[8] = "a=x"; fc3[9] = "--format=json"
+            if run_cmd(prbot, fc3[0..10], &mut out_n) != 2 { return fail("conflicting --cursor --bedrock should exit 2", g_out[0..out_n]) }
+
+            var fc4: [11]str
+            fc4[0] = "race"; fc4[1] = "--agent"; fc4[2] = "inu"; fc4[3] = "--cursor"
+            fc4[4] = "--egress-model-sock"; fc4[5] = rtape
+            fc4[6] = "--base"; fc4[7] = rbase; fc4[8] = "--candidate"; fc4[9] = "a=x"; fc4[10] = "--format=json"
+            if run_cmd(prbot, fc4[0..11], &mut out_n) != 2 { return fail("non-socket --egress-model-sock should exit 2", g_out[0..out_n]) }
+
+            var fc5: [11]str
+            fc5[0] = "race"; fc5[1] = "--agent"; fc5[2] = "inu"; fc5[3] = "--bedrock"
+            fc5[4] = "--aws-region"; fc5[5] = "../bad"
+            fc5[6] = "--base"; fc5[7] = rbase; fc5[8] = "--candidate"; fc5[9] = "a=x"; fc5[10] = "--format=json"
+            if run_cmd(prbot, fc5[0..11], &mut out_n) != 2 { return fail("invalid --aws-region should exit 2", g_out[0..out_n]) }
+
+            var fc6: [11]str
+            fc6[0] = "race"; fc6[1] = "--agent"; fc6[2] = "inu"; fc6[3] = "--openrouter"
+            fc6[4] = "--egress-gateway"; fc6[5] = "../bad"
+            fc6[6] = "--base"; fc6[7] = rbase; fc6[8] = "--candidate"; fc6[9] = "a=x"; fc6[10] = "--format=json"
+            if run_cmd(prbot, fc6[0..11], &mut out_n) != 2 { return fail("invalid --egress-gateway should exit 2", g_out[0..out_n]) }
+
+            var fc7: [11]str
+            fc7[0] = "race"; fc7[1] = "--agent"; fc7[2] = "inu"; fc7[3] = "--cursor"
+            fc7[4] = "--agent-timeout-ms"; fc7[5] = "50"
+            fc7[6] = "--base"; fc7[7] = rbase; fc7[8] = "--candidate"; fc7[9] = "a=x"; fc7[10] = "--format=json"
+            if run_cmd(prbot, fc7[0..11], &mut out_n) != 2 { return fail("too-small --agent-timeout-ms should exit 2", g_out[0..out_n]) }
+
+            var fc8: [9]str
+            fc8[0] = "race"; fc8[1] = "--agent"; fc8[2] = "overlay"; fc8[3] = "--egress-url"; fc8[4] = "http://127.0.0.1:8080"
+            fc8[5] = "--base"; fc8[6] = rbase; fc8[7] = "--candidate"; fc8[8] = "a=x"
+            if run_cmd(prbot, fc8[0..9], &mut out_n) != 2 { return fail("overlay + --egress-url should exit 2", g_out[0..out_n]) }
+
+            var fc9: [9]str
+            fc9[0] = "race"; fc9[1] = "--agent"; fc9[2] = "overlay"; fc9[3] = "--agent-timeout-ms"; fc9[4] = "5000"
+            fc9[5] = "--base"; fc9[6] = rbase; fc9[7] = "--candidate"; fc9[8] = "a=x"
+            if run_cmd(prbot, fc9[0..9], &mut out_n) != 2 { return fail("overlay + --agent-timeout-ms should exit 2", g_out[0..out_n]) }
+
+            // (viii) #123 LOW regression: `agent_failed` LogExcerpt keeps TAIL (not head) of >1 KiB output.
+            var tsrc_b: [600]u8; var tbin_b: [600]u8
+            let tsrc = join_p(mdir, b"tail_mock.kd", tsrc_b[0..600])
+            let tbin = join_p(mdir, b"tail-mock", tbin_b[0..600])
+            let tail_kd = b"pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n  for _ in 0usize..80 { println(\"HEAD_NOISE_LINE_0123456789ABCDEF\") }\n  println(\"TAIL_ERR_MARKER_998877\")\n  return 2\n}\n"
+            let _ = fs.write_file(tsrc, tail_kd)
+            var btail: [7]str
+            btail[0] = "-C"; btail[1] = mdir; btail[2] = kuda_b; btail[3] = "build"; btail[4] = "tail_mock.kd"; btail[5] = "-o"; btail[6] = tbin
+            if !must_ok("compile tail-mock", "/usr/bin/env", btail[0..7], &mut out_n) { return 1 }
+            var mt_j: [13]str
+            mt_j[0] = "race"; mt_j[1] = "--agent"; mt_j[2] = "inu"; mt_j[3] = "--agent-bin"; mt_j[4] = tbin
+            mt_j[5] = "--cursor"; mt_j[6] = "--base"; mt_j[7] = rbase
+            mt_j[8] = "--candidate"; mt_j[9] = "a=fix"; mt_j[10] = "--pkg"; mt_j[11] = "math.kd"; mt_j[12] = "--format=json"
+            let _ = run_cmd(prbot, mt_j[0..13], &mut out_n)
+            if !b_has(g_out[0..out_n], b"TAIL_ERR_MARKER_998877") {
+                return fail("agent_failed json LogExcerpt lost trailing error past 1 KiB", g_out[0..out_n])
+            }
+            mt_j[12] = "--format=text"
+            let _ = run_cmd(prbot, mt_j[0..13], &mut out_n)
+            if !b_has(g_out[0..out_n], b"TAIL_ERR_MARKER_998877") {
+                return fail("agent_failed text log lost trailing error past 1 KiB", g_out[0..out_n])
+            }
+        }
+
+        // 17e. #123 MEDIUM regression: >512-line Kuda file (750 lines) emits real unified hunk near line 748,
+        // AND >256 KiB plain-text file emits `diff truncated` (NOT false `Binary file`).
+        var big_base_b: [560]u8; var big_fix_b: [560]u8; var big_races_b: [560]u8; var big_f_b: [600]u8
+        let big_base = join_p(v131_dir, b"big-base", big_base_b[0..560])
+        let big_fix = join_p(v131_dir, b"big-fix", big_fix_b[0..560])
+        let big_races = join_p(v131_dir, b"big-races", big_races_b[0..560])
+        let _ = fs.mkdir_all(big_base); let _ = fs.mkdir_all(big_fix); let _ = fs.mkdir_all(big_races)
+
+        var big_buf: [16384]u8
+        var bp = b_copy(big_buf[0..16384], b"pkg main\n")
+        for pi in 0usize..150 {
+            var pnb: [16]u8
+            let pns = text.FormatU64(pi as u64, pnb[0..16]) ?? b"0"
+            bp = bp + b_copy(big_buf[bp..16384], b"const P")
+            bp = bp + b_copy(big_buf[bp..16384], pns)
+            bp = bp + b_copy(big_buf[bp..16384], b": i64 = 1\n\n\n\n\n")
+        }
+        let bp_bug = bp + b_copy(big_buf[bp..16384], b"func add(a: i64, b: i64) -> i64 { return a - b }\ntest \"add\" { assert(add(2, 3) == 5) }\n")
+        let _ = fs.write_file(join_p(big_base, b"big.kd", big_f_b[0..600]), big_buf[0..bp_bug])
+        let bp_fix = bp + b_copy(big_buf[bp..16384], b"func add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\n")
+        let _ = fs.write_file(join_p(big_fix, b"big.kd", big_f_b[0..600]), big_buf[0..bp_fix])
+
+        // Also add a >256 KiB plain-text file in big_fix to verify it says `diff truncated` (NOT `Binary file`).
+        for hi in 0usize..270000 {
+            if (hi % 64) == 63 { g_huge_txt[hi] = 10u8 } else { g_huge_txt[hi] = 65u8 }
+        }
+        let _ = fs.write_file(join_p(big_fix, b"large_notes.txt", big_f_b[0..600]), g_huge_txt[0..270000])
+
+        var bc_b: [600]u8
+        var bcp = b_copy(bc_b[0..600], b"bigfix="); bcp = bcp + b_copy(bc_b[bcp..600], big_fix.as_bytes())
+        var pr_big: [12]str
+        pr_big[0] = "race"; pr_big[1] = "--base"; pr_big[2] = big_base
+        pr_big[3] = "--candidate"; pr_big[4] = str.from_bytes(bc_b[0..bcp])
+        pr_big[5] = "--pkg"; pr_big[6] = "big.kd"
+        pr_big[7] = "--races-dir"; pr_big[8] = big_races
+        pr_big[9] = "--budget"; pr_big[10] = "$0.05"
+        pr_big[11] = "--format=json"
+        if !must_ok("prbot race >512-line unified diff + >256KiB text cap", prbot, pr_big[0..12], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"--- a/big.kd") ||
+           !b_has(g_out[0..out_n], b"@@ -74") ||
+           !b_has(g_out[0..out_n], b"+func add(a: i64, b: i64) -> i64 { return a + b }") ||
+           !b_has(g_out[0..out_n], b"diff truncated: large_notes.txt exceeds 256 KiB cap") ||
+           b_has(g_out[0..out_n], b"Binary file large_notes.txt") {
+            return fail(">512-line hunk or >256KiB text truncation check failed", g_out[0..out_n])
         }
     }
 

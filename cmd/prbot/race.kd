@@ -1,11 +1,15 @@
 // Autonomous `prbot race` speculative CoW worktree workflow.
 // Supports both static patch overlays (`--agent overlay`) and parallel `inu`
-// agent sessions (`--agent inu`) across isolated CoW `cells ws` branches
+// agent sessions (`--agent inu`, including native inu v0.7.x backends
+// --cursor/--openrouter/--bedrock/--codex/--claude/--local/--harness and
+// --egress-model-sock/--egress-gateway/--aws-region/--aws-profile/--agent-effort/
+// --agent-timeout-ms/--agent-verify) across isolated CoW `cells ws` branches
 // (--tier=1 or --tier=2 --warm), verifying each branch with `kuda check` +
-// optional `kuda verify` + `kuda test` under an exact micro-USD budget ceiling
-// (EUS5101), recording UI race snapshots (`--races-dir`), promoting the winning
-// CoW diff via `cells ws diff` + `cells ws apply`, and emitting signed
-// `eusocia.provenance/v1` receipts with zero ~/work clutter.
+// optional `kuda verify` + `kuda test --require-tests` under an exact micro-USD
+// budget ceiling (EUS5101), recording UI race snapshots (`--races-dir`) with
+// unified diff hunks, emitting replayable signed `eusocia.tape/v1` execution
+// tapes (`--record-tape`), promoting the winning CoW diff via `cells ws diff`
+// + `cells ws apply`, and emitting signed `eusocia.provenance/v1` receipts.
 pkg main
 
 import (
@@ -51,6 +55,8 @@ var g_race_races_abs: [512]u8
 var g_race_harness_abs: [512]u8
 var g_race_model_abs: [512]u8
 var g_race_cmd_out: [131072]u8
+var g_race_raw_diff: [65536]u8
+var g_race_cand_raw_diff: [16384]u8
 var g_race_diff: [65536]u8
 var g_race_steps: [32768]u8
 var g_race_prov: [65536]u8
@@ -58,10 +64,11 @@ var g_race_json: [131072]u8
 var g_race_rec_json: [131072]u8
 var g_race_hash_in: [65536]u8
 var g_race_cands: [8]RaceCand
-var g_race_inu_out: [8][16384]u8
+var g_race_inu_out: [8][32768]u8
 var g_race_inu_out_len: [8]usize
 var g_race_inu_env_state: [600]u8
 var g_race_inu_tier_flag: [32]u8
+var g_race_inu_timeout_str: [32]u8
 var g_race_read_chunk: [4096]u8
 var g_race_pre_ws: [64][128]u8
 var g_race_pre_ws_lens: [64]usize
@@ -71,27 +78,63 @@ var g_race_proc_pids: [2048]i32
 var g_race_proc_ppids: [2048]i32
 var g_race_stat_buf: [512]u8
 
+// Per-candidate verification gate outputs & full hashes for `eusocia.tape/v1` recording.
+var g_race_chk_out: [8][4096]u8
+var g_race_chk_len: [8]usize
+var g_race_chk_hash: [8][64]u8
+var g_race_ver_out: [8][4096]u8
+var g_race_ver_len: [8]usize
+var g_race_ver_hash: [8][64]u8
+var g_race_tst_out: [8][4096]u8
+var g_race_tst_len: [8]usize
+var g_race_tst_hash: [8][64]u8
+var g_race_tape: engine.ParsedTape
+var g_race_tape_json: [262144]u8
+
+// Pure-Kuda unified diff scratch buffers (bounded, zero heap; supports up to 256 KiB / 8192 lines per file).
+const UDIFF_MAX_LINES: usize = 8192
+var g_udiff_old: [262144]u8
+var g_udiff_new: [262144]u8
+var g_udiff_ol_s: [8192]usize
+var g_udiff_ol_e: [8192]usize
+var g_udiff_nl_s: [8192]usize
+var g_udiff_nl_e: [8192]usize
+
 func race_usage() uses /io/stderr:wo {
     eprintln("usage: prbot race --base <dir> --candidate <name>=<overlay-dir|prompt> [--candidate ...] [options]")
     eprintln("  --agent overlay|inu          candidate runner mode (default overlay)")
     eprintln("  --agent-bin <path>           explicit inu binary path")
+    eprintln("  --agent-backend <name>       inu backend: cursor|openrouter|bedrock|codex|claude|claude-code|local|harness")
+    eprintln("  --cursor [MODEL]             shorthand for --agent-backend cursor [MODEL]")
+    eprintln("  --openrouter [MODEL]         shorthand for --agent-backend openrouter [MODEL]")
+    eprintln("  --bedrock [MODEL]            shorthand for --agent-backend bedrock [MODEL]")
+    eprintln("  --codex [MODEL]              shorthand for --agent-backend codex [MODEL]")
+    eprintln("  --claude, --claude-code [M]  shorthand for --agent-backend claude [MODEL]")
     eprintln("  --agent-harness <path>       offline inu --harness executable (absolute path)")
-    eprintln("  --agent-model <model|path>   inu --local MODEL or --model /abs/path")
+    eprintln("  --agent-model <model|path>   model slug for backend, local model, or /abs/path adapter")
+    eprintln("  --agent-effort <lvl>         inu reasoning effort: auto|low|medium|high|xhigh|max (alias --effort)")
+    eprintln("  --agent-timeout-ms <N>       per-candidate inu & race deadline in ms (default 300000, max 3600000)")
+    eprintln("  --agent-verify <cmd>         optional in-cell --verify command forwarded to inu")
     eprintln("  --pkg <kuda-pkg>             package/file for kuda check (default .)")
     eprintln("  --verify <kuda-file>         optional file/pkg for kuda verify gate")
-    eprintln("  --test <kuda-test-file>      test file/pkg for kuda test (default --pkg)")
+    eprintln("  --test <kuda-test-file>      test file/pkg for kuda test --require-tests (default --pkg)")
     eprintln("  --tier 0|1|2                 cells isolation tier (default 1)")
     eprintln("  --warm                       use warm Tier-2 KVM pool (implies --tier=2)")
     eprintln("  --vm-pool-sock <path>        warm KVM pool Unix socket (implies --warm --tier=2)")
     eprintln("  --factotum-sock <path>       host Factotum Unix socket (S_IFSOCK validated)")
     eprintln("  --egress-sock <path>         host L7 egress Unix socket (S_IFSOCK validated)")
+    eprintln("  --egress-model-sock <path>   dedicated k8d egress.sock for LLM calls (S_IFSOCK validated)")
+    eprintln("  --egress-gateway <name>      explicit k8d egress Gateway name forwarded to inu")
     eprintln("  --egress-url <url>           LLM completions URL forwarded over egress.sock")
+    eprintln("  --aws-region <region>        AWS region for --bedrock (alias --bedrock-region)")
+    eprintln("  --aws-profile <profile>      AWS profile for --bedrock")
     eprintln("  --budget <$usd|micros>       exact micro-USD budget ceiling (default $1.00)")
     eprintln("  --candidate-cost <$usd|u>    exact micro-USD cost per candidate (default $0.01)")
     eprintln("  --promote                    apply winning CoW diff to --base (or --target)")
     eprintln("  --target <dir>               target directory for promotion (implies --promote)")
     eprintln("  --races-dir <dir>            persist race JSON for Shimu Control Center /races")
     eprintln("  --keep-winner                keep winning CoW ws alive for UI one-click promote")
+    eprintln("  --record-tape <path>         write replayable signed eusocia.tape/v1 execution tape")
     eprintln("  --provenance <path>          write signed eusocia.provenance/v1 receipt")
     eprintln("  --provenance-key <secret>    HMAC-SHA256 signing key (prefer --provenance-key-env)")
     eprintln("  --provenance-key-env <VAR>   env var for HMAC-SHA256 key (default EUSOCIA_PROVENANCE_KEY)")
@@ -117,6 +160,75 @@ func race_parse_money_micros(raw: str, mut out: &mut i64) -> bool {
     }
     *out = acc
     return true
+}
+
+func race_parse_u64_range(raw: str, min_v: u64, max_v: u64, mut out: &mut u64) -> bool {
+    let rb = raw.as_bytes()
+    if rb.len == 0 || rb.len > 12 { return false }
+    var acc = 0u64
+    for i in 0usize..rb.len {
+        let c = rb[i]
+        if c < 48u8 || c > 57u8 { return false }
+        acc = acc * 10u64 + ((c - 48u8) as u64)
+    }
+    if acc < min_v || acc > max_v { return false }
+    *out = acc
+    return true
+}
+
+func race_normalize_backend(raw: str) -> str {
+    if raw == "cursor" { return "cursor" }
+    if raw == "openrouter" { return "openrouter" }
+    if raw == "bedrock" { return "bedrock" }
+    if raw == "codex" { return "codex" }
+    if raw == "claude" || raw == "claude-code" { return "claude" }
+    if raw == "local" { return "local" }
+    if raw == "harness" { return "harness" }
+    return ""
+}
+
+func race_backend_flag(norm: str) -> str {
+    if norm == "cursor" { return "--cursor" }
+    if norm == "openrouter" { return "--openrouter" }
+    if norm == "bedrock" { return "--bedrock" }
+    if norm == "codex" { return "--codex" }
+    if norm == "claude" { return "--claude" }
+    if norm == "local" { return "--local" }
+    if norm == "harness" { return "--harness" }
+    return ""
+}
+
+func race_valid_effort(raw: str) -> bool {
+    return raw == "auto" || raw == "low" || raw == "medium" || raw == "high" || raw == "xhigh" || raw == "max"
+}
+
+func race_valid_ident(raw: str) -> bool {
+    let b = raw.as_bytes()
+    if b.len == 0 || b.len > 64 { return false }
+    if raw == "." || raw == ".." || b[0] == 45u8 { return false }
+    for i in 0usize..b.len {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+    }
+    return true
+}
+
+func race_valid_aws_region(raw: str) -> bool {
+    let b = raw.as_bytes()
+    if b.len < 2 || b.len > 32 { return false }
+    var has_dash = false
+    for i in 0usize..b.len {
+        let c = b[i]
+        let is_alnum = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if !is_alnum && c != 45u8 { return false }
+        if (i == 0 || i + 1 == b.len) && !is_alnum { return false }
+        if c == 45u8 { has_dash = true }
+    }
+    return has_dash
 }
 
 func race_set_status(c: &mut RaceCand, s: []u8) {
@@ -201,7 +313,6 @@ func race_read_ppid(pid: i32) -> i32 uses /fs:ro {
     let got = fs.pread(fd, 0u64, g_race_stat_buf[0..512]) ?? 0usize
     fs.close(fd)
     if got < 6 { return -1 }
-    // Find last ')' in /proc/<pid>/stat; fields after it are: ' ' <state> ' ' <ppid> ' '
     var rp = got
     while rp > 0 {
         rp = rp - 1
@@ -210,7 +321,7 @@ func race_read_ppid(pid: i32) -> i32 uses /fs:ro {
     if g_race_stat_buf[rp] != 41u8 || rp + 4 >= got { return -1 }
     var pos = rp + 1
     while pos < got && g_race_stat_buf[pos] == 32u8 { pos = pos + 1 }
-    if pos < got { pos = pos + 1 } // state char
+    if pos < got { pos = pos + 1 }
     while pos < got && g_race_stat_buf[pos] == 32u8 { pos = pos + 1 }
     let start = pos
     while pos < got && g_race_stat_buf[pos] >= 48u8 && g_race_stat_buf[pos] <= 57u8 { pos = pos + 1 }
@@ -218,9 +329,6 @@ func race_read_ppid(pid: i32) -> i32 uses /fs:ro {
     return race_parse_pid_digits(g_race_stat_buf[start..pos])
 }
 
-// race_collect_descendants scans /proc to gather root_pid and all descendant PIDs
-// (breadth-first, parents before children) before signaling so reparenting cannot
-// hide grandchildren (e.g. inu -> cells -> cells-shim -> sh -> sleep).
 func race_collect_descendants(root_pid: i32, mut out: []mut i32) -> usize uses /fs:ro {
     if root_pid <= 1 || out.len == 0 { return 0 }
     let n = fs.list("/proc", g_race_proc_lbuf[0..65536]) ?? 0usize
@@ -266,13 +374,10 @@ func race_collect_descendants(root_pid: i32, mut out: []mut i32) -> usize uses /
     return dcnt
 }
 
-// race_terminate_subtree cleanly terminates root_pid AND its entire descendant tree
-// (SIGTERM leaves-first -> wait -> SIGKILL leaves-first + fresh sweep + reap).
 func race_terminate_subtree(root_pid: i32) uses /fs:ro, /proc:exec, /clock:ro {
     if root_pid <= 1 { return }
     var desc: [64]i32
     let dcnt = race_collect_descendants(root_pid, desc[0..64])
-    // Send SIGTERM bottom-up (grandchildren -> children -> root).
     var k = dcnt
     while k > 0 {
         k = k - 1
@@ -285,7 +390,6 @@ func race_terminate_subtree(root_pid: i32) uses /fs:ro, /proc:exec, /clock:ro {
         if lwr.err != 0 || lwr.val { reaped = true; break }
         clock.sleep_ms(10u32)
     }
-    // Re-scan in case root spawned another child before dying, then SIGKILL all saved & newly found.
     var desc2: [64]i32
     let dcnt2 = race_collect_descendants(root_pid, desc2[0..64])
     k = dcnt2
@@ -364,9 +468,6 @@ func race_cleanup(cells_bin: str, state_dir: str, root_ws: str, root_created: bo
     if root_created {
         let _ = engine.WsRm(cells_bin, state_dir, root_ws, g_race_cmd_out[0..4096], &mut out_n)
     }
-    // Always sweep every non-kept workspace created during this race (including canceled
-    // `inu` losers that hadn't printed JSON yet) via `cells ws rm` BEFORE `RemoveAll`,
-    // because overlayfs `work/work` has mode 0000 and fails raw unlink with EACCES.
     var lbuf: [16384]u8
     var ln = 0usize
     if engine.WsList(cells_bin, state_dir, lbuf[0..16384], &mut ln) == 0 && ln > 0 {
@@ -394,7 +495,6 @@ func race_cleanup(cells_bin: str, state_dir: str, root_ws: str, root_created: bo
 // race_extract_inu_workspace finds the JSON line emitted by `inu --json` and extracts
 // its "workspace" name (validating with engine.ValidWsName).
 func race_extract_inu_workspace(data: []u8, mut out: []mut u8) -> usize {
-    // Scan lines from end to start so the final JSON receipt line wins.
     var end = data.len
     while end > 0 {
         while end > 0 && (data[end - 1] == 10u8 || data[end - 1] == 13u8 || data[end - 1] == 32u8) {
@@ -423,24 +523,431 @@ func race_extract_inu_workspace(data: []u8, mut out: []mut u8) -> usize {
     return 0
 }
 
-// race_verify_branch runs kuda check -> optional kuda verify -> kuda test inside branch_ws
-// and captures per-candidate diff + log excerpt. Returns true iff all gates pass.
+// --- Pure-Kuda Unified Diff Hunk Builder (zero external diff binary, symlink/traversal safe) ---
+
+func udiff_append(mut dst: []mut u8, mut pos: &mut usize, src: []u8) -> bool {
+    if *pos >= dst.len { return false }
+    let avail = dst.len - *pos
+    if src.len > avail {
+        let _ = b_copy(dst[*pos..dst.len], src[0..avail])
+        *pos = dst.len
+        return false
+    }
+    for i in 0usize..src.len {
+        dst[*pos + i] = src[i]
+    }
+    *pos = *pos + src.len
+    return true
+}
+
+func udiff_append_byte(mut dst: []mut u8, mut pos: &mut usize, ch: u8) -> bool {
+    if *pos >= dst.len { return false }
+    dst[*pos] = ch
+    *pos = *pos + 1
+    return true
+}
+
+func udiff_append_u64(mut dst: []mut u8, mut pos: &mut usize, v: u64) -> bool {
+    var nb: [24]u8
+    let s = text.FormatU64(v, nb[0..24]) ?? b"0"
+    return udiff_append(dst, pos, s)
+}
+
+func udiff_safe_rel(rel: []u8) -> bool {
+    if rel.len == 0 || rel.len > 240 || rel[0] == 47u8 { return false }
+    var i = 0usize
+    while i < rel.len {
+        let start = i
+        while i < rel.len && rel[i] != 47u8 {
+            if rel[i] < 32u8 || rel[i] == 127u8 || rel[i] == 92u8 { return false }
+            i = i + 1
+        }
+        let seg = rel[start..i]
+        if seg.len == 0 || (seg.len == 1 && seg[0] == 46u8) || (seg.len == 2 && seg[0] == 46u8 && seg[1] == 46u8) {
+            return false
+        }
+        if i < rel.len { i = i + 1 }
+    }
+    return true
+}
+
+func udiff_has_symlink_component(root: str, rel: []u8) -> bool uses /fs:ro {
+    var rl: [16]u8
+    var pbuf: [768]u8
+    var base_p = b_copy(pbuf[0..768], root.as_bytes())
+    if base_p > 0 && pbuf[base_p - 1] != 47u8 && base_p < 768 {
+        pbuf[base_p] = 47u8
+        base_p = base_p + 1
+    }
+    var i = 0usize
+    while i < rel.len {
+        while i < rel.len && rel[i] != 47u8 { i = i + 1 }
+        let added = b_copy(pbuf[base_p..768], rel[0..i])
+        if fs.readlink(str.from_bytes(pbuf[0..base_p + added]), rl[0..16]).err == 0 {
+            return true
+        }
+        if i < rel.len { i = i + 1 }
+    }
+    return false
+}
+
+func race_copy_tail(mut dst: []mut u8, src: []u8) -> usize {
+    if src.len <= dst.len {
+        return b_copy(dst, src)
+    }
+    return b_copy(dst, src[src.len - dst.len..src.len])
+}
+
+func udiff_read_reg_text(root: str, rel: []u8, mut dst: []mut u8, mut is_bin: &mut bool, mut too_large: &mut bool) -> i64 uses /fs:ro {
+    *is_bin = false
+    *too_large = false
+    if udiff_has_symlink_component(root, rel) { return -1 }
+    var p_b: [768]u8
+    let path = join_p(root, rel, p_b[0..768])
+    let md = fs.mode(path)
+    if md.err != 0 || (md.val & 61440usize) != 32768usize { return -1 }
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return -1 }
+    let sz = fs.fsize(fd) ?? (dst.len as u64 + 1u64)
+    if sz > (dst.len as u64) {
+        // Peek the first 4 KiB to distinguish genuinely binary files from large plain-text files.
+        var probe: [4096]u8
+        let pgot = fs.pread(fd, 0u64, probe[0..4096]) ?? 0usize
+        fs.close(fd)
+        for pk in 0usize..pgot {
+            if probe[pk] == 0u8 {
+                *is_bin = true
+                return 0
+            }
+        }
+        *too_large = true
+        return 0
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, dst[off..n]) ?? 0usize
+        if got == 0 { fs.close(fd); return -1 }
+        off = off + got
+    }
+    fs.close(fd)
+    for k in 0usize..n {
+        if dst[k] == 0u8 {
+            *is_bin = true
+            return 0
+        }
+    }
+    return n as i64
+}
+
+func udiff_split_lines(buf: []u8, mut ls: []mut usize, mut le: []mut usize, mut truncated: &mut bool) -> usize {
+    *truncated = false
+    var cnt = 0usize
+    var pos = 0usize
+    while pos < buf.len {
+        if cnt >= ls.len {
+            *truncated = true
+            break
+        }
+        let s = pos
+        while pos < buf.len && buf[pos] != 10u8 { pos = pos + 1 }
+        var e = pos
+        if e > s && buf[e - 1] == 13u8 { e = e - 1 }
+        ls[cnt] = s
+        le[cnt] = e
+        cnt = cnt + 1
+        if pos < buf.len && buf[pos] == 10u8 { pos = pos + 1 }
+    }
+    return cnt
+}
+
+func udiff_lines_eq(old_b: []u8, oi: usize, new_b: []u8, ni: usize) -> bool {
+    let os = g_udiff_ol_s[oi]
+    let oe = g_udiff_ol_e[oi]
+    let ns = g_udiff_nl_s[ni]
+    let ne = g_udiff_nl_e[ni]
+    if oe - os != ne - ns { return false }
+    let ln = oe - os
+    for k in 0usize..ln {
+        if old_b[os + k] != new_b[ns + k] { return false }
+    }
+    return true
+}
+
+func udiff_emit_file(rel: []u8, kind: u8, old_b: []u8, ol_cnt: usize, new_b: []u8, nl_cnt: usize, mut dst: []mut u8, mut pos: &mut usize) {
+    if kind == 65u8 {
+        let _ = udiff_append(dst, pos, b"--- /dev/null\n+++ b/")
+        let _ = udiff_append(dst, pos, rel)
+        let _ = udiff_append_byte(dst, pos, 10u8)
+    } else if kind == 68u8 {
+        let _ = udiff_append(dst, pos, b"--- a/")
+        let _ = udiff_append(dst, pos, rel)
+        let _ = udiff_append(dst, pos, b"\n+++ /dev/null\n")
+    } else {
+        let _ = udiff_append(dst, pos, b"--- a/")
+        let _ = udiff_append(dst, pos, rel)
+        let _ = udiff_append(dst, pos, b"\n+++ b/")
+        let _ = udiff_append(dst, pos, rel)
+        let _ = udiff_append_byte(dst, pos, 10u8)
+    }
+
+    var oi = 0usize
+    var ni = 0usize
+    while oi < ol_cnt || ni < nl_cnt {
+        if oi < ol_cnt && ni < nl_cnt && udiff_lines_eq(old_b, oi, new_b, ni) {
+            oi = oi + 1
+            ni = ni + 1
+            continue
+        }
+        // Start a unified hunk with up to 3 lines of leading context.
+        var ctx_pre = 3usize
+        if oi < ctx_pre { ctx_pre = oi }
+        if ni < ctx_pre { ctx_pre = ni }
+        let ho_start = oi - ctx_pre
+        let hn_start = ni - ctx_pre
+
+        // Collect edit span(s) in this hunk, merging adjacent edits separated by <= 6 matching lines.
+        var ho_end = oi
+        var hn_end = ni
+        var cur_o = oi
+        var cur_n = ni
+        while cur_o < ol_cnt || cur_n < nl_cnt {
+            // Find next resync point within window.
+            var found = false
+            var sync_o = ol_cnt
+            var sync_n = nl_cnt
+            var best_cost = 999999usize
+            var max_o = cur_o + 48
+            if max_o > ol_cnt { max_o = ol_cnt }
+            var max_n = cur_n + 48
+            if max_n > nl_cnt { max_n = nl_cnt }
+            for ro in cur_o..max_o {
+                for rn in cur_n..max_n {
+                    let cost = (ro - cur_o) + (rn - cur_n)
+                    if cost >= best_cost { break }
+                    if udiff_lines_eq(old_b, ro, new_b, rn) {
+                        found = true
+                        best_cost = cost
+                        sync_o = ro
+                        sync_n = rn
+                        break
+                    }
+                }
+            }
+            if !found {
+                ho_end = ol_cnt
+                hn_end = nl_cnt
+                cur_o = ol_cnt
+                cur_n = nl_cnt
+                break
+            }
+            ho_end = sync_o
+            hn_end = sync_n
+            // Count consecutive matching lines after resync point.
+            var match_run = 0usize
+            while sync_o + match_run < ol_cnt && sync_n + match_run < nl_cnt &&
+                udiff_lines_eq(old_b, sync_o + match_run, new_b, sync_n + match_run) {
+                match_run = match_run + 1
+                if match_run > 6 { break }
+            }
+            if match_run <= 6 && (sync_o + match_run < ol_cnt || sync_n + match_run < nl_cnt) {
+                cur_o = sync_o + match_run
+                cur_n = sync_n + match_run
+                continue
+            }
+            var ctx_post = 3usize
+            if match_run < ctx_post { ctx_post = match_run }
+            ho_end = sync_o + ctx_post
+            hn_end = sync_n + ctx_post
+            cur_o = sync_o + ctx_post
+            cur_n = sync_n + ctx_post
+            break
+        }
+
+        let o_cnt = ho_end - ho_start
+        let n_cnt = hn_end - hn_start
+        var o_disp = ho_start + 1
+        if o_cnt == 0 { o_disp = ho_start }
+        var n_disp = hn_start + 1
+        if n_cnt == 0 { n_disp = hn_start }
+
+        let _ = udiff_append(dst, pos, b"@@ -")
+        let _ = udiff_append_u64(dst, pos, o_disp as u64)
+        let _ = udiff_append_byte(dst, pos, 44u8)
+        let _ = udiff_append_u64(dst, pos, o_cnt as u64)
+        let _ = udiff_append(dst, pos, b" +")
+        let _ = udiff_append_u64(dst, pos, n_disp as u64)
+        let _ = udiff_append_byte(dst, pos, 44u8)
+        let _ = udiff_append_u64(dst, pos, n_cnt as u64)
+        let _ = udiff_append(dst, pos, b" @@\n")
+
+        // Emit lines inside [ho_start..ho_end] vs [hn_start..hn_end].
+        var eo = ho_start
+        var en = hn_start
+        while eo < ho_end || en < hn_end {
+            if eo < ho_end && en < hn_end && udiff_lines_eq(old_b, eo, new_b, en) {
+                let _ = udiff_append_byte(dst, pos, 32u8)
+                let _ = udiff_append(dst, pos, old_b[g_udiff_ol_s[eo]..g_udiff_ol_e[eo]])
+                let _ = udiff_append_byte(dst, pos, 10u8)
+                eo = eo + 1
+                en = en + 1
+            } else {
+                var r_found = false
+                var r_o = ho_end
+                var r_n = hn_end
+                var r_cost = 999999usize
+                for to in eo..ho_end {
+                    for tn in en..hn_end {
+                        let c = (to - eo) + (tn - en)
+                        if c >= r_cost { break }
+                        if udiff_lines_eq(old_b, to, new_b, tn) {
+                            r_found = true
+                            r_cost = c
+                            r_o = to
+                            r_n = tn
+                            break
+                        }
+                    }
+                }
+                if !r_found { r_o = ho_end; r_n = hn_end }
+                while eo < r_o {
+                    let _ = udiff_append_byte(dst, pos, 45u8)
+                    let _ = udiff_append(dst, pos, old_b[g_udiff_ol_s[eo]..g_udiff_ol_e[eo]])
+                    let _ = udiff_append_byte(dst, pos, 10u8)
+                    eo = eo + 1
+                }
+                while en < r_n {
+                    let _ = udiff_append_byte(dst, pos, 43u8)
+                    let _ = udiff_append(dst, pos, new_b[g_udiff_nl_s[en]..g_udiff_nl_e[en]])
+                    let _ = udiff_append_byte(dst, pos, 10u8)
+                    en = en + 1
+                }
+            }
+            if *pos >= dst.len { return }
+        }
+        oi = cur_o
+        ni = cur_n
+        if *pos >= dst.len { return }
+    }
+}
+
+// race_build_unified_diff captures raw `cells ws diff` summary into raw_out AND builds
+// summary + bounded unified diff hunks into unified_out for CLI and Control Center `/races`.
+func race_build_unified_diff(
+    cells_bin: str,
+    state_dir: str,
+    branch_ws: str,
+    abs_base: str,
+    mut raw_out: []mut u8,
+    mut raw_n: &mut usize,
+    mut unified_out: []mut u8,
+) -> usize uses /fs:ro, /proc:exec {
+    *raw_n = 0
+    let _ = engine.WsDiff(cells_bin, state_dir, branch_ws, raw_out, raw_n)
+    var pos = 0usize
+    let _ = udiff_append(unified_out, &mut pos, raw_out[0..*raw_n])
+    if *raw_n == 0 || pos >= unified_out.len { return pos }
+
+    var bdir_b: [640]u8
+    var up_b: [704]u8
+    var vms_b: [704]u8
+    let bdir = join_p(state_dir, branch_ws.as_bytes(), bdir_b[0..640])
+    let upper_dir = join_p(bdir, b"upper", up_b[0..704])
+    let vmstage_dir = join_p(bdir, b"vmstage", vms_b[0..704])
+    var dir_rl: [16]u8
+    let upper_ok = fs.readlink(upper_dir, dir_rl[0..16]).err != 0
+    let vmstage_ok = fs.readlink(vmstage_dir, dir_rl[0..16]).err != 0
+
+    var lpos = 0usize
+    let rlen = *raw_n
+    while lpos < rlen && pos + 32 < unified_out.len {
+        let ls = lpos
+        while lpos < rlen && raw_out[lpos] != 10u8 { lpos = lpos + 1 }
+        var le = lpos
+        if le > ls && raw_out[le - 1] == 13u8 { le = le - 1 }
+        if lpos < rlen { lpos = lpos + 1 }
+        if le <= ls + 2 || raw_out[ls + 1] != 32u8 { continue }
+        let kind = raw_out[ls]
+        if kind != 77u8 && kind != 65u8 && kind != 68u8 { continue } // 'M', 'A', 'D'
+        let rel = raw_out[ls + 2..le]
+        if !udiff_safe_rel(rel) { continue }
+
+        var old_n = 0i64
+        var new_n = 0i64
+        var old_bin = false
+        var new_bin = false
+        var old_large = false
+        var new_large = false
+        if kind == 77u8 || kind == 68u8 {
+            old_n = udiff_read_reg_text(abs_base, rel, g_udiff_old[0..g_udiff_old.len], &mut old_bin, &mut old_large)
+            if old_n < 0 { continue }
+        }
+        if kind == 77u8 || kind == 65u8 {
+            new_n = -1
+            if upper_ok {
+                if udiff_has_symlink_component(upper_dir, rel) { continue }
+                new_n = udiff_read_reg_text(upper_dir, rel, g_udiff_new[0..g_udiff_new.len], &mut new_bin, &mut new_large)
+            }
+            // Tier-2 KVM (`virtio-9p`) stages modified workspace files in `<ws>/vmstage/<rel>`
+            // rather than `<ws>/upper/<rel>`; fall back with identical symlink & size safety checks.
+            if new_n < 0 && vmstage_ok {
+                if udiff_has_symlink_component(vmstage_dir, rel) { continue }
+                new_n = udiff_read_reg_text(vmstage_dir, rel, g_udiff_new[0..g_udiff_new.len], &mut new_bin, &mut new_large)
+            }
+            if new_n < 0 { continue }
+        }
+        if old_bin || new_bin {
+            let _ = udiff_append(unified_out, &mut pos, b"Binary file ")
+            let _ = udiff_append(unified_out, &mut pos, rel)
+            let _ = udiff_append(unified_out, &mut pos, b" differs\n")
+            continue
+        }
+        if old_large || new_large {
+            let _ = udiff_append(unified_out, &mut pos, b"... (diff truncated: ")
+            let _ = udiff_append(unified_out, &mut pos, rel)
+            let _ = udiff_append(unified_out, &mut pos, b" exceeds 256 KiB cap)\n")
+            continue
+        }
+        var old_ltrunc = false
+        var new_ltrunc = false
+        let ol_cnt = udiff_split_lines(g_udiff_old[0..old_n as usize], g_udiff_ol_s[0..UDIFF_MAX_LINES], g_udiff_ol_e[0..UDIFF_MAX_LINES], &mut old_ltrunc)
+        let nl_cnt = udiff_split_lines(g_udiff_new[0..new_n as usize], g_udiff_nl_s[0..UDIFF_MAX_LINES], g_udiff_nl_e[0..UDIFF_MAX_LINES], &mut new_ltrunc)
+        udiff_emit_file(rel, kind, g_udiff_old[0..old_n as usize], ol_cnt, g_udiff_new[0..new_n as usize], nl_cnt, unified_out, &mut pos)
+        if old_ltrunc || new_ltrunc {
+            let _ = udiff_append(unified_out, &mut pos, b"... (diff truncated: ")
+            let _ = udiff_append(unified_out, &mut pos, rel)
+            let _ = udiff_append(unified_out, &mut pos, b" exceeds 8192 line cap)\n")
+        }
+    }
+    return pos
+}
+
+// race_verify_branch runs kuda check -> optional kuda verify -> kuda test --require-tests
+// inside branch_ws and captures per-candidate unified diff, per-gate outputs/hashes, and log excerpt.
 func race_verify_branch(
     cells_bin: str,
     state_dir: str,
+    abs_base: str,
     ws_opts: &engine.WsRunOpts,
     ci: usize,
     pkg_arg: str,
     verify_arg: str,
     test_arg: str,
-) -> bool uses /proc:exec {
+) -> bool uses /fs:ro, /proc:exec {
     let branch_ws = str.from_bytes(g_race_cands[ci].BranchWs[0..g_race_cands[ci].BranchWsLen])
     var out_n = 0usize
 
-    // Capture per-candidate CoW diff for UI side-by-side comparison.
-    var dn = 0usize
-    let _ = engine.WsDiff(cells_bin, state_dir, branch_ws, g_race_diff[0..g_race_diff.len], &mut dn)
-    g_race_cands[ci].DiffLen = b_copy(g_race_cands[ci].Diff[0..4096], g_race_diff[0..dn])
+    // Capture per-candidate CoW summary + unified diff hunks for UI side-by-side comparison.
+    var raw_dn = 0usize
+    g_race_cands[ci].DiffLen = race_build_unified_diff(
+        cells_bin,
+        state_dir,
+        branch_ws,
+        abs_base,
+        g_race_cand_raw_diff[0..g_race_cand_raw_diff.len],
+        &mut raw_dn,
+        g_race_cands[ci].Diff[0..4096],
+    )
 
     // 1. `kuda check --no-cache <pkg>`
     var chk_args: [3]str
@@ -448,9 +955,13 @@ func race_verify_branch(
     chk_args[1] = "--no-cache"
     chk_args[2] = pkg_arg
     let chk_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", chk_args[0..3], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+    var safe_chk = out_n
+    if safe_chk > 65536 { safe_chk = 65536 }
     g_race_cands[ci].CheckRC = chk_rc
-    let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
-    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..out_n])
+    g_race_chk_len[ci] = b_copy(g_race_chk_out[ci][0..4096], g_race_cmd_out[0..safe_chk])
+    let _ = history.Sha256Hex(g_race_cmd_out[0..safe_chk], g_race_chk_hash[ci][0..64])
+    let _ = b_copy(g_race_cands[ci].OutHash[0..64], g_race_chk_hash[ci][0..64])
+    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..safe_chk])
     if chk_rc != 0 {
         race_set_status(&mut g_race_cands[ci], b"check_failed")
         return false
@@ -463,24 +974,33 @@ func race_verify_branch(
         ver_args[1] = verify_arg
         out_n = 0
         let ver_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", ver_args[0..2], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+        var safe_ver = out_n
+        if safe_ver > 65536 { safe_ver = 65536 }
         g_race_cands[ci].VerifyRC = ver_rc
-        let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
-        g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..out_n])
+        g_race_ver_len[ci] = b_copy(g_race_ver_out[ci][0..4096], g_race_cmd_out[0..safe_ver])
+        let _ = history.Sha256Hex(g_race_cmd_out[0..safe_ver], g_race_ver_hash[ci][0..64])
+        let _ = b_copy(g_race_cands[ci].OutHash[0..64], g_race_ver_hash[ci][0..64])
+        g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..safe_ver])
         if ver_rc != 0 {
             race_set_status(&mut g_race_cands[ci], b"verify_failed")
             return false
         }
     }
 
-    // 3. `kuda test <test_arg>`
-    var tst_args: [2]str
+    // 3. `kuda test --require-tests <test_arg>` (fail closed if a candidate deletes all tests!)
+    var tst_args: [3]str
     tst_args[0] = "test"
-    tst_args[1] = test_arg
+    tst_args[1] = "--require-tests"
+    tst_args[2] = test_arg
     out_n = 0
-    let tst_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", tst_args[0..2], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+    let tst_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", tst_args[0..3], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+    var safe_tst = out_n
+    if safe_tst > 65536 { safe_tst = 65536 }
     g_race_cands[ci].TestRC = tst_rc
-    let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
-    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..out_n])
+    g_race_tst_len[ci] = b_copy(g_race_tst_out[ci][0..4096], g_race_cmd_out[0..safe_tst])
+    let _ = history.Sha256Hex(g_race_cmd_out[0..safe_tst], g_race_tst_hash[ci][0..64])
+    let _ = b_copy(g_race_cands[ci].OutHash[0..64], g_race_tst_hash[ci][0..64])
+    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..safe_tst])
     if tst_rc != 0 {
         race_set_status(&mut g_race_cands[ci], b"test_failed")
         return false
@@ -488,6 +1008,132 @@ func race_verify_branch(
 
     race_set_status(&mut g_race_cands[ci], b"ok")
     return true
+}
+
+func race_append_tape_step(
+    cand_name: str,
+    suffix: []u8,
+    kind: []u8,
+    a0: str,
+    a1: str,
+    a2: str,
+    a3: str,
+    acnt: usize,
+    rc: i32,
+    cost_micros: i64,
+    out_preview: []u8,
+    out_hash: []u8,
+) {
+    if g_race_tape.StepCount >= engine.MAX_TAPE_STEPS { return }
+    let idx = g_race_tape.StepCount
+    var ip = b_copy(g_race_tape.Steps[idx].ID[0..128], cand_name.as_bytes())
+    ip = ip + b_copy(g_race_tape.Steps[idx].ID[ip..128], suffix)
+    g_race_tape.Steps[idx].IDLen = ip
+    g_race_tape.Steps[idx].KindLen = b_copy(g_race_tape.Steps[idx].Kind[0..64], kind)
+    g_race_tape.Steps[idx].ArgvCount = acnt
+    if acnt > 0 { g_race_tape.Steps[idx].ArgvLens[0] = b_copy(g_race_tape.Steps[idx].Argv[0][0..256], a0.as_bytes()) }
+    if acnt > 1 { g_race_tape.Steps[idx].ArgvLens[1] = b_copy(g_race_tape.Steps[idx].Argv[1][0..256], a1.as_bytes()) }
+    if acnt > 2 { g_race_tape.Steps[idx].ArgvLens[2] = b_copy(g_race_tape.Steps[idx].Argv[2][0..256], a2.as_bytes()) }
+    if acnt > 3 { g_race_tape.Steps[idx].ArgvLens[3] = b_copy(g_race_tape.Steps[idx].Argv[3][0..256], a3.as_bytes()) }
+    g_race_tape.Steps[idx].CommandLen = 0
+    g_race_tape.Steps[idx].ExitCode = rc
+    if rc == 0 {
+        g_race_tape.Steps[idx].StatusLen = b_copy(g_race_tape.Steps[idx].Status[0..32], b"ok")
+    } else {
+        g_race_tape.Steps[idx].StatusLen = b_copy(g_race_tape.Steps[idx].Status[0..32], b"domain_failed")
+    }
+    g_race_tape.Steps[idx].CostMicros = cost_micros
+    g_race_tape.Steps[idx].StdoutLen = b_copy(g_race_tape.Steps[idx].Stdout[0..4096], out_preview)
+    let _ = b_copy(g_race_tape.Steps[idx].StdoutSha256[0..64], out_hash)
+    g_race_tape.Steps[idx].StderrLen = 0
+    let _ = history.Sha256Hex(b"", g_race_tape.Steps[idx].StderrSha256[0..64])
+    g_race_tape.StepCount = idx + 1
+}
+
+func race_record_cand_tape_steps(ci: usize, pkg_arg: str, verify_arg: str, test_arg: str) {
+    let cname = g_race_cands[ci].Name
+    var attributed = false
+    if g_race_cands[ci].CheckRC >= 0 {
+        let c_cost = if !attributed { g_race_cands[ci].CostMicros } else { 0i64 }
+        attributed = true
+        race_append_tape_step(
+            cname, b".check", b"kuda.check",
+            "kuda", "check", "--no-cache", pkg_arg, 4,
+            g_race_cands[ci].CheckRC, c_cost,
+            g_race_chk_out[ci][0..g_race_chk_len[ci]],
+            g_race_chk_hash[ci][0..64],
+        )
+    }
+    if verify_arg.len > 0 && g_race_cands[ci].VerifyRC >= 0 {
+        let c_cost = if !attributed { g_race_cands[ci].CostMicros } else { 0i64 }
+        attributed = true
+        race_append_tape_step(
+            cname, b".verify", b"kuda.verify",
+            "kuda", "verify", verify_arg, "", 3,
+            g_race_cands[ci].VerifyRC, c_cost,
+            g_race_ver_out[ci][0..g_race_ver_len[ci]],
+            g_race_ver_hash[ci][0..64],
+        )
+    }
+    if g_race_cands[ci].TestRC >= 0 {
+        let c_cost = if !attributed { g_race_cands[ci].CostMicros } else { 0i64 }
+        attributed = true
+        race_append_tape_step(
+            cname, b".test", b"kuda.test",
+            "kuda", "test", "--require-tests", test_arg, 4,
+            g_race_cands[ci].TestRC, c_cost,
+            g_race_tst_out[ci][0..g_race_tst_len[ci]],
+            g_race_tst_hash[ci][0..64],
+        )
+    }
+}
+
+func race_write_tape(
+    tape_path: str,
+    rid: []u8,
+    abs_base: str,
+    tape_work_dir: str,
+    plan_hex: []u8,
+    status_b: []u8,
+    raw_ws_diff: []u8,
+    spent_micros: i64,
+    winner_idx: i32,
+    cand_cnt: usize,
+    pkg_arg: str,
+    verify_arg: str,
+    test_arg: str,
+    prov_key: []u8,
+) -> bool uses /fs:rw, /rand:ro {
+    if tape_path.len == 0 { return true }
+    g_race_tape.RunIDLen = b_copy(g_race_tape.RunID[0..64], rid)
+    g_race_tape.PipelineLen = b_copy(g_race_tape.Pipeline[0..128], b"prbot-race")
+    g_race_tape.SourcePathLen = b_copy(g_race_tape.SourcePath[0..256], abs_base.as_bytes())
+    g_race_tape.PlanHashLen = b_copy(g_race_tape.PlanHash[0..64], plan_hex)
+    g_race_tape.TargetLen = b_copy(g_race_tape.Target[0..32], b"prbot-race")
+    g_race_tape.StatusLen = b_copy(g_race_tape.Status[0..32], status_b)
+    g_race_tape.WorkDirLen = b_copy(g_race_tape.WorkDir[0..512], tape_work_dir.as_bytes())
+    g_race_tape.TreeDigestLen = engine.ComputeTreeDigest(tape_work_dir, g_race_tape.TreeDigest[0..64])
+    g_race_tape.PostTreeDigestLen = history.Sha256Hex(raw_ws_diff, g_race_tape.PostTreeDigest[0..64])
+    g_race_tape.EgressTapeRefLen = 0
+    g_race_tape.EgressTapeSha256Len = 0
+    g_race_tape.FactotumDigestLen = history.Sha256Hex(b"eusocia.factotum/v1\nnone\n", g_race_tape.FactotumDigest[0..64])
+    g_race_tape.ForkedFromLen = 0
+    g_race_tape.ForkStepLen = 0
+    g_race_tape.TotalCostMicros = spent_micros
+    g_race_tape.StepCount = 0
+
+    if winner_idx >= 0 {
+        race_record_cand_tape_steps(winner_idx as usize, pkg_arg, verify_arg, test_arg)
+    } else {
+        for ci in 0usize..cand_cnt {
+            race_record_cand_tape_steps(ci, pkg_arg, verify_arg, test_arg)
+        }
+    }
+
+    let n = engine.WriteTapeJSON(&g_race_tape, prov_key, g_race_tape_json[0..g_race_tape_json.len])
+    if n == 0 { return false }
+    let wr = stdfs.WriteFileAtomic(tape_path, g_race_tape_json[0..n])
+    return wr.err == 0 && wr.val == n
 }
 
 func race_write_ui_record(
@@ -538,7 +1184,9 @@ func race_write_ui_record(
     json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"spent_micros")
     json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], spent_micros)
     json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"diff")
-    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], diff_b)
+    var ui_diff_n = diff_b.len
+    if ui_diff_n > 8192 { ui_diff_n = 8192 }
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], diff_b[0..ui_diff_n])
     json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"candidates")
     json.ArrBegin(&mut w, g_race_rec_json[0..g_race_rec_json.len])
     for ci in 0usize..cand_cnt {
@@ -576,6 +1224,25 @@ func race_write_ui_record(
     return wr.err == 0 && wr.val == w.pos
 }
 
+func race_print_compact_log(src: []u8) uses /io/stdout:wo {
+    var buf: [256]u8
+    var p = 0usize
+    var start = 0usize
+    if src.len > 240 { start = src.len - 240 }
+    for i in start..src.len {
+        if p >= 240 { break }
+        let c = src[i]
+        if c == 10u8 || c == 13u8 || c == 9u8 {
+            if p > 0 && buf[p - 1] != 32u8 { buf[p] = 32u8; p = p + 1 }
+        } else if c >= 32u8 && c < 127u8 {
+            buf[p] = c; p = p + 1
+        }
+    }
+    if p > 0 {
+        println("    log: {}", str.from_bytes(buf[0..p]))
+    }
+}
+
 func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var base_dir = ""
     var pkg_arg = "."
@@ -583,9 +1250,18 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     var test_arg = ""
     var agent_mode = "overlay"
     var agent_bin = ""
+    var agent_backend = ""
     var agent_harness = ""
     var agent_model = ""
+    var agent_effort = ""
+    var agent_timeout_ms = 300000u64 // 5 min default for reasoning backends
+    var agent_timeout_set = false
+    var agent_verify = ""
+    var egress_model_sock = ""
+    var egress_gateway = ""
     var egress_url = ""
+    var aws_region = ""
+    var aws_profile = ""
     var tier = 1i32
     var warm_vm = false
     var vm_pool_sock = ""
@@ -598,6 +1274,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     var target_dir = ""
     var races_dir_in = ""
     var keep_winner = false
+    var record_tape_path = ""
     var prov_path = ""
     var prov_key = ""
     var prov_key_env = "EUSOCIA_PROVENANCE_KEY"
@@ -613,13 +1290,186 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         else if str.starts_with(a, "--agent=") { agent_mode = str.slice(a, 8, a.len); i = i + 1; continue }
         else if a == "--agent-bin" && i + 1 < argc { agent_bin = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--agent-bin=") { agent_bin = str.slice(a, 12, a.len); i = i + 1; continue }
-        else if a == "--agent-harness" && i + 1 < argc { agent_harness = os.argv(i + 1); i = i + 2; continue }
-        else if str.starts_with(a, "--agent-harness=") { agent_harness = str.slice(a, 16, a.len); i = i + 1; continue }
-        else if a == "--agent-model" && i + 1 < argc { agent_model = os.argv(i + 1); i = i + 2; continue }
-        else if str.starts_with(a, "--agent-model=") { agent_model = str.slice(a, 14, a.len); i = i + 1; continue }
-        else if a == "--egress-url" && i + 1 < argc { egress_url = os.argv(i + 1); i = i + 2; continue }
+        else if a == "--agent-backend" && i + 1 < argc {
+            let norm = race_normalize_backend(os.argv(i + 1))
+            if norm.len == 0 {
+                eprintln("prbot race: invalid --agent-backend '{}' (expected cursor|openrouter|bedrock|codex|claude|claude-code|local|harness)", os.argv(i + 1))
+                return 2
+            }
+            if agent_backend.len > 0 && agent_backend != norm {
+                eprintln("prbot race: conflicting backend flags '{}' and '{}'", agent_backend, norm)
+                return 2
+            }
+            agent_backend = norm
+            i = i + 2; continue
+        } else if str.starts_with(a, "--agent-backend=") {
+            let raw_b = str.slice(a, 16, a.len)
+            let norm = race_normalize_backend(raw_b)
+            if norm.len == 0 {
+                eprintln("prbot race: invalid --agent-backend '{}' (expected cursor|openrouter|bedrock|codex|claude|claude-code|local|harness)", raw_b)
+                return 2
+            }
+            if agent_backend.len > 0 && agent_backend != norm {
+                eprintln("prbot race: conflicting backend flags '{}' and '{}'", agent_backend, norm)
+                return 2
+            }
+            agent_backend = norm
+            i = i + 1; continue
+        } else if a == "--cursor" || a == "--openrouter" || a == "--bedrock" || a == "--codex" || a == "--claude" || a == "--claude-code" {
+            let norm = race_normalize_backend(str.slice(a, 2, a.len))
+            if agent_backend.len > 0 && agent_backend != norm {
+                eprintln("prbot race: conflicting backend flags '{}' and '{}'", agent_backend, norm)
+                return 2
+            }
+            agent_backend = norm
+            if i + 1 < argc && !str.starts_with(os.argv(i + 1), "-") {
+                let m = os.argv(i + 1)
+                if agent_model.len > 0 && agent_model != m {
+                    eprintln("prbot race: conflicting model values '{}' and '{}'", agent_model, m)
+                    return 2
+                }
+                agent_model = m
+                i = i + 2; continue
+            }
+            i = i + 1; continue
+        } else if str.starts_with(a, "--cursor=") || str.starts_with(a, "--openrouter=") || str.starts_with(a, "--bedrock=") || str.starts_with(a, "--codex=") || str.starts_with(a, "--claude=") || str.starts_with(a, "--claude-code=") {
+            let eq_b = str.index_of(a, "=") as usize
+            let norm = race_normalize_backend(str.slice(a, 2, eq_b))
+            let m = str.slice(a, eq_b + 1, a.len)
+            if agent_backend.len > 0 && agent_backend != norm {
+                eprintln("prbot race: conflicting backend flags '{}' and '{}'", agent_backend, norm)
+                return 2
+            }
+            agent_backend = norm
+            if m.len > 0 {
+                if agent_model.len > 0 && agent_model != m {
+                    eprintln("prbot race: conflicting model values '{}' and '{}'", agent_model, m)
+                    return 2
+                }
+                agent_model = m
+            }
+            i = i + 1; continue
+        } else if a == "--agent-harness" && i + 1 < argc {
+            agent_harness = os.argv(i + 1)
+            if agent_backend.len > 0 && agent_backend != "harness" {
+                eprintln("prbot race: --agent-harness cannot be combined with --agent-backend {}", agent_backend)
+                return 2
+            }
+            agent_backend = "harness"
+            i = i + 2; continue
+        } else if str.starts_with(a, "--agent-harness=") {
+            agent_harness = str.slice(a, 16, a.len)
+            if agent_backend.len > 0 && agent_backend != "harness" {
+                eprintln("prbot race: --agent-harness cannot be combined with --agent-backend {}", agent_backend)
+                return 2
+            }
+            agent_backend = "harness"
+            i = i + 1; continue
+        } else if a == "--agent-model" && i + 1 < argc {
+            let m = os.argv(i + 1)
+            if agent_model.len > 0 && agent_model != m {
+                eprintln("prbot race: conflicting model values '{}' and '{}'", agent_model, m)
+                return 2
+            }
+            agent_model = m
+            i = i + 2; continue
+        } else if str.starts_with(a, "--agent-model=") {
+            let m = str.slice(a, 14, a.len)
+            if agent_model.len > 0 && agent_model != m {
+                eprintln("prbot race: conflicting model values '{}' and '{}'", agent_model, m)
+                return 2
+            }
+            agent_model = m
+            i = i + 1; continue
+        }
+        else if (a == "--agent-effort" || a == "--effort") && i + 1 < argc {
+            let ev = os.argv(i + 1)
+            if !race_valid_effort(ev) {
+                eprintln("prbot race: invalid --agent-effort '{}' (expected auto|low|medium|high|xhigh|max)", ev)
+                return 2
+            }
+            agent_effort = ev
+            i = i + 2; continue
+        } else if str.starts_with(a, "--agent-effort=") || str.starts_with(a, "--effort=") {
+            let eq_e = str.index_of(a, "=") as usize
+            let ev = str.slice(a, eq_e + 1, a.len)
+            if !race_valid_effort(ev) {
+                eprintln("prbot race: invalid --agent-effort '{}' (expected auto|low|medium|high|xhigh|max)", ev)
+                return 2
+            }
+            agent_effort = ev
+            i = i + 1; continue
+        } else if a == "--agent-timeout-ms" && i + 1 < argc {
+            if !race_parse_u64_range(os.argv(i + 1), 1000u64, 3600000u64, &mut agent_timeout_ms) {
+                eprintln("prbot race: invalid --agent-timeout-ms '{}' (expected 1000..3600000)", os.argv(i + 1))
+                return 2
+            }
+            agent_timeout_set = true
+            i = i + 2; continue
+        } else if str.starts_with(a, "--agent-timeout-ms=") {
+            let tv = str.slice(a, 19, a.len)
+            if !race_parse_u64_range(tv, 1000u64, 3600000u64, &mut agent_timeout_ms) {
+                eprintln("prbot race: invalid --agent-timeout-ms '{}' (expected 1000..3600000)", tv)
+                return 2
+            }
+            agent_timeout_set = true
+            i = i + 1; continue
+        } else if a == "--agent-verify" && i + 1 < argc { agent_verify = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--agent-verify=") { agent_verify = str.slice(a, 15, a.len); i = i + 1; continue }
+        else if a == "--egress-model-sock" && i + 1 < argc { egress_model_sock = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--egress-model-sock=") { egress_model_sock = str.slice(a, 20, a.len); i = i + 1; continue }
+        else if a == "--egress-gateway" && i + 1 < argc {
+            let gv = os.argv(i + 1)
+            if !race_valid_ident(gv) {
+                eprintln("prbot race: invalid --egress-gateway '{}'", gv)
+                return 2
+            }
+            egress_gateway = gv
+            i = i + 2; continue
+        } else if str.starts_with(a, "--egress-gateway=") {
+            let gv = str.slice(a, 17, a.len)
+            if !race_valid_ident(gv) {
+                eprintln("prbot race: invalid --egress-gateway '{}'", gv)
+                return 2
+            }
+            egress_gateway = gv
+            i = i + 1; continue
+        } else if a == "--egress-url" && i + 1 < argc { egress_url = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--egress-url=") { egress_url = str.slice(a, 13, a.len); i = i + 1; continue }
-        else if a == "--base" && i + 1 < argc { base_dir = os.argv(i + 1); i = i + 2; continue }
+        else if (a == "--aws-region" || a == "--bedrock-region") && i + 1 < argc {
+            let rv = os.argv(i + 1)
+            if !race_valid_aws_region(rv) {
+                eprintln("prbot race: invalid --aws-region '{}'", rv)
+                return 2
+            }
+            aws_region = rv
+            i = i + 2; continue
+        } else if str.starts_with(a, "--aws-region=") || str.starts_with(a, "--bedrock-region=") {
+            let eq_r = str.index_of(a, "=") as usize
+            let rv = str.slice(a, eq_r + 1, a.len)
+            if !race_valid_aws_region(rv) {
+                eprintln("prbot race: invalid --aws-region '{}'", rv)
+                return 2
+            }
+            aws_region = rv
+            i = i + 1; continue
+        } else if a == "--aws-profile" && i + 1 < argc {
+            let pv = os.argv(i + 1)
+            if !race_valid_ident(pv) {
+                eprintln("prbot race: invalid --aws-profile '{}'", pv)
+                return 2
+            }
+            aws_profile = pv
+            i = i + 2; continue
+        } else if str.starts_with(a, "--aws-profile=") {
+            let pv = str.slice(a, 14, a.len)
+            if !race_valid_ident(pv) {
+                eprintln("prbot race: invalid --aws-profile '{}'", pv)
+                return 2
+            }
+            aws_profile = pv
+            i = i + 1; continue
+        } else if a == "--base" && i + 1 < argc { base_dir = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--base=") { base_dir = str.slice(a, 7, a.len); i = i + 1; continue }
         else if a == "--pkg" && i + 1 < argc { pkg_arg = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--pkg=") { pkg_arg = str.slice(a, 6, a.len); i = i + 1; continue }
@@ -683,6 +1533,8 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         else if a == "--races-dir" && i + 1 < argc { races_dir_in = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--races-dir=") { races_dir_in = str.slice(a, 12, a.len); i = i + 1; continue }
         else if a == "--keep-winner" { keep_winner = true; i = i + 1; continue }
+        else if a == "--record-tape" && i + 1 < argc { record_tape_path = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--record-tape=") { record_tape_path = str.slice(a, 14, a.len); i = i + 1; continue }
         else if a == "--provenance" && i + 1 < argc { prov_path = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--provenance=") { prov_path = str.slice(a, 13, a.len); i = i + 1; continue }
         else if a == "--provenance-key" && i + 1 < argc { prov_key = os.argv(i + 1); i = i + 2; continue }
@@ -726,6 +1578,9 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 LogLen: 0,
                 Created: false,
             }
+            g_race_chk_len[cand_cnt] = 0
+            g_race_ver_len[cand_cnt] = 0
+            g_race_tst_len[cand_cnt] = 0
             race_set_status(&mut g_race_cands[cand_cnt], b"pending")
             cand_cnt = cand_cnt + 1
             i = i + 2; continue
@@ -762,6 +1617,9 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 LogLen: 0,
                 Created: false,
             }
+            g_race_chk_len[cand_cnt] = 0
+            g_race_ver_len[cand_cnt] = 0
+            g_race_tst_len[cand_cnt] = 0
             race_set_status(&mut g_race_cands[cand_cnt], b"pending")
             cand_cnt = cand_cnt + 1
             i = i + 1; continue
@@ -779,12 +1637,28 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         eprintln("prbot race: invalid --agent '{}' (expected overlay or inu)", agent_mode)
         return 2
     }
+    if agent_mode == "overlay" && (agent_backend.len > 0 || agent_harness.len > 0 || agent_model.len > 0 || agent_effort.len > 0 || agent_verify.len > 0 || agent_timeout_set || egress_model_sock.len > 0 || egress_gateway.len > 0 || egress_url.len > 0 || aws_region.len > 0 || aws_profile.len > 0) {
+        eprintln("prbot race: inu backend/egress/effort/timeout flags require --agent inu")
+        return 2
+    }
+    if agent_model.len > 0 && str.starts_with(agent_model, "-") {
+        eprintln("prbot race: invalid --agent-model '{}' (must not start with '-')", agent_model)
+        return 2
+    }
+    if egress_url.len > 0 && !str.starts_with(egress_url, "http://") && !str.starts_with(egress_url, "https://") {
+        eprintln("prbot race: invalid --egress-url '{}' (expected http:// or https://)", egress_url)
+        return 2
+    }
     if factotum_sock.len > 0 && !race_is_unix_sock(factotum_sock) {
         eprintln("prbot race: --factotum-sock is not a valid Unix socket: {}", factotum_sock)
         return 2
     }
     if egress_sock.len > 0 && !race_is_unix_sock(egress_sock) {
         eprintln("prbot race: --egress-sock is not a valid Unix socket: {}", egress_sock)
+        return 2
+    }
+    if egress_model_sock.len > 0 && !race_is_unix_sock(egress_model_sock) {
+        eprintln("prbot race: --egress-model-sock is not a valid Unix socket: {}", egress_model_sock)
         return 2
     }
     if vm_pool_sock.len > 0 && !race_is_unix_sock(vm_pool_sock) {
@@ -802,14 +1676,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         return 127
     }
 
+    // Resolve `inu` backend cleanly without overriding `INU_BACKEND` with `--local`.
     var inu_bin = ""
+    var eff_backend = agent_backend
+    var use_model_adapter = false
     if agent_mode == "inu" {
         if tier != 1 && tier != 2 {
             eprintln("prbot race --agent inu: --tier must be 1 or 2")
-            return 2
-        }
-        if agent_harness.len == 0 && agent_model.len == 0 {
-            eprintln("prbot race --agent inu: requires --agent-harness <path> or --agent-model <model|path>")
             return 2
         }
         if agent_harness.len > 0 {
@@ -818,9 +1691,57 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 eprintln("prbot race: --agent-harness not found: {}", agent_harness)
                 return 2
             }
-        }
-        if agent_model.len > 0 && (str.starts_with(agent_model, "./") || str.starts_with(agent_model, "../")) && fs.exists(agent_model) {
-            agent_model = make_abs(agent_model, g_race_model_abs[0..512])
+            eff_backend = "harness"
+        } else if eff_backend == "harness" {
+            let env_h = env.GetOr("INU_HARNESS", "")
+            if env_h.len == 0 || !fs.exists(env_h) {
+                eprintln("prbot race --agent inu: --agent-backend harness requires --agent-harness <path> or INU_HARNESS")
+                return 2
+            }
+            agent_harness = env_h
+        } else if eff_backend == "local" {
+            if agent_model.len == 0 {
+                eprintln("prbot race --agent inu: --agent-backend local requires --agent-model <model>")
+                return 2
+            }
+        } else if eff_backend.len == 0 {
+            if agent_model.len > 0 && (str.starts_with(agent_model, "/") || str.starts_with(agent_model, "./") || str.starts_with(agent_model, "../")) && fs.exists(agent_model) {
+                agent_model = make_abs(agent_model, g_race_model_abs[0..512])
+                use_model_adapter = true
+            } else {
+                let env_b = env.GetOr("INU_BACKEND", "")
+                if env_b.len > 0 {
+                    let norm_env = race_normalize_backend(env_b)
+                    if norm_env.len == 0 {
+                        eprintln("prbot race --agent inu: invalid INU_BACKEND '{}' (expected cursor|openrouter|bedrock|codex|claude|claude-code|local|harness)", env_b)
+                        return 2
+                    }
+                    eff_backend = norm_env
+                    if eff_backend == "local" && agent_model.len == 0 {
+                        eprintln("prbot race --agent inu: INU_BACKEND=local requires --agent-model <model>")
+                        return 2
+                    }
+                    if eff_backend == "harness" {
+                        let env_h = env.GetOr("INU_HARNESS", "")
+                        if env_h.len == 0 || !fs.exists(env_h) {
+                            eprintln("prbot race --agent inu: INU_BACKEND=harness requires --agent-harness <path> or INU_HARNESS")
+                            return 2
+                        }
+                        agent_harness = env_h
+                    }
+                } else if agent_model.len > 0 {
+                    eff_backend = "local"
+                } else {
+                    let env_h = env.GetOr("INU_HARNESS", "")
+                    if env_h.len > 0 && fs.exists(env_h) {
+                        eff_backend = "harness"
+                        agent_harness = env_h
+                    } else {
+                        eprintln("prbot race --agent inu: requires --cursor|--openrouter|--bedrock|--codex|--claude|--agent-backend|--agent-harness|--agent-model (or INU_BACKEND/INU_HARNESS)")
+                        return 2
+                    }
+                }
+            }
         }
         if agent_bin.len > 0 {
             inu_bin = agent_bin
@@ -886,15 +1807,12 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     var root_created = false
     var root_ws = ""
 
-    // Snapshot any pre-existing workspaces when caller passed an external --state-dir
-    // so race_cleanup sweeps ONLY workspaces created by this race.
     g_race_pre_ws_cnt = 0
     if !owned_state {
         race_snapshot_existing_ws(cells_bin, state_dir)
     }
 
     if agent_mode == "inu" {
-        // Pre-admit candidates within the exact micro-USD budget ceiling (EUS5101).
         var admitted: [8]bool
         var active_pids: [8]i32
         var active_pipes: [8]i32
@@ -911,6 +1829,9 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         var tfp = b_copy(g_race_inu_tier_flag[0..32], b"--tier=")
         tfp = tfp + b_copy(g_race_inu_tier_flag[tfp..32], ts_b)
         let tier_flag_str = str.from_bytes(g_race_inu_tier_flag[0..tfp])
+
+        let tms_b = text.FormatU64(agent_timeout_ms, g_race_inu_timeout_str[0..32]) ?? b"300000"
+        let timeout_ms_str = str.from_bytes(tms_b)
 
         var empty_env: [1]str
         for ci in 0usize..cand_cnt {
@@ -932,21 +1853,29 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             admitted[ci] = true
 
             // Launch parallel `inu` sessions inside isolated CoW branches via proc.start_pipes.
-            var wrap: [32]str
+            var wrap: [48]str
             var wn = 0usize
             wrap[wn] = state_env_str; wn = wn + 1
             wrap[wn] = inu_bin; wn = wn + 1
             wrap[wn] = "-p"; wn = wn + 1
             wrap[wn] = g_race_cands[ci].OverlayDir; wn = wn + 1
-            if agent_harness.len > 0 {
-                wrap[wn] = "--harness"; wn = wn + 1
-                wrap[wn] = agent_harness; wn = wn + 1
-            } else if str.starts_with(agent_model, "/") {
+            if use_model_adapter {
                 wrap[wn] = "--model"; wn = wn + 1
                 wrap[wn] = agent_model; wn = wn + 1
-            } else {
+            } else if eff_backend == "harness" {
+                wrap[wn] = "--harness"; wn = wn + 1
+                wrap[wn] = agent_harness; wn = wn + 1
+            } else if eff_backend == "local" {
                 wrap[wn] = "--local"; wn = wn + 1
                 wrap[wn] = agent_model; wn = wn + 1
+            } else {
+                let bflag = race_backend_flag(eff_backend)
+                if bflag.len > 0 {
+                    wrap[wn] = bflag; wn = wn + 1
+                    if agent_model.len > 0 {
+                        wrap[wn] = agent_model; wn = wn + 1
+                    }
+                }
             }
             wrap[wn] = tier_flag_str; wn = wn + 1
             if warm_vm {
@@ -965,9 +1894,37 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 wrap[wn] = "--egress-sock"; wn = wn + 1
                 wrap[wn] = egress_sock; wn = wn + 1
             }
+            if egress_model_sock.len > 0 {
+                wrap[wn] = "--egress-model-sock"; wn = wn + 1
+                wrap[wn] = egress_model_sock; wn = wn + 1
+            }
+            if egress_gateway.len > 0 {
+                wrap[wn] = "--egress-gateway"; wn = wn + 1
+                wrap[wn] = egress_gateway; wn = wn + 1
+            }
             if egress_url.len > 0 {
                 wrap[wn] = "--egress-url"; wn = wn + 1
                 wrap[wn] = egress_url; wn = wn + 1
+            }
+            if aws_region.len > 0 {
+                wrap[wn] = "--aws-region"; wn = wn + 1
+                wrap[wn] = aws_region; wn = wn + 1
+            }
+            if aws_profile.len > 0 {
+                wrap[wn] = "--aws-profile"; wn = wn + 1
+                wrap[wn] = aws_profile; wn = wn + 1
+            }
+            if agent_effort.len > 0 {
+                wrap[wn] = "--effort"; wn = wn + 1
+                wrap[wn] = agent_effort; wn = wn + 1
+            }
+            if agent_timeout_set {
+                wrap[wn] = "--timeout-ms"; wn = wn + 1
+                wrap[wn] = timeout_ms_str; wn = wn + 1
+            }
+            if agent_verify.len > 0 {
+                wrap[wn] = "--verify"; wn = wn + 1
+                wrap[wn] = agent_verify; wn = wn + 1
             }
             wrap[wn] = "--json"; wn = wn + 1
 
@@ -982,12 +1939,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             } else {
                 race_set_status(&mut g_race_cands[ci], b"agent_spawn_failed")
                 g_race_cands[ci].AgentRC = 127
+                g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], b"inu spawn failed")
                 let _ = history.Sha256Hex(b"inu spawn failed", g_race_cands[ci].OutHash[0..64])
             }
         }
 
         // Poll all parallel `inu` branches until completion or speculative race win.
-        let deadline_ns = clock.mono_ns() + 180000000000u64 // 180s hard cap
+        let deadline_ns = clock.mono_ns() + agent_timeout_ms * 1000000u64
         while active_left > 0 {
             if clock.mono_ns() > deadline_ns {
                 for ci in 0usize..cand_cnt {
@@ -998,6 +1956,12 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                         active_left = active_left - 1
                         race_set_status(&mut g_race_cands[ci], b"agent_timeout")
                         g_race_cands[ci].AgentRC = 124
+                        let out_s = g_race_inu_out[ci][0..g_race_inu_out_len[ci]]
+                        if out_s.len > 0 {
+                            g_race_cands[ci].LogLen = race_copy_tail(g_race_cands[ci].LogExcerpt[0..1024], out_s)
+                        } else {
+                            g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], b"agent exceeded --agent-timeout-ms")
+                        }
                     }
                 }
                 break
@@ -1009,8 +1973,19 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                     if polled.err == 0 && ready[ci] != 0 {
                         let got = fs.read_fd(active_pipes[ci], g_race_read_chunk[0..4096]) ?? 0usize
                         if got > 0 {
-                            let off = g_race_inu_out_len[ci]
-                            let added = b_copy(g_race_inu_out[ci][off..16384], g_race_read_chunk[0..got])
+                            var off = g_race_inu_out_len[ci]
+                            if off + got > 32768 {
+                                // Retain the most recent tail so the final `inu --json` receipt line is never truncated.
+                                let keep = 16384usize
+                                if off > keep {
+                                    let drop = off - keep
+                                    for k in 0usize..keep {
+                                        g_race_inu_out[ci][k] = g_race_inu_out[ci][drop + k]
+                                    }
+                                    off = keep
+                                }
+                            }
+                            let added = b_copy(g_race_inu_out[ci][off..32768], g_race_read_chunk[0..got])
                             g_race_inu_out_len[ci] = off + added
                             continue
                         }
@@ -1043,13 +2018,12 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 }
                 if code != 0 || ws_n == 0 {
                     race_set_status(&mut g_race_cands[ci], b"agent_failed")
-                    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], out_slice)
+                    g_race_cands[ci].LogLen = race_copy_tail(g_race_cands[ci].LogExcerpt[0..1024], out_slice)
                     let _ = history.Sha256Hex(out_slice, g_race_cands[ci].OutHash[0..64])
                     continue
                 }
-                if race_verify_branch(cells_bin, state_dir, &ws_opts, ci, pkg_arg, verify_arg, test_arg) {
+                if race_verify_branch(cells_bin, state_dir, abs_base, &ws_opts, ci, pkg_arg, verify_arg, test_arg) {
                     winner_idx = ci as i32
-                    // Immediately cancel any still-running losing `inu` sessions (full process subtree) and reap them.
                     for oi in 0usize..cand_cnt {
                         if active_pids[oi] > 0 {
                             if active_pipes[oi] >= 0 { fs.close(active_pipes[oi]); active_pipes[oi] = -1 }
@@ -1095,7 +2069,6 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 continue
             }
 
-            // Bounded internal branch name (<root_ws>-c<idx>) avoids ValidWsName 64-byte overflow.
             var cidx_b: [16]u8
             let cidx_s = text.FormatU64(ci as u64, cidx_b[0..16]) ?? b"0"
             var bp = b_copy(g_race_cands[ci].BranchWs[0..128], root_ws.as_bytes())
@@ -1107,6 +2080,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             let br_rc = engine.WsBranch(cells_bin, state_dir, root_ws, branch_ws, g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
             if br_rc != 0 {
                 race_set_status(&mut g_race_cands[ci], b"branch_failed")
+                g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..out_n])
                 let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
                 continue
             }
@@ -1118,6 +2092,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             let upper_dir = join_p(bdir, b"upper", up_b[0..704])
             if !stage_overlay_dir(g_race_cands[ci].OverlayDir, upper_dir, 0u32) {
                 race_set_status(&mut g_race_cands[ci], b"stage_failed")
+                g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], b"overlay stage failed")
                 let _ = history.Sha256Hex(b"overlay stage failed", g_race_cands[ci].OutHash[0..64])
                 continue
             }
@@ -1125,12 +2100,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             spent_micros = spent_micros + cand_cost
             g_race_cands[ci].CostMicros = cand_cost
 
-            if race_verify_branch(cells_bin, state_dir, &ws_opts, ci, pkg_arg, verify_arg, test_arg) {
+            if race_verify_branch(cells_bin, state_dir, abs_base, &ws_opts, ci, pkg_arg, verify_arg, test_arg) {
                 winner_idx = ci as i32
             }
         }
     }
 
+    var raw_diff_n = 0usize
     var diff_n = 0usize
     var promoted = false
     var status_b = b"domain_failed"
@@ -1141,7 +2117,15 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         let win_ws_str = str.from_bytes(g_race_cands[wi].BranchWs[0..g_race_cands[wi].BranchWsLen])
         winner_name = g_race_cands[wi].Name.as_bytes()
         winner_ws = g_race_cands[wi].BranchWs[0..g_race_cands[wi].BranchWsLen]
-        let _ = engine.WsDiff(cells_bin, state_dir, win_ws_str, g_race_diff[0..g_race_diff.len], &mut diff_n)
+        diff_n = race_build_unified_diff(
+            cells_bin,
+            state_dir,
+            win_ws_str,
+            abs_base,
+            g_race_raw_diff[0..g_race_raw_diff.len],
+            &mut raw_diff_n,
+            g_race_diff[0..g_race_diff.len],
+        )
         if promote {
             var apply_n = 0usize
             let arc = engine.WsApply(cells_bin, state_dir, win_ws_str, abs_target, g_race_cmd_out[0..g_race_cmd_out.len], &mut apply_n)
@@ -1193,10 +2177,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         }
     }
 
-    // Clean up every CoW branch and root workspace (retaining winner ONLY when --keep-winner + --races-dir).
-    race_cleanup(cells_bin, state_dir, root_ws, root_created, cand_cnt, keep_idx, owned_state)
-
-    // Emit signed eusocia.provenance/v1 receipt.
+    // Compute deterministic plan_hash over race parameters + raw CoW diff summary.
     var hp = b_copy(g_race_hash_in[0..g_race_hash_in.len], abs_base.as_bytes())
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], b"|")
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], agent_mode.as_bytes())
@@ -1205,10 +2186,42 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], b"|")
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], winner_name)
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], b"|")
-    hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], g_race_diff[0..diff_n])
+    hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], g_race_raw_diff[0..raw_diff_n])
     var plan_hex: [64]u8
     let plan_n = history.Sha256Hex(g_race_hash_in[0..hp], plan_hex[0..64])
 
+    // Optionally emit a signed `eusocia.tape/v1` execution tape for `eusocia replay` & `eusocia diff-runs`.
+    var tape_write_ok = true
+    if record_tape_path.len > 0 {
+        var tape_work_dir = abs_base
+        if promoted && abs_target.len > 0 {
+            tape_work_dir = abs_target
+        }
+        tape_write_ok = race_write_tape(
+            record_tape_path,
+            rid_b[0..rid_n],
+            abs_base,
+            tape_work_dir,
+            plan_hex[0..plan_n],
+            status_b,
+            g_race_raw_diff[0..raw_diff_n],
+            spent_micros,
+            winner_idx,
+            cand_cnt,
+            pkg_arg,
+            verify_arg,
+            test_arg,
+            prov_key.as_bytes(),
+        )
+        if !tape_write_ok {
+            eprintln("prbot race: failed to write eusocia.tape/v1 tape to {}", record_tape_path)
+        }
+    }
+
+    // Clean up every CoW branch and root workspace (retaining winner ONLY when --keep-winner + --races-dir).
+    race_cleanup(cells_bin, state_dir, root_ws, root_created, cand_cnt, keep_idx, owned_state)
+
+    // Emit signed eusocia.provenance/v1 receipt.
     var env_snap: history.EnvSnapshot
     history.CaptureEnv("cells-ws", &mut env_snap)
 
@@ -1277,7 +2290,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"spent_micros")
         json.I64Val(&mut w, g_race_json[0..g_race_json.len], spent_micros)
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"diff")
-        json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_race_diff[0..diff_n])
+        var json_diff_n = diff_n
+        if json_diff_n > 16384 { json_diff_n = 16384 }
+        json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_race_diff[0..json_diff_n])
+        json.Key(&mut w, g_race_json[0..g_race_json.len], b"tape_path")
+        json.StrVal(&mut w, g_race_json[0..g_race_json.len], record_tape_path.as_bytes())
+        json.Key(&mut w, g_race_json[0..g_race_json.len], b"tape_signed")
+        json.BoolVal(&mut w, g_race_json[0..g_race_json.len], record_tape_path.len > 0 && prov_key.len > 0 && tape_write_ok)
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"provenance_path")
         json.StrVal(&mut w, g_race_json[0..g_race_json.len], prov_path.as_bytes())
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"provenance_signed")
@@ -1300,6 +2319,8 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             json.I64Val(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].TestRC as i64)
             json.Key(&mut w, g_race_json[0..g_race_json.len], b"cost_micros")
             json.I64Val(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].CostMicros)
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"log_excerpt")
+            json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].LogExcerpt[0..g_race_cands[ci].LogLen])
             json.ObjEnd(&mut w, g_race_json[0..g_race_json.len])
         }
         json.ArrEnd(&mut w, g_race_json[0..g_race_json.len])
@@ -1307,15 +2328,22 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         println("{}", str.from_bytes(g_race_json[0..w.pos]))
     } else {
         println("prbot race ({}, agent={}): status={} winner={} promoted={} spent_micros={}/{}", str.from_bytes(rid_b[0..rid_n]), agent_mode, str.from_bytes(status_b), str.from_bytes(winner_name), promoted, spent_micros, budget_micros)
+        if record_tape_path.len > 0 {
+            println("  tape: {}", record_tape_path)
+        }
         for ci in 0usize..cand_cnt {
-            println("  candidate {}: status={} agent_rc={} check_rc={} verify_rc={} test_rc={} cost_micros={}", g_race_cands[ci].Name, str.from_bytes(g_race_cands[ci].Status[0..g_race_cands[ci].StatusLen]), g_race_cands[ci].AgentRC, g_race_cands[ci].CheckRC, g_race_cands[ci].VerifyRC, g_race_cands[ci].TestRC, g_race_cands[ci].CostMicros)
+            let st_str = str.from_bytes(g_race_cands[ci].Status[0..g_race_cands[ci].StatusLen])
+            println("  candidate {}: status={} agent_rc={} check_rc={} verify_rc={} test_rc={} cost_micros={}", g_race_cands[ci].Name, st_str, g_race_cands[ci].AgentRC, g_race_cands[ci].CheckRC, g_race_cands[ci].VerifyRC, g_race_cands[ci].TestRC, g_race_cands[ci].CostMicros)
+            if st_str != "ok" && st_str != "skipped_race_lost" && g_race_cands[ci].LogLen > 0 {
+                race_print_compact_log(g_race_cands[ci].LogExcerpt[0..g_race_cands[ci].LogLen])
+            }
         }
         if diff_n > 0 {
             print("{}", str.from_bytes(g_race_diff[0..diff_n]))
         }
     }
 
-    if !prov_write_ok || !rec_write_ok { return 1 }
+    if !prov_write_ok || !rec_write_ok || !tape_write_ok { return 1 }
     if winner_idx >= 0 && str.from_bytes(status_b) == "ok" { return 0 }
     return 1
 }

@@ -383,13 +383,30 @@ func cmd_demo(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:w
     return 0
 }
 
+func prbot_usage() uses /io/stdout:wo {
+    println("usage: prbot <subcommand> [options]")
+    println("  race    speculative CoW worktree race (overlay or parallel `inu` agents)")
+    println("  demo    run offline pr-bot workflow demo stories")
+    println("  check   validate a pr-bot team configuration")
+    println("  other   intake | prepare | plan | triage | implement | verify | review | confirm | judge | revise | publish | menu | brief")
+    println("Run `prbot race --help` for full race options.")
+}
+
 func main() -> i32 uses /fs:rw, /env:ro, /net:rw, /clock:ro, /rand:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: prbot <check|intake|prepare|plan|triage|implement|verify|review|confirm|judge|revise|publish|menu|brief|demo|race> [options]")
+        prbot_usage()
         return 2
     }
     let sub = os.argv(1)
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        prbot_usage()
+        return 0
+    }
+    if sub == "-v" || sub == "--version" || sub == "version" {
+        println("prbot v0.13.1")
+        return 0
+    }
     if sub == "demo" {
         return cmd_demo(argc)
     }

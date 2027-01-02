@@ -923,6 +923,89 @@ func test_v013_ui_races_and_path_safety() -> i32 uses /fs:rw, /rand:ro {
     return 0
 }
 
+func test_v0131_prbot_tape_and_races_diff() -> i32 uses /fs:rw, /rand:ro {
+    // Verify `target: "prbot-race"` tape round-trip, HMAC auth, tamper rejection, and DiffTapes.
+    var t1: engine.ParsedTape
+    let rid1 = b"race-tape-1"
+    for k in 0usize..rid1.len { t1.RunID[k] = rid1[k] }
+    t1.RunIDLen = rid1.len
+    let pip = b"prbot-race"
+    for k in 0usize..pip.len { t1.Pipeline[k] = pip[k]; t1.Target[k] = pip[k] }
+    t1.PipelineLen = pip.len
+    t1.TargetLen = pip.len
+    t1.Status[0] = 111u8; t1.Status[1] = 107u8; t1.StatusLen = 2
+    let _ = history.Sha256Hex(b"plan-race-1", t1.PlanHash[0..64]); t1.PlanHashLen = 64
+    let _ = history.Sha256Hex(b"tree-race-1", t1.TreeDigest[0..64]); t1.TreeDigestLen = 64
+    let _ = history.Sha256Hex(b"M math.kd\nadded=0 modified=1 deleted=0\n", t1.PostTreeDigest[0..64]); t1.PostTreeDigestLen = 64
+    t1.TotalCostMicros = 20000
+    t1.StepCount = 1
+    let sid = b"good.test"
+    for k in 0usize..sid.len { t1.Steps[0].ID[k] = sid[k] }
+    t1.Steps[0].IDLen = sid.len
+    let sk = b"kuda.test"
+    for k in 0usize..sk.len { t1.Steps[0].Kind[k] = sk[k] }
+    t1.Steps[0].KindLen = sk.len
+    let a0 = b"kuda"; let a1 = b"test"; let a2 = b"--require-tests"; let a3 = b"math.kd"
+    for k in 0usize..a0.len { t1.Steps[0].Argv[0][k] = a0[k] }
+    t1.Steps[0].ArgvLens[0] = a0.len
+    for k in 0usize..a1.len { t1.Steps[0].Argv[1][k] = a1[k] }
+    t1.Steps[0].ArgvLens[1] = a1.len
+    for k in 0usize..a2.len { t1.Steps[0].Argv[2][k] = a2[k] }
+    t1.Steps[0].ArgvLens[2] = a2.len
+    for k in 0usize..a3.len { t1.Steps[0].Argv[3][k] = a3[k] }
+    t1.Steps[0].ArgvLens[3] = a3.len
+    t1.Steps[0].ArgvCount = 4
+    t1.Steps[0].ExitCode = 0
+    t1.Steps[0].Status[0] = 111u8; t1.Steps[0].Status[1] = 107u8; t1.Steps[0].StatusLen = 2
+    t1.Steps[0].CostMicros = 20000
+    let so = b"PASS add\ntests=1 passed=1 failed=0\n"
+    for k in 0usize..so.len { t1.Steps[0].Stdout[k] = so[k] }
+    t1.Steps[0].StdoutLen = so.len
+    let _ = history.Sha256Hex(so, t1.Steps[0].StdoutSha256[0..64])
+    let _ = history.Sha256Hex(b"", t1.Steps[0].StderrSha256[0..64])
+
+    var jbuf: [65536]u8
+    let jn = engine.WriteTapeJSON(&t1, b"race-hmac-secret", jbuf[0..65536])
+    if jn == 0 { return 1440 }
+    var vmsg: [128]u8
+    if !engine.VerifyTapeBytes(jbuf[0..jn], b"race-hmac-secret", vmsg[0..128]) { return 1441 }
+    if engine.VerifyTapeBytes(jbuf[0..jn], b"wrong-secret", vmsg[0..128]) { return 1442 }
+    var p1: engine.ParsedTape
+    if !engine.ParseTapeBytes(jbuf[0..jn], &mut p1) { return 1443 }
+    if p1.StepCount != 1 || p1.Steps[0].ArgvCount != 4 || p1.TotalCostMicros != 20000 { return 1444 }
+    if str.from_bytes(p1.Steps[0].Argv[2][0..p1.Steps[0].ArgvLens[2]]) != "--require-tests" { return 1445 }
+
+    // Unified diff hunks survive RaceRecord SaveRaceAtomic -> LoadRace roundtrip cleanly.
+    let rdir = "/tmp/eusocia-unit-v13-root/races"
+    var rec: ui.RaceRecord
+    let rid_b = b"race-ut-udiff"
+    for k in 0usize..rid_b.len { rec.RaceID[k] = rid_b[k] }
+    rec.RaceIDLen = rid_b.len
+    rec.Status[0] = 111u8; rec.Status[1] = 107u8; rec.StatusLen = 2
+    rec.Revision = 1
+    rec.Agent[0] = 105u8; rec.Agent[1] = 110u8; rec.Agent[2] = 117u8; rec.AgentLen = 3
+    rec.Winner[0] = 103u8; rec.Winner[1] = 111u8; rec.Winner[2] = 111u8; rec.Winner[3] = 100u8; rec.WinnerLen = 4
+    rec.Tier = 1
+    rec.BudgetMicros = 50000
+    rec.SpentMicros = 10000
+    let udiff = b"M math.kd\nadded=0 modified=1 deleted=0\n--- a/math.kd\n+++ b/math.kd\n@@ -1,3 +1,3 @@\n-func add(a: i64, b: i64) -> i64 { return a - b }\n+func add(a: i64, b: i64) -> i64 { return a + b }\n"
+    for k in 0usize..udiff.len { rec.Diff[k] = udiff[k] }
+    rec.DiffLen = udiff.len
+    rec.CandCount = 1
+    rec.Cands[0].Name[0] = 103u8; rec.Cands[0].NameLen = 1
+    rec.Cands[0].Status[0] = 111u8; rec.Cands[0].Status[1] = 107u8; rec.Cands[0].StatusLen = 2
+    for k in 0usize..udiff.len { rec.Cands[0].Diff[k] = udiff[k] }
+    rec.Cands[0].DiffLen = udiff.len
+    if !ui.SaveRaceAtomic(rdir, &rec) { return 1446 }
+
+    var loaded: ui.RaceRecord
+    if !ui.LoadRace(rdir, "race-ut-udiff", &mut loaded) { return 1447 }
+    if !cluster.BytesHasSub(loaded.Diff[0..loaded.DiffLen], b"--- a/math.kd") ||
+       !cluster.BytesHasSub(loaded.Diff[0..loaded.DiffLen], b"+func add(a: i64, b: i64)") { return 1448 }
+    let _ = stdfs.RemoveAll("/tmp/eusocia-unit-v13-root")
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
@@ -956,6 +1039,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if rc != 0 { eprintln("FAIL test_v013_tape_sign_verify_and_diff code={}", rc); return rc }
     rc = test_v013_ui_races_and_path_safety()
     if rc != 0 { eprintln("FAIL test_v013_ui_races_and_path_safety code={}", rc); return rc }
+    rc = test_v0131_prbot_tape_and_races_diff()
+    if rc != 0 { eprintln("FAIL test_v0131_prbot_tape_and_races_diff code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

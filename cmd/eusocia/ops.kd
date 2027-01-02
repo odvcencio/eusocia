@@ -1982,7 +1982,11 @@ func cmd_ui(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc:exec
     var path = ""
     while i < argc {
         let arg = os.argv(i)
-        if arg == "--port" {
+        if arg == "-h" || arg == "--help" {
+            println("usage: eusocia ui [workflow.eus] [--port 7891] [--dir DIR] [--runs-dir DIR] [--races-dir DIR] [--token SECRET] [--redact-labels]")
+            return 0
+        }
+        else if arg == "--port" {
             i = i + 1
             if i >= argc { return 2 }
             port = os.argv(i) }
@@ -6577,7 +6581,10 @@ func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env
     var flags = true
     while i < argc {
         let arg = os.argv(i)
-        if flags && arg == "--" { flags = false }
+        if flags && (arg == "-h" || arg == "--help") {
+            println("usage: eusocia verify-provenance [--key-env EUSOCIA_PROVENANCE_KEY] <provenance.json>")
+            return 0
+        } else if flags && arg == "--" { flags = false }
         else if flags && arg == "--key-env" {
             i = i + 1
             if i >= argc {
