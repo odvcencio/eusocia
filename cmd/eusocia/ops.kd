@@ -536,6 +536,20 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
     var lock_override = ""
     var cluster_addr = ""
     var cluster_token = ""
+    var isolation = ""
+    var volumes: [4]str
+    var vol_cnt = 0usize
+    var ws_mode = false
+    var ws_name_arg = ""
+    var ws_state_dir = ""
+    var ws_tier = 1i32
+    var ws_kuda = false
+    var ws_warm = false
+    var ws_pool_sock = ""
+    var ws_factotum_sock = ""
+    var ws_egress_sock = ""
+    var ws_keep = false
+    var ws_apply = false
     var format = "text"
     var allow_sunset = false
     var opts = engine.RunOptions.{ RunsDir: "", WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: false }
@@ -551,7 +565,66 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
         }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--allow-sunset" { allow_sunset = true }
-        else if flags && arg == "--cluster" {
+        else if flags && arg == "--ws-ephemeral" { ws_mode = true }
+        else if flags && arg == "--ws" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ws_mode = true
+            ws_name_arg = os.argv(i)
+        } else if flags && str.starts_with(arg, "--ws=") {
+            ws_mode = true
+            ws_name_arg = str.slice(arg, 5, arg.len)
+        } else if flags && arg == "--ws-state-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ws_state_dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--ws-state-dir=") {
+            ws_state_dir = str.slice(arg, 15, arg.len)
+        } else if flags && arg == "--tier" {
+            i = i + 1
+            if i >= argc || !ws_parse_tier(os.argv(i), &mut ws_tier) { return 2 }
+        } else if flags && str.starts_with(arg, "--tier=") {
+            if !ws_parse_tier(str.slice(arg, 7, arg.len), &mut ws_tier) { return 2 }
+        } else if flags && arg == "--kuda" { ws_kuda = true }
+        else if flags && arg == "--warm" { ws_warm = true }
+        else if flags && arg == "--vm-pool-sock" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ws_pool_sock = os.argv(i)
+            ws_warm = true
+        } else if flags && str.starts_with(arg, "--vm-pool-sock=") {
+            ws_pool_sock = str.slice(arg, 15, arg.len)
+            ws_warm = true
+        } else if flags && arg == "--factotum-sock" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ws_factotum_sock = os.argv(i)
+        } else if flags && str.starts_with(arg, "--factotum-sock=") {
+            ws_factotum_sock = str.slice(arg, 16, arg.len)
+        } else if flags && arg == "--egress-sock" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ws_egress_sock = os.argv(i)
+        } else if flags && str.starts_with(arg, "--egress-sock=") {
+            ws_egress_sock = str.slice(arg, 14, arg.len)
+        } else if flags && arg == "--ws-keep" { ws_keep = true }
+        else if flags && arg == "--ws-apply" { ws_apply = true }
+        else if flags && arg == "--isolation" {
+            i = i + 1
+            if i >= argc { return 2 }
+            isolation = os.argv(i)
+        } else if flags && str.starts_with(arg, "--isolation=") {
+            isolation = str.slice(arg, 12, arg.len)
+        } else if flags && arg == "--volume" {
+            i = i + 1
+            if i >= argc || vol_cnt >= 4 { return 2 }
+            volumes[vol_cnt] = os.argv(i)
+            vol_cnt = vol_cnt + 1
+        } else if flags && str.starts_with(arg, "--volume=") {
+            if vol_cnt >= 4 { return 2 }
+            volumes[vol_cnt] = str.slice(arg, 9, arg.len)
+            vol_cnt = vol_cnt + 1
+        } else if flags && arg == "--cluster" {
             i = i + 1
             if i >= argc { return 2 }
             cluster_addr = os.argv(i) }
@@ -668,7 +741,28 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
         cluster_token = r_tok
     }
     if cluster_addr.len > 0 {
-        let jn = target.Emit(target.TargetKudanetes, &g_ir, g_src[0..MAX_SOURCE])
+        if isolation.len > 0 && !target.ValidIsolation(isolation.as_bytes()) {
+            eprintln("eusocia run --cluster: invalid --isolation '{}'", isolation)
+            return 2
+        }
+        var kopts = target.KudanetesEmitOpts.{
+            FedRegion: b"",
+            FedTier: b"",
+            FedMaxCostMicros: 0i64,
+            FedLocality: b"",
+            FedSpillover: false,
+            Isolation: isolation.as_bytes(),
+            VolumeCount: vol_cnt,
+        }
+        for vi in 0usize..vol_cnt {
+            var vn: [64]u8; var vm: [64]u8; var vnl = 0usize; var vml = 0usize; var vro = false
+            if !target.ParseVolumeSpec(volumes[vi].as_bytes(), vn[0..64], &mut vnl, vm[0..64], &mut vml, &mut vro) {
+                eprintln("eusocia run --cluster: invalid --volume '{}'", volumes[vi])
+                return 2
+            }
+            kopts.Volumes[vi] = volumes[vi].as_bytes()
+        }
+        let jn = target.EmitKudanetesJobJSONWithOpts(&g_ir, &kopts, g_src[0..MAX_SOURCE]) as i64
         if jn <= 0 {
             eprintln("eusocia run --cluster: failed to emit kudanetes job JSON for {}", path)
             return 1
@@ -779,6 +873,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
             cost_v,
             dur_ms,
         )
+        let _ = history.RecordRunStepsFromState(hist_dir, &g_run_state)
         if format == "json" {
             let rn2 = engine.WriteReceiptJSONWithTarget(&g_run_state, b"kudanetes", g_out[0..g_out.len])
             println("{}", str.from_bytes(g_out[0..rn2]))
@@ -793,6 +888,75 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
         return 1
     }
 
+    if ws_mode {
+        if ws_name_arg.len > 0 && !engine.ValidWsName(ws_name_arg) {
+            eprintln("eusocia run --ws: invalid workspace name '{}'", ws_name_arg)
+            return 2
+        }
+        let cells_bin = engine.FindCellsBin(g_ws_cli_bin[0..512])
+        if cells_bin.len == 0 {
+            eprintln("eusocia run --ws: `cells` binary not found")
+            return 127
+        }
+        var ws_opts = engine.DefaultWsRunOpts()
+        ws_opts.Tier = ws_tier
+        ws_opts.UseKuda = ws_kuda
+        ws_opts.Warm = ws_warm
+        ws_opts.VmPoolSock = ws_pool_sock
+        ws_opts.FactotumSock = ws_factotum_sock
+        ws_opts.EgressSock = ws_egress_sock
+        ws_opts.StateDir = ws_state_dir
+        var created_eph = false
+        var wname = ws_name_arg
+        var wout_n = 0usize
+        if wname.len == 0 {
+            wname = ws_gen_ephemeral_name(g_ws_cli_name[0..128])
+            let cr = engine.WsCreate(cells_bin, ws_opts.StateDir, wname, dir, g_ws_cli_out[0..g_ws_cli_out.len], &mut wout_n)
+            if cr != 0 {
+                eprintln("eusocia run --ws: cells ws create failed (rc={})", cr)
+                return 1
+            }
+            created_eph = true
+        }
+        let wrc = engine.ExecutePlanInWs(cells_bin, wname, &ws_opts, &g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
+        let dur_ms = ((clock.mono_ns() - t0) / 1000000u64) as i64
+        var apply_err = false
+        if wrc == 0 && ws_apply {
+            let arc = engine.WsApply(cells_bin, ws_opts.StateDir, wname, "", g_ws_cli_out[0..g_ws_cli_out.len], &mut wout_n)
+            if arc != 0 {
+                eprintln("eusocia run --ws: cells ws apply failed (rc={}): {}", arc, str.from_bytes(g_ws_cli_out[0..wout_n]))
+                apply_err = true
+            }
+        }
+        if created_eph && !ws_keep {
+            let _ = engine.WsRm(cells_bin, ws_opts.StateDir, wname, g_ws_cli_out[0..g_ws_cli_out.len], &mut wout_n)
+        }
+        let _ = history.RecordRunJSON(
+            hist_dir,
+            str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]),
+            str.from_bytes(g_run_state.PipelineID[0..g_run_state.PipelineIDLen]),
+            str.from_bytes(hbuf[0..hlen]),
+            str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]),
+            g_run_state.TotalCostMicros,
+            dur_ms,
+        )
+        let _ = history.RecordRunStepsFromState(hist_dir, &g_run_state)
+        if apply_err { return 1 }
+        if format == "json" {
+            let rn = engine.WriteReceiptJSONWithTarget(&g_run_state, b"cells-ws", g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else {
+            println("Run {} (cells-ws {}): {}", str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]), wname, str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]))
+            for ni in 0usize..g_run_state.NodeCount {
+                let nd = g_run_state.Nodes[ni]
+                if nd.Done && nd.StdoutLen > 0 {
+                    print("{}", str.from_bytes(nd.Stdout[0..nd.StdoutLen]))
+                }
+            }
+        }
+        return wrc
+    }
+
     let rc = engine.ExecutePlan(&g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
     let dur_ms = ((clock.mono_ns() - t0) / 1000000u64) as i64
     let _ = history.RecordRunJSON(
@@ -804,6 +968,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
         g_run_state.TotalCostMicros,
         dur_ms,
     )
+    let _ = history.RecordRunStepsFromState(hist_dir, &g_run_state)
     if format == "json" {
         let rn = engine.WriteReceiptJSON(&g_run_state, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..rn]))
@@ -1658,29 +1823,77 @@ func cmd_history(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo,
     var dir = ".eusocia/history"
     var format = "text"
     var keep = 10usize
+    var limit = 20usize
     var arg1 = ""
     var arg2 = ""
+    var q_buf: [512]u8
+    var q_len = 0usize
+    var flags = true
     while i < argc {
         let arg = os.argv(i)
-        if arg == "--dir" {
+        if flags && arg == "--" {
+            flags = false
             i = i + 1
-            if i >= argc { return 2 }
-            dir = os.argv(i) }
-        else if arg == "--backend" { i = i + 1; if i >= argc { return 2 } }
-        else if arg == "--format" {
-            i = i + 1
-            if i >= argc { return 2 }
-            format = os.argv(i) }
-        else if str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
-        else if arg == "--keep" {
-            i = i + 1
-            if i >= argc { return 2 }
-            let kv = text.ParseInt(os.argv(i).as_bytes()) ?? 10i64
-            if kv >= 0 { keep = kv as usize }
+            continue
         }
-        else if str.starts_with(arg, "-") { let _ = arg }
-        else if arg1.len == 0 { arg1 = arg }
-        else { arg2 = arg }
+        if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--backend" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --backend value"); return 2 }
+        } else if flags && str.starts_with(arg, "--backend=") {
+            let _ = arg
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --format value"); return 2 }
+            format = os.argv(i)
+        } else if flags && str.starts_with(arg, "--format=") {
+            format = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--limit" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --limit value"); return 2 }
+            var lv = 0i64
+            if !v21_parse_i64_strict(os.argv(i), &mut lv) || lv <= 0 || lv > 64 {
+                eprintln("eusocia history: --limit must be an integer between 1 and 64")
+                return 2
+            }
+            limit = lv as usize
+        } else if flags && str.starts_with(arg, "--limit=") {
+            var lv = 0i64
+            if !v21_parse_i64_strict(str.slice(arg, 8, arg.len), &mut lv) || lv <= 0 || lv > 64 {
+                eprintln("eusocia history: --limit must be an integer between 1 and 64")
+                return 2
+            }
+            limit = lv as usize
+        } else if flags && arg == "--keep" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --keep value"); return 2 }
+            var kv = 0i64
+            if !v21_parse_i64_strict(os.argv(i), &mut kv) || kv < 0 {
+                eprintln("eusocia history: --keep must be a non-negative integer")
+                return 2
+            }
+            keep = kv as usize
+        } else if flags && str.starts_with(arg, "--keep=") {
+            var kv = 0i64
+            if !v21_parse_i64_strict(str.slice(arg, 7, arg.len), &mut kv) || kv < 0 {
+                eprintln("eusocia history: --keep must be a non-negative integer")
+                return 2
+            }
+            keep = kv as usize
+        } else if flags && str.starts_with(arg, "-") {
+            eprintln("eusocia history: unknown flag {}", arg)
+            return 2
+        } else {
+            if arg1.len == 0 { arg1 = arg }
+            else if arg2.len == 0 { arg2 = arg }
+            if q_len > 0 && q_len < 512 { q_buf[q_len] = 32u8; q_len = q_len + 1 }
+            q_len = q_len + copy_bytes_into(q_buf[q_len..512], arg.as_bytes())
+        }
         i = i + 1
     }
     if sub == "compact" {
@@ -1689,7 +1902,7 @@ func cmd_history(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo,
         return 0
     }
     if sub == "search" || sub == "recall" {
-        let n = history.SearchJSON(dir, arg1.as_bytes(), g_out[0..g_out.len])
+        let n = history.SearchJSONWithLimit(dir, q_buf[0..q_len], limit, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..n]))
         return 0
     }
@@ -1836,7 +2049,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
             eprintln("eusocia cluster self-check failed (code {})", rc)
             return 1
         }
-        println("eusocia cluster self-check ok (deltadb-v0.8.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
+        println("eusocia cluster self-check ok (deltadb-v0.9.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
         return 0
     }
     if sub == "doctor" {
@@ -1850,6 +2063,7 @@ func cmd_cluster(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /proc
     if sub == "restore" { return cmd_cluster_restore(i, argc) }
     if sub == "status" { return cmd_cluster_status(i, argc) }
     if sub == "top" { return cmd_cluster_top(i, argc) }
+    if sub == "search" { return cmd_cluster_search(i, argc) }
     if sub == "gc" { return cmd_cluster_gc(i, argc) }
     if sub == "logs" { return cmd_cluster_logs(i, argc) }
     if sub == "events" { return cmd_cluster_events(i, argc) }
@@ -2288,6 +2502,10 @@ func find_k8d_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
         if fs.exists(c1) { return c1 }
         let c2 = join_sub(home, b".local/bin/kudanetes", dst)
         if fs.exists(c2) { return c2 }
+        let c3 = join_sub(home, b"work/kudanetes/dist/k8d", dst)
+        if fs.exists(c3) { return c3 }
+        let c4 = join_sub(home, b"work/kudanetes/dist/kudanetes", dst)
+        if fs.exists(c4) { return c4 }
     }
     if fs.exists("/usr/local/bin/k8d") { return "/usr/local/bin/k8d" }
     if fs.exists("/usr/local/bin/kudanetes") { return "/usr/local/bin/kudanetes" }

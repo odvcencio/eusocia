@@ -41,19 +41,13 @@ var g_node_env_cnt: usize = 0
 var g_node_env_lens: [16]usize
 var g_proc_dir_buf: [65536]u8
 var g_proc_env_buf: [65536]u8
-var g_eng_timer_fd: i32 = -1
 var g_race_out_buf: [16384]u8
 var g_active_lock_path: [512]u8
 var g_active_lock_path_len: usize = 0
 var g_prov_out: [65536]u8
 
-func eng_wait_ms(ms: u32) uses /net:rw {
-    if g_eng_timer_fd < 0 {
-        let fd = net.listen("127.0.0.1:0") ?? -1i32
-        if fd < 0 { return }
-        g_eng_timer_fd = fd
-    }
-    let _ = net.accept_timeout(g_eng_timer_fd, ms)
+func eng_wait_ms(ms: u32) uses /clock:ro {
+    clock.sleep_ms(ms)
 }
 
 struct RunOptions {
@@ -364,12 +358,58 @@ func node_allows_secret(nm: []u8) -> bool {
     return false
 }
 
+func scrub_secret_bytes(mut buf: []mut u8, cur_len: usize, secret_val: []u8) -> usize {
+    if secret_val.len < 4 || cur_len < secret_val.len { return cur_len }
+    let rep = b"[REDACTED]"
+    var tmp: [65536]u8
+    var out_n = 0usize
+    var i = 0usize
+    while i < cur_len {
+        var matched = false
+        if i + secret_val.len <= cur_len {
+            matched = true
+            for j in 0usize..secret_val.len {
+                if buf[i + j] != secret_val[j] { matched = false; break }
+            }
+        }
+        if matched {
+            let c = copy_b(tmp[out_n..65536], rep)
+            out_n = out_n + c
+            i = i + secret_val.len
+        } else {
+            if out_n < 65536 {
+                tmp[out_n] = buf[i]
+                out_n = out_n + 1
+            }
+            i = i + 1
+        }
+    }
+    return copy_b(buf, tmp[0..out_n])
+}
+
+// scrub_program_secrets replaces resolved values (len >= 4) of all secret(...)
+// handles declared in the program with [REDACTED] before persisting outputs.
+func scrub_program_secrets(mut buf: []mut u8, cur_len: usize) -> usize uses /env:ro {
+    var len = cur_len
+    for i in 0usize..g_all_secret_cnt {
+        let sname = str.from_bytes(g_all_secrets[i][0..g_all_secret_lens[i]])
+        let sval = os.env(sname) ?? ""
+        if sval.len >= 4 {
+            len = scrub_secret_bytes(buf, len, sval.as_bytes())
+        }
+    }
+    return len
+}
+
 func collect_all_program_secrets(p: &ir.Program) {
     g_all_secret_cnt = 0
     for i in 0usize..p.NodeCount {
         let n = p.Nodes[i]
         for j in 0u32..n.ConfigCount {
             collect_expr_secrets(p, p.Attrs[(n.ConfigStart + j) as usize].ExprIdx, false)
+        }
+        for j in 0u32..n.InputCount {
+            collect_expr_secrets(p, p.Bindings[(n.InputStart + j) as usize].ExprIdx, false)
         }
     }
 }
@@ -921,7 +961,8 @@ func exec_single_node(
     st.Nodes[ni].Attempts = try_idx
     st.Nodes[ni].CostMicros = step_cost
     st.TotalCostMicros = st.TotalCostMicros + step_cost
-    st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_cmd_out[0..out_len])
+    let safe_out_len = scrub_program_secrets(g_cmd_out[0..g_cmd_out.len], out_len)
+    st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_cmd_out[0..safe_out_len])
 
     if !check_budget(p, n, st, step_cost) {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
@@ -1118,7 +1159,8 @@ func run_region_race(p: &ir.Program, r: &ir.Region, st: &mut journal.RunState, o
                 st.Nodes[ni].ExitCode = 0
                 st.Nodes[ni].CostMicros = step_costs[b]
                 st.TotalCostMicros = st.TotalCostMicros + step_costs[b]
-                st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_race_out_buf[0..olen])
+                let safe_olen = scrub_program_secrets(g_race_out_buf[0..g_race_out_buf.len], olen)
+                st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_race_out_buf[0..safe_olen])
                 st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
                 let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
                 let _ = journal.RecordEvent(opts.RunsDir, st, "race_won", nid, b"ok", b"")

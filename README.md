@@ -8,7 +8,7 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 
 ## Run your first recipe
 
-Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.21.0** (`deltadb@v0.8.0`, `kudanetes@v0.21.0`, `shimu@v0.8.1`), build from source with zero Go and zero CGO:
+Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.25.0** (`deltadb@v0.9.0`, `kudanetes@v0.24.0`, `shimu@v0.11.0`), build from source with zero Go and zero CGO:
 
 ```sh
 kuda run build.kd -- build
@@ -18,22 +18,29 @@ dist/eusocia check pipeline.eus
 dist/eusocia explain pipeline.eus
 dist/eusocia run --format json pipeline.eus
 
-# Durable ops, adapters & persistent DeltaDB history
+# Durable ops, adapters & persistent DeltaDB BM25 history recall
 dist/eusocia adapters pin --dialect kuda_eval --name kuda-eval --command ./dist/kuda-eval --schema examples/adapters/kuda-eval/adapter.json
 dist/eusocia recover --resume
 dist/eusocia backfill --param day --range 1..3 --dry-run pipeline.eus
 dist/eusocia cron install --every 1h --name my-job pipeline.eus
 dist/eusocia history list --format json
-dist/eusocia history search ok
+dist/eusocia history search "refund rounding" --limit 10
+dist/eusocia history recall "PASS add"
 dist/eusocia history compact --keep 10
 
-# Standalone Kudanetes (k8d) lives in github.com/odvcencio/kudanetes@v0.21.0
+# Zero-checkout CoW `cells ws` worktrees & autonomous `prbot race`
+dist/eusocia ws exec --tier=1 --kuda --base . pipeline.eus
+dist/eusocia run --ws-ephemeral --tier=1 --kuda pipeline.eus
+dist/prbot race --base . --candidate fix1=./cand1 --candidate fix2=./cand2 --pkg ./cmd/app --budget '$0.05' --provenance race.prov.json
+
+# Standalone Kudanetes (k8d) lives in github.com/odvcencio/kudanetes@v0.24.0
 # Lockfile kuda.lock is committed and verified with `kuda lock --verify`.
 dist/eusocia import k8s deploy.yaml             # pure zero-capability K8s YAML translation
 dist/eusocia import k8s deploy.yaml --apply --skip-secrets
-dist/eusocia emit --target kudanetes pipeline.eus > job.json
-dist/eusocia emit --target kudanetes --fed-region us-west --fed-tier gpu --fed-max-cost-micros 1000 --fed-spillover pipeline.eus > job-fed.json
-dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET pipeline.eus
+dist/eusocia emit --target kudanetes --isolation cells --volume repo:/work:ro pipeline.eus > job.json
+dist/eusocia emit --target kudanetes --isolation vm --fed-region us-west --fed-tier gpu --fed-max-cost-micros 1000 --fed-spillover pipeline.eus > job-fed.json
+dist/eusocia run --cluster 127.0.0.1:6443 --cluster-token SECRET --isolation cells --volume repo:/work:ro pipeline.eus
+dist/eusocia cluster search "job failed" --limit 10
 dist/eusocia inspect .eusocia/runs/<run-id>/provenance.json
 dist/prbot demo clean                           # pure-Kuda pr-bot demo (zero Go, zero sh)
 

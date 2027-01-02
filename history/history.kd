@@ -1,10 +1,12 @@
-// Native run telemetry, persistent DeltaDB history, compaction, search/recall,
-// cohort comparison, and sunsetting (JSON + DeltaDB TBS1 backends).
+// Native run telemetry, persistent DeltaDB history, compaction, BM25 search/recall
+// (deltadb.search over run diagnostics, steps, and sunset tombstones), cohort
+// comparison, and sunsetting (JSON + DeltaDB TBS1 backends).
 pkg history
 
 import (
+    deltadb.search
     deltadb.storage
-    deltadb.vector
+    eusocia.journal
     std.crypto
     std.json
     std.text
@@ -14,12 +16,19 @@ const (
     BackendJSON: str = "json"
     BackendDeltaDB: str = "deltadb"
     HIST_SNAP_CAP: usize = 2097152
+    DOC_KIND_RUN: u64 = 1u64
+    DOC_KIND_STEP: u64 = 2u64
+    DOC_KIND_SUNSET: u64 = 3u64
 )
 
 var g_hist_snap: [2097152]u8
 var g_hist_rows: [256]u32
+var g_hist_step_rows: [512]u32
+var g_hist_sun_rows: [256]u32
 var g_hist_cell: [1024]u8
 var g_hist_cell2: [1024]u8
+var g_hist_doc: [2048]u8
+var g_hist_snip: [512]u8
 var g_hist_path: [512]u8
 var g_hist_tmp: [528]u8
 
@@ -36,6 +45,7 @@ struct EnvSnapshot {
 
 struct HistTables {
     Runs: i32,
+    Steps: i32,
     Rollups: i32,
     Sunsets: i32,
     Ready: bool,
@@ -48,30 +58,22 @@ func copy_b(mut dst: []mut u8, src: []u8) -> usize {
     return n
 }
 
+func append_doc(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if src.len == 0 || pos >= dst.len { return pos }
+    var p = pos
+    if p > 0 && dst[p - 1] != 32u8 && p < dst.len {
+        dst[p] = 32u8
+        p = p + 1
+    }
+    return p + copy_b(dst[p..dst.len], src)
+}
+
 func h_eq(a: []u8, b: []u8) -> bool {
     if a.len != b.len { return false }
     for i in 0usize..a.len {
         if a[i] != b[i] { return false }
     }
     return true
-}
-
-func h_contains_ci(hay: []u8, needle: []u8) -> bool {
-    if needle.len == 0 { return true }
-    if hay.len < needle.len { return false }
-    let limit = hay.len - needle.len + 1
-    for i in 0usize..limit {
-        var ok = true
-        for j in 0usize..needle.len {
-            var a = hay[i + j]
-            var b = needle[j]
-            if a >= 65u8 && a <= 90u8 { a = a + 32u8 }
-            if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
-            if a != b { ok = false; break }
-        }
-        if ok { return true }
-    }
-    return false
 }
 
 func CaptureEnv(target: str, out: &mut EnvSnapshot) {
@@ -120,9 +122,10 @@ func h_add_col(tid: i32, name: []u8, col_type: u8, is_pk: bool) -> bool {
 
 func ensure_hist_schema(h: &mut HistTables) -> bool {
     h.Runs = storage.TblCreate(b"history_runs", true)
+    h.Steps = storage.TblCreate(b"history_steps", true)
     h.Rollups = storage.TblCreate(b"history_rollups", true)
     h.Sunsets = storage.TblCreate(b"history_sunsets", true)
-    if h.Runs < 0 || h.Rollups < 0 || h.Sunsets < 0 { return false }
+    if h.Runs < 0 || h.Steps < 0 || h.Rollups < 0 || h.Sunsets < 0 { return false }
 
     if !h_add_col(h.Runs, b"run_id", 2, true) { return false }
     if !h_add_col(h.Runs, b"pipeline_id", 2, false) { return false }
@@ -131,6 +134,15 @@ func ensure_hist_schema(h: &mut HistTables) -> bool {
     if !h_add_col(h.Runs, b"cost_micros", 1, false) { return false }
     if !h_add_col(h.Runs, b"duration_ms", 1, false) { return false }
     if !h_add_col(h.Runs, b"fingerprint", 2, false) { return false }
+    if !h_add_col(h.Runs, b"diagnostic", 2, false) { return false }
+
+    if !h_add_col(h.Steps, b"step_key", 2, true) { return false }
+    if !h_add_col(h.Steps, b"run_id", 2, false) { return false }
+    if !h_add_col(h.Steps, b"pipeline_id", 2, false) { return false }
+    if !h_add_col(h.Steps, b"node_id", 2, false) { return false }
+    if !h_add_col(h.Steps, b"status", 2, false) { return false }
+    if !h_add_col(h.Steps, b"exit_code", 1, false) { return false }
+    if !h_add_col(h.Steps, b"diagnostic", 2, false) { return false }
 
     if !h_add_col(h.Rollups, b"pipeline_id", 2, true) { return false }
     if !h_add_col(h.Rollups, b"run_count", 1, false) { return false }
@@ -231,30 +243,36 @@ func DeltaDBRecordRun(tbl: i32, pk: i64, run_id: []u8, pipeline: []u8, plan_hash
     return row
 }
 
-func RecordRunJSON(history_dir: str, run_id: str, pipeline: str, plan_hash: str, status: str, cost_micros: i64, dur_ms: i64) -> bool uses /fs:rw {
+func RecordRunDiagnosticJSON(history_dir: str, run_id: str, pipeline: str, plan_hash: str, status: str, cost_micros: i64, dur_ms: i64, diagnostic: str) -> bool uses /fs:rw {
     var dbuf: [512]u8
     let runs_dir = join_path(history_dir, "runs", dbuf[0..512])
     let _ = fs.mkdir_all(runs_dir)
     var env: EnvSnapshot
     CaptureEnv("local-shell", &mut env)
-    var buf: [2048]u8
-    var w = json.JsonInit(2048)
-    json.ObjBegin(&mut w, buf[0..2048])
-    json.Key(&mut w, buf[0..2048], b"run_id")
-    json.StrVal(&mut w, buf[0..2048], run_id.as_bytes())
-    json.Key(&mut w, buf[0..2048], b"pipeline_id")
-    json.StrVal(&mut w, buf[0..2048], pipeline.as_bytes())
-    json.Key(&mut w, buf[0..2048], b"semantic_plan_hash")
-    json.StrVal(&mut w, buf[0..2048], plan_hash.as_bytes())
-    json.Key(&mut w, buf[0..2048], b"status")
-    json.StrVal(&mut w, buf[0..2048], status.as_bytes())
-    json.Key(&mut w, buf[0..2048], b"total_cost_micros_usd")
-    json.I64Val(&mut w, buf[0..2048], cost_micros)
-    json.Key(&mut w, buf[0..2048], b"total_duration_ms")
-    json.I64Val(&mut w, buf[0..2048], dur_ms)
-    json.Key(&mut w, buf[0..2048], b"env_fingerprint")
-    json.StrVal(&mut w, buf[0..2048], env.Fingerprint[0..env.FingerprintLen])
-    json.ObjEnd(&mut w, buf[0..2048])
+    var buf: [3072]u8
+    var w = json.JsonInit(3072)
+    json.ObjBegin(&mut w, buf[0..3072])
+    json.Key(&mut w, buf[0..3072], b"run_id")
+    json.StrVal(&mut w, buf[0..3072], run_id.as_bytes())
+    json.Key(&mut w, buf[0..3072], b"pipeline_id")
+    json.StrVal(&mut w, buf[0..3072], pipeline.as_bytes())
+    json.Key(&mut w, buf[0..3072], b"semantic_plan_hash")
+    json.StrVal(&mut w, buf[0..3072], plan_hash.as_bytes())
+    json.Key(&mut w, buf[0..3072], b"status")
+    json.StrVal(&mut w, buf[0..3072], status.as_bytes())
+    json.Key(&mut w, buf[0..3072], b"total_cost_micros_usd")
+    json.I64Val(&mut w, buf[0..3072], cost_micros)
+    json.Key(&mut w, buf[0..3072], b"total_duration_ms")
+    json.I64Val(&mut w, buf[0..3072], dur_ms)
+    json.Key(&mut w, buf[0..3072], b"env_fingerprint")
+    json.StrVal(&mut w, buf[0..3072], env.Fingerprint[0..env.FingerprintLen])
+    if diagnostic.len > 0 {
+        var diag_b = diagnostic.as_bytes()
+        if diag_b.len > 1024 { diag_b = diag_b[0..1024] }
+        json.Key(&mut w, buf[0..3072], b"diagnostic")
+        json.StrVal(&mut w, buf[0..3072], diag_b)
+    }
+    json.ObjEnd(&mut w, buf[0..3072])
     var pbuf: [600]u8
     var fbuf: [160]u8
     var fp = copy_b(fbuf[0..160], run_id.as_bytes())
@@ -274,10 +292,87 @@ func RecordRunJSON(history_dir: str, run_id: str, pipeline: str, plan_hash: str,
             let _ = storage.TblSetCell(row, 4, hist_fmt_i64(cost_micros, nb[0..32]))
             let _ = storage.TblSetCell(row, 5, hist_fmt_i64(dur_ms, nb[0..32]))
             let _ = storage.TblSetCell(row, 6, env.Fingerprint[0..env.FingerprintLen])
+            var diag_b = diagnostic.as_bytes()
+            if diag_b.len > 1024 { diag_b = diag_b[0..1024] }
+            let _ = storage.TblSetCell(row, 7, diag_b)
             let _ = SaveDeltaDB(history_dir)
         }
     }
     return n == w.pos
+}
+
+func RecordRunJSON(history_dir: str, run_id: str, pipeline: str, plan_hash: str, status: str, cost_micros: i64, dur_ms: i64) -> bool uses /fs:rw {
+    return RecordRunDiagnosticJSON(history_dir, run_id, pipeline, plan_hash, status, cost_micros, dur_ms, "")
+}
+
+func RecordStepDiagnostic(
+    history_dir: str,
+    run_id: str,
+    pipeline: str,
+    node_id: str,
+    status: str,
+    exit_code: i32,
+    diagnostic: str,
+) -> bool uses /fs:rw {
+    var h: HistTables
+    if !LoadDeltaDB(history_dir, &mut h) { return false }
+    var key_b: [256]u8
+    var kp = copy_b(key_b[0..256], run_id.as_bytes())
+    if kp < 256 { key_b[kp] = 58u8; kp = kp + 1 }
+    kp = kp + copy_b(key_b[kp..256], node_id.as_bytes())
+    let row = hist_upsert(h.Steps, key_b[0..kp])
+    if row < 0 { return false }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(row, 1, run_id.as_bytes())
+    let _ = storage.TblSetCell(row, 2, pipeline.as_bytes())
+    let _ = storage.TblSetCell(row, 3, node_id.as_bytes())
+    let _ = storage.TblSetCell(row, 4, status.as_bytes())
+    let _ = storage.TblSetCell(row, 5, hist_fmt_i64(exit_code as i64, nb[0..32]))
+    var diag_b = diagnostic.as_bytes()
+    if diag_b.len > 1024 { diag_b = diag_b[0..1024] }
+    let _ = storage.TblSetCell(row, 6, diag_b)
+    return SaveDeltaDB(history_dir)
+}
+
+func RecordRunStepsFromState(history_dir: str, st: &journal.RunState) -> bool uses /fs:rw {
+    if st.NodeCount == 0 { return true }
+    var h: HistTables
+    if !LoadDeltaDB(history_dir, &mut h) { return false }
+    let rid = st.RunID[0..st.RunIDLen]
+    let pipe = st.PipelineID[0..st.PipelineIDLen]
+    for i in 0usize..st.NodeCount {
+        let nd = st.Nodes[i]
+        if !nd.Done && !nd.Started { continue }
+        let nid = nd.ID[0..nd.IDLen]
+        var key_b: [256]u8
+        var kp = copy_b(key_b[0..256], rid)
+        if kp < 256 { key_b[kp] = 58u8; kp = kp + 1 }
+        kp = kp + copy_b(key_b[kp..256], nid)
+        let row = hist_upsert(h.Steps, key_b[0..kp])
+        if row < 0 { continue }
+        var nb: [32]u8
+        let _ = storage.TblSetCell(row, 1, rid)
+        let _ = storage.TblSetCell(row, 2, pipe)
+        let _ = storage.TblSetCell(row, 3, nid)
+        let _ = storage.TblSetCell(row, 4, nd.Status[0..nd.StatusLen])
+        let _ = storage.TblSetCell(row, 5, hist_fmt_i64(nd.ExitCode as i64, nb[0..32]))
+        var dpos = 0usize
+        if nd.StdoutLen > 0 {
+            var sl = nd.StdoutLen
+            if sl > 512 { sl = 512 }
+            dpos = append_doc(g_hist_doc[0..1024], dpos, nd.Stdout[0..sl])
+        }
+        if nd.StderrLen > 0 {
+            var el = nd.StderrLen
+            if el > 384 { el = 384 }
+            dpos = append_doc(g_hist_doc[0..1024], dpos, nd.Stderr[0..el])
+        }
+        if nd.WaitMsgLen > 0 {
+            dpos = append_doc(g_hist_doc[0..1024], dpos, nd.WaitMsg[0..nd.WaitMsgLen])
+        }
+        let _ = storage.TblSetCell(row, 6, g_hist_doc[0..dpos])
+    }
+    return SaveDeltaDB(history_dir)
 }
 
 func RecordSunsetJSON(history_dir: str, pipeline: str, source_path: str, reason: str, replaced_by: str, digest: str) -> bool uses /fs:rw {
@@ -359,21 +454,6 @@ func Compact(history_dir: str, keep: usize) -> i32 uses /fs:rw {
     return compacted
 }
 
-func text_embed(src: []u8, mut codes32: []mut u8, mut sign_out: &mut u64) {
-    var d: crypto.Sha256Digest
-    crypto.Sha256Oneshot(src, &mut d)
-    var s = 0u64
-    for i in 0usize..32 {
-        if (d.bytes[i] & 1u8) != 0u8 {
-            codes32[i] = 12u8
-            s = s | (1u64 << (i as u64))
-        } else {
-            codes32[i] = 3u8
-        }
-    }
-    *sign_out = s
-}
-
 func ListJSON(history_dir: str, mut dst: []mut u8) -> usize uses /fs:rw {
     var h: HistTables
     if !LoadDeltaDB(history_dir, &mut h) { return 0 }
@@ -424,56 +504,235 @@ func ListJSON(history_dir: str, mut dst: []mut u8) -> usize uses /fs:rw {
         json.ObjEnd(&mut w, dst)
     }
     json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"sunsets")
+    json.ArrBegin(&mut w, dst)
+    let sun_n = storage.TblScan(h.Sunsets, g_hist_sun_rows[0..256])
+    for i in 0usize..sun_n {
+        let row = g_hist_sun_rows[i] as i32
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"pipeline_id")
+        let n0 = storage.TblGetCell(row, 0, g_hist_cell[0..512])
+        json.StrVal(&mut w, dst, g_hist_cell[0..n0])
+        json.Key(&mut w, dst, b"source_path")
+        let n1 = storage.TblGetCell(row, 1, g_hist_cell[0..512])
+        json.StrVal(&mut w, dst, g_hist_cell[0..n1])
+        json.Key(&mut w, dst, b"reason")
+        let n2 = storage.TblGetCell(row, 2, g_hist_cell[0..512])
+        json.StrVal(&mut w, dst, g_hist_cell[0..n2])
+        json.Key(&mut w, dst, b"replaced_by")
+        let n3 = storage.TblGetCell(row, 3, g_hist_cell[0..512])
+        json.StrVal(&mut w, dst, g_hist_cell[0..n3])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func query_has_advanced_ops(q: []u8) -> bool {
+    if q.len == 0 { return false }
+    if q[0] == 126u8 || q[0] == 47u8 { return true } // ~substr or /regex/
+    for i in 0usize..q.len {
+        let c = q[i]
+        if c == 34u8 || c == 42u8 { return true } // "phrase" or prefix*
+        if (c == 43u8 || c == 45u8) && (i == 0 || q[i - 1] <= 32u8) {
+            if i + 1 < q.len && q[i + 1] > 32u8 { return true }
+        }
+    }
+    return false
+}
+
+// SearchJSONWithLimit performs ranked BM25 recall via deltadb.search over
+// run diagnostics, step diagnostics, and sunset tombstones.
+func SearchJSONWithLimit(history_dir: str, query: []u8, limit_in: usize, mut dst: []mut u8) -> usize uses /fs:rw {
+    var h: HistTables
+    if !LoadDeltaDB(history_dir, &mut h) { return 0 }
+
+    var limit = limit_in
+    if limit == 0 { limit = 20 }
+    if limit > 64 { limit = 64 }
+
+    search.SearchReset()
+    search.SearchSetCodeMode(true)
+    var indexed: u64 = 0
+
+    // 1. Index run diagnostics (history_runs).
+    let rn = storage.TblScan(h.Runs, g_hist_rows[0..256])
+    for i in 0usize..rn {
+        let row = g_hist_rows[i] as i32
+        var dp = copy_b(g_hist_doc[0..2048], b"run")
+        let n0 = storage.TblGetCell(row, 0, g_hist_cell[0..512])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n0])
+        let n1 = storage.TblGetCell(row, 1, g_hist_cell[0..512])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n1])
+        let n2 = storage.TblGetCell(row, 2, g_hist_cell[0..512])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n2])
+        let n3 = storage.TblGetCell(row, 3, g_hist_cell[0..128])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n3])
+        let n7 = storage.TblGetCell(row, 7, g_hist_cell[0..1024])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n7])
+        let ext_id = (DOC_KIND_RUN << 32u64) | (row as u64)
+        if search.SearchIndexDocMem(ext_id, g_hist_doc[0..dp]) >= 0 {
+            indexed = indexed + 1u64
+        }
+    }
+
+    // 2. Index step diagnostics (history_steps).
+    let sn = storage.TblScan(h.Steps, g_hist_step_rows[0..512])
+    for i in 0usize..sn {
+        let row = g_hist_step_rows[i] as i32
+        var dp = copy_b(g_hist_doc[0..2048], b"step")
+        let n1 = storage.TblGetCell(row, 1, g_hist_cell[0..256])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n1])
+        let n2 = storage.TblGetCell(row, 2, g_hist_cell[0..256])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n2])
+        let n3 = storage.TblGetCell(row, 3, g_hist_cell[0..256])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n3])
+        let n4 = storage.TblGetCell(row, 4, g_hist_cell[0..128])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n4])
+        let n6 = storage.TblGetCell(row, 6, g_hist_cell[0..1024])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n6])
+        let ext_id = (DOC_KIND_STEP << 32u64) | (row as u64)
+        if search.SearchIndexDocMem(ext_id, g_hist_doc[0..dp]) >= 0 {
+            indexed = indexed + 1u64
+        }
+    }
+
+    // 3. Index sunset tombstones (history_sunsets).
+    let sun_n = storage.TblScan(h.Sunsets, g_hist_sun_rows[0..256])
+    for i in 0usize..sun_n {
+        let row = g_hist_sun_rows[i] as i32
+        var dp = copy_b(g_hist_doc[0..2048], b"sunset")
+        let n0 = storage.TblGetCell(row, 0, g_hist_cell[0..256])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n0])
+        let n1 = storage.TblGetCell(row, 1, g_hist_cell[0..256])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n1])
+        let n2 = storage.TblGetCell(row, 2, g_hist_cell[0..1024])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n2])
+        let n3 = storage.TblGetCell(row, 3, g_hist_cell[0..256])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n3])
+        let n4 = storage.TblGetCell(row, 4, g_hist_cell[0..128])
+        dp = append_doc(g_hist_doc[0..2048], dp, g_hist_cell[0..n4])
+        let ext_id = (DOC_KIND_SUNSET << 32u64) | (row as u64)
+        if search.SearchIndexDocMem(ext_id, g_hist_doc[0..dp]) >= 0 {
+            indexed = indexed + 1u64
+        }
+    }
+
+    var hit_ids: [64]u64
+    var hit_scores: [64]f32
+    var hits: usize = 0
+    var q_start = 0usize
+    var q_end = query.len
+    while q_start < q_end && query[q_start] <= 32u8 { q_start = q_start + 1 }
+    while q_end > q_start && query[q_end - 1] <= 32u8 { q_end = q_end - 1 }
+    let q_trim = query[q_start..q_end]
+    if q_trim.len > 0 && indexed > 0u64 {
+        if query_has_advanced_ops(q_trim) {
+            hits = search.SearchQuery(q_trim, limit, hit_ids[0..64], hit_scores[0..64])
+        } else {
+            hits = search.SearchBm25(q_trim, limit, hit_ids[0..64], hit_scores[0..64])
+            if hits == 0 && q_trim.len >= 3 {
+                hits = search.SearchSubstring(q_trim, false, limit, hit_ids[0..64], hit_scores[0..64])
+            }
+        }
+    }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"engine")
+    json.StrVal(&mut w, dst, b"deltadb.search.bm25")
+    json.Key(&mut w, dst, b"query")
+    json.StrVal(&mut w, dst, query)
+    json.Key(&mut w, dst, b"total_indexed")
+    json.U64Val(&mut w, dst, indexed)
+    json.Key(&mut w, dst, b"matches")
+    json.ArrBegin(&mut w, dst)
+    for hi in 0usize..hits {
+        let ext_id = hit_ids[hi]
+        let kind = ext_id >> 32u64
+        let row = (ext_id & 0xffffffffu64) as i32
+        let sc = hit_scores[hi] as f64
+        let sc_milli = (sc * 1000.0) as i64
+        let snip_n = search.SearchHighlight(ext_id, query, b"[", b"]", 200, g_hist_snip[0..512])
+
+        json.ObjBegin(&mut w, dst)
+        if kind == DOC_KIND_RUN {
+            json.Key(&mut w, dst, b"kind")
+            json.StrVal(&mut w, dst, b"run")
+            json.Key(&mut w, dst, b"run_id")
+            let r0 = storage.TblGetCell(row, 0, g_hist_cell[0..512])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r0])
+            json.Key(&mut w, dst, b"pipeline_id")
+            let r1 = storage.TblGetCell(row, 1, g_hist_cell[0..512])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r1])
+            json.Key(&mut w, dst, b"status")
+            let r3 = storage.TblGetCell(row, 3, g_hist_cell[0..128])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r3])
+            let r7 = storage.TblGetCell(row, 7, g_hist_cell[0..1024])
+            if r7 > 0 {
+                json.Key(&mut w, dst, b"diagnostic")
+                json.StrVal(&mut w, dst, g_hist_cell[0..r7])
+            }
+        } else if kind == DOC_KIND_STEP {
+            json.Key(&mut w, dst, b"kind")
+            json.StrVal(&mut w, dst, b"step")
+            json.Key(&mut w, dst, b"run_id")
+            let r1 = storage.TblGetCell(row, 1, g_hist_cell[0..512])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r1])
+            json.Key(&mut w, dst, b"pipeline_id")
+            let r2 = storage.TblGetCell(row, 2, g_hist_cell[0..512])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r2])
+            json.Key(&mut w, dst, b"node_id")
+            let r3 = storage.TblGetCell(row, 3, g_hist_cell[0..512])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r3])
+            json.Key(&mut w, dst, b"status")
+            let r4 = storage.TblGetCell(row, 4, g_hist_cell[0..128])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r4])
+            json.Key(&mut w, dst, b"exit_code")
+            json.I64Val(&mut w, dst, hist_get_i64(row, 5))
+            let r6 = storage.TblGetCell(row, 6, g_hist_cell[0..1024])
+            if r6 > 0 {
+                json.Key(&mut w, dst, b"diagnostic")
+                json.StrVal(&mut w, dst, g_hist_cell[0..r6])
+            }
+        } else {
+            json.Key(&mut w, dst, b"kind")
+            json.StrVal(&mut w, dst, b"sunset")
+            json.Key(&mut w, dst, b"pipeline_id")
+            let r0 = storage.TblGetCell(row, 0, g_hist_cell[0..512])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r0])
+            json.Key(&mut w, dst, b"source_path")
+            let r1 = storage.TblGetCell(row, 1, g_hist_cell[0..512])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r1])
+            json.Key(&mut w, dst, b"reason")
+            let r2 = storage.TblGetCell(row, 2, g_hist_cell[0..1024])
+            json.StrVal(&mut w, dst, g_hist_cell[0..r2])
+            let r3 = storage.TblGetCell(row, 3, g_hist_cell[0..512])
+            if r3 > 0 {
+                json.Key(&mut w, dst, b"replaced_by")
+                json.StrVal(&mut w, dst, g_hist_cell[0..r3])
+            }
+        }
+        json.Key(&mut w, dst, b"bm25_score")
+        json.F64Val(&mut w, dst, sc)
+        json.Key(&mut w, dst, b"bm25_score_milli")
+        json.I64Val(&mut w, dst, sc_milli)
+        if snip_n > 0 {
+            json.Key(&mut w, dst, b"snippet")
+            json.StrVal(&mut w, dst, g_hist_snip[0..snip_n])
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
 }
 
 func SearchJSON(history_dir: str, query: []u8, mut dst: []mut u8) -> usize uses /fs:rw {
-    var h: HistTables
-    if !LoadDeltaDB(history_dir, &mut h) { return 0 }
-    vector.VecReset()
-    var qcodes: [32]u8
-    var qsign = 0u64
-    text_embed(query, qcodes[0..32], &mut qsign)
-
-    var w = json.JsonInit(dst.len)
-    json.ObjBegin(&mut w, dst)
-    json.Key(&mut w, dst, b"query")
-    json.StrVal(&mut w, dst, query)
-    json.Key(&mut w, dst, b"matches")
-    json.ArrBegin(&mut w, dst)
-    let n = storage.TblScan(h.Runs, g_hist_rows[0..64])
-    for i in 0usize..n {
-        let row = g_hist_rows[i] as i32
-        var r_id: [128]u8
-        let r0 = storage.TblGetCell(row, 0, r_id[0..128])
-        var p_id: [128]u8
-        let r1 = storage.TblGetCell(row, 1, p_id[0..128])
-        var st_b: [64]u8
-        let r3 = storage.TblGetCell(row, 3, st_b[0..64])
-        var codes: [32]u8
-        var dsign = 0u64
-        text_embed(p_id[0..r1], codes[0..32], &mut dsign)
-        vector.VecPut(i as u32, codes[0..32], 1.0f32, 1u64)
-        let score = vector.VecScoreQjlSign(i as u32, qsign)
-        if h_contains_ci(r_id[0..r0], query) || h_contains_ci(p_id[0..r1], query) || h_contains_ci(st_b[0..r3], query) {
-            json.ObjBegin(&mut w, dst)
-            json.Key(&mut w, dst, b"run_id")
-            json.StrVal(&mut w, dst, r_id[0..r0])
-            json.Key(&mut w, dst, b"pipeline_id")
-            json.StrVal(&mut w, dst, p_id[0..r1])
-            json.Key(&mut w, dst, b"status")
-            json.StrVal(&mut w, dst, st_b[0..r3])
-            json.Key(&mut w, dst, b"qjl_score")
-            json.I64Val(&mut w, dst, score)
-            json.ObjEnd(&mut w, dst)
-        }
-    }
-    json.ArrEnd(&mut w, dst)
-    json.ObjEnd(&mut w, dst)
-    if w.overflow { return 0 }
-    return w.pos
+    return SearchJSONWithLimit(history_dir, query, 20usize, dst)
 }
 
 struct CohortStats {

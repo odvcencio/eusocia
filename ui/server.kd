@@ -123,7 +123,7 @@ func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     json.Key(&mut w, dst, b"name")
     json.StrVal(&mut w, dst, b"eusocia-control-center")
     json.Key(&mut w, dst, b"version")
-    json.StrVal(&mut w, dst, b"0.11.0")
+    json.StrVal(&mut w, dst, b"0.12.0")
     json.Key(&mut w, dst, b"endpoint")
     json.StrVal(&mut w, dst, session_path.as_bytes())
     json.Key(&mut w, dst, b"mcpEndpoint")

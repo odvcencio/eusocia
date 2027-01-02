@@ -1,0 +1,491 @@
+// Zero-checkout CoW `cells ws` CLI commands for Eusocia:
+//   eusocia ws create|list|branch|run|exec|diff|apply|sync|rm
+// Allows running recipes inside ephemeral or named CoW cell worktrees
+// (--tier=1 OverlayFS or --tier=2 KVM --kuda) without creating worktrees in ~/work.
+pkg main
+
+import (
+    eusocia.diag
+    eusocia.dialect
+    eusocia.engine
+    eusocia.history
+    eusocia.ir
+    eusocia.journal
+    eusocia.policy
+    eusocia.target
+    std.json
+    std.text
+)
+
+var g_ws_cli_bin: [512]u8
+var g_ws_cli_out: [131072]u8
+var g_ws_cli_diff: [65536]u8
+var g_ws_cli_name: [128]u8
+
+func ws_cli_usage() uses /io/stderr:wo {
+    eprintln("usage: eusocia ws <create|list|branch|run|exec|diff|apply|sync|rm> [options]")
+    eprintln("  create <name> <base-dir-or-file.cell> [--state-dir DIR]")
+    eprintln("  list [--state-dir DIR]")
+    eprintln("  branch <src> <dst> [--state-dir DIR]")
+    eprintln("  run [--tier=0|1|2] [--min-tier=0|1|2] [--kuda] [--warm] [--vm-pool-sock P] [--network=none|gateway|host] [--state-dir DIR] <name> -- <cmd> [args...]")
+    eprintln("  exec [--tier=1|2] [--kuda] [--warm] [--vm-pool-sock P] [--base DIR] [--ws NAME] [--keep] [--apply] [--target DIR] [--format text|json] <file.eus>")
+    eprintln("  diff <name> [--state-dir DIR]")
+    eprintln("  apply <name> [<target-dir>] [--state-dir DIR]")
+    eprintln("  sync [--to=overlay|stage] <name> [--state-dir DIR]")
+    eprintln("  rm <name> [--state-dir DIR]")
+}
+
+func ws_parse_tier(s: str, mut out: &mut i32) -> bool {
+    if s == "0" || s == "workspace" { *out = 0; return true }
+    if s == "1" || s == "hardened" || s == "cells" { *out = 1; return true }
+    if s == "2" || s == "vm" || s == "kvm" || s == "dedicated" { *out = 2; return true }
+    return false
+}
+
+func ws_gen_ephemeral_name(mut dst: []mut u8) -> str uses /clock:ro {
+    var p = copy_bytes_into(dst, b"eus-ws-")
+    var nb: [32]u8
+    let ps = text.FormatU64(os.pid() as u64, nb[0..32]) ?? b"0"
+    p = p + copy_bytes_into(dst[p..dst.len], ps)
+    if p < dst.len { dst[p] = 45u8; p = p + 1 }
+    let ms = text.FormatU64((clock.mono_ns() / 1000u64) & 0xffffffffu64, nb[0..32]) ?? b"0"
+    p = p + copy_bytes_into(dst[p..dst.len], ms)
+    return str.from_bytes(dst[0..p])
+}
+
+func cmd_ws_exec(cells_bin: str, start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var i = start_i
+    var path = ""
+    var base_dir = "."
+    var dir = "."
+    var runs_override = ""
+    var hist_override = ""
+    var ws_name_in = ""
+    var target_dir = ""
+    var format = "text"
+    var allow_sunset = false
+    var keep_ws = false
+    var apply_diff = false
+    var ws_opts = engine.DefaultWsRunOpts()
+    var run_opts = engine.RunOptions.{ RunsDir: "", WorkDir: ".", MaxParallel: 0, ParamCount: 0, ResumeExisting: false }
+    var flags = true
+    dialect.Reset(&mut g_dialects)
+
+    while i < argc {
+        let a = os.argv(i)
+        if flags && a == "--" { flags = false; i = i + 1; continue }
+        if flags && a == "--allow-sunset" { allow_sunset = true; i = i + 1; continue }
+        if flags && a == "--keep" { keep_ws = true; i = i + 1; continue }
+        if flags && a == "--apply" { apply_diff = true; i = i + 1; continue }
+        if flags && a == "--kuda" { ws_opts.UseKuda = true; i = i + 1; continue }
+        if flags && a == "--warm" { ws_opts.Warm = true; i = i + 1; continue }
+        if flags && a == "--vm-pool-sock" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia ws exec: missing --vm-pool-sock value"); return 2 }
+            ws_opts.VmPoolSock = os.argv(i); ws_opts.Warm = true; i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--vm-pool-sock=") {
+            ws_opts.VmPoolSock = str.slice(a, 15, a.len); ws_opts.Warm = true; i = i + 1; continue
+        }
+        if flags && a == "--no-seccomp" { ws_opts.NoSeccomp = true; i = i + 1; continue }
+        if flags && a == "--tier" {
+            i = i + 1
+            if i >= argc || !ws_parse_tier(os.argv(i), &mut ws_opts.Tier) { eprintln("eusocia ws exec: invalid --tier"); return 2 }
+            i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--tier=") {
+            if !ws_parse_tier(str.slice(a, 7, a.len), &mut ws_opts.Tier) { eprintln("eusocia ws exec: invalid --tier"); return 2 }
+            i = i + 1; continue
+        }
+        if flags && a == "--min-tier" {
+            i = i + 1
+            if i >= argc || !ws_parse_tier(os.argv(i), &mut ws_opts.MinTier) { eprintln("eusocia ws exec: invalid --min-tier"); return 2 }
+            i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--min-tier=") {
+            if !ws_parse_tier(str.slice(a, 11, a.len), &mut ws_opts.MinTier) { eprintln("eusocia ws exec: invalid --min-tier"); return 2 }
+            i = i + 1; continue
+        }
+        if flags && a == "--network" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia ws exec: missing --network value"); return 2 }
+            ws_opts.Network = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--network=") {
+            ws_opts.Network = str.slice(a, 10, a.len); i = i + 1; continue
+        }
+        if flags && a == "--base" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia ws exec: missing --base value"); return 2 }
+            base_dir = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--base=") {
+            base_dir = str.slice(a, 7, a.len); i = i + 1; continue
+        }
+        if flags && a == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia ws exec: missing --dir value"); return 2 }
+            dir = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--dir=") {
+            dir = str.slice(a, 6, a.len); i = i + 1; continue
+        }
+        if flags && a == "--ws" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia ws exec: missing --ws value"); return 2 }
+            ws_name_in = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--ws=") {
+            ws_name_in = str.slice(a, 5, a.len); i = i + 1; continue
+        }
+        if flags && a == "--state-dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia ws exec: missing --state-dir value"); return 2 }
+            ws_opts.StateDir = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--state-dir=") {
+            ws_opts.StateDir = str.slice(a, 12, a.len); i = i + 1; continue
+        }
+        if flags && a == "--runs-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            runs_override = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--runs-dir=") {
+            runs_override = str.slice(a, 11, a.len); i = i + 1; continue
+        }
+        if flags && a == "--history-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            hist_override = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--history-dir=") {
+            hist_override = str.slice(a, 14, a.len); i = i + 1; continue
+        }
+        if flags && a == "--target" {
+            i = i + 1
+            if i >= argc { return 2 }
+            target_dir = os.argv(i); apply_diff = true; i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--target=") {
+            target_dir = str.slice(a, 9, a.len); apply_diff = true; i = i + 1; continue
+        }
+        if flags && a == "--factotum-sock" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ws_opts.FactotumSock = os.argv(i); i = i + 1; continue
+        }
+        if flags && a == "--egress-sock" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ws_opts.EgressSock = os.argv(i); i = i + 1; continue
+        }
+        if flags && a == "--timeout" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let tv = text.ParseInt(os.argv(i).as_bytes()) ?? 60000i64
+            if tv > 0 { ws_opts.TimeoutMs = tv as i32 }
+            i = i + 1; continue
+        }
+        if flags && a == "--format" {
+            i = i + 1
+            if i >= argc { return 2 }
+            format = os.argv(i); i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--format=") {
+            format = str.slice(a, 9, a.len); i = i + 1; continue
+        }
+        if flags && a == "--param" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let raw = os.argv(i)
+            let eq = str.index_of(raw, "=")
+            if eq > 0 && run_opts.ParamCount < 32 {
+                run_opts.ParamKeys[run_opts.ParamCount] = str.slice(raw, 0, eq as usize)
+                run_opts.ParamVals[run_opts.ParamCount] = str.slice(raw, (eq + 1) as usize, raw.len)
+                run_opts.ParamCount = run_opts.ParamCount + 1
+            }
+            i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "--param=") {
+            let raw = str.slice(a, 8, a.len)
+            let eq = str.index_of(raw, "=")
+            if eq > 0 && run_opts.ParamCount < 32 {
+                run_opts.ParamKeys[run_opts.ParamCount] = str.slice(raw, 0, eq as usize)
+                run_opts.ParamVals[run_opts.ParamCount] = str.slice(raw, (eq + 1) as usize, raw.len)
+                run_opts.ParamCount = run_opts.ParamCount + 1
+            }
+            i = i + 1; continue
+        }
+        if flags && str.starts_with(a, "-") {
+            eprintln("eusocia ws exec: unknown flag {}", a)
+            return 2
+        }
+        path = a
+        i = i + 1
+    }
+
+    if path.len == 0 {
+        eprintln("usage: eusocia ws exec [--tier=1|2] [--kuda] [--base DIR] [--ws NAME] [--keep] [--apply] [--format text|json] <file.eus>")
+        return 2
+    }
+    if ws_name_in.len > 0 && !engine.ValidWsName(ws_name_in) {
+        eprintln("eusocia ws exec: invalid workspace name '{}'", ws_name_in)
+        return 2
+    }
+
+    let crc = compile_file_with_target(path, target.TargetLocal, allow_sunset)
+    if crc != 0 {
+        let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+        if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+        return 1
+    }
+    let pdec = policy.EvaluateLifecycle(&g_ir, allow_sunset)
+    if !pdec.Allowed {
+        eprintln("error[{}]: {}", pdec.Code, pdec.Reason)
+        return 1
+    }
+
+    var created_ephemeral = false
+    var ws_name = ws_name_in
+    var out_n = 0usize
+    if ws_name.len == 0 {
+        ws_name = ws_gen_ephemeral_name(g_ws_cli_name[0..128])
+        let cr = engine.WsCreate(cells_bin, ws_opts.StateDir, ws_name, base_dir, g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+        if cr != 0 {
+            eprintln("eusocia ws exec: cells ws create failed (rc={}): {}", cr, str.from_bytes(g_ws_cli_out[0..out_n]))
+            return 1
+        }
+        created_ephemeral = true
+    }
+
+    var rdbuf: [512]u8
+    var hdbuf: [512]u8
+    run_opts.RunsDir = default_runs_dir(dir, runs_override, rdbuf[0..512])
+    run_opts.WorkDir = base_dir
+    let hist_dir = default_history_dir(dir, hist_override, hdbuf[0..512])
+
+    var rid_buf: [64]u8
+    let rid_len = journal.NewRunID(rid_buf[0..64])
+    var hbuf: [64]u8
+    let hlen = ir.SemanticHash(&g_ir, hbuf[0..64])
+    journal.InitState(&mut g_run_state, rid_buf[0..rid_len], ir.GetBytes(&g_ir, g_ir.Metadata.Name), path.as_bytes(), hbuf[0..hlen])
+
+    let t0 = clock.mono_ns()
+    let rc = engine.ExecutePlanInWs(cells_bin, ws_name, &ws_opts, &g_ir, &mut g_run_state, &run_opts, g_run_out[0..g_run_out.len])
+    let dur_ms = ((clock.mono_ns() - t0) / 1000000u64) as i64
+
+    var diff_n = 0usize
+    let _ = engine.WsDiff(cells_bin, ws_opts.StateDir, ws_name, g_ws_cli_diff[0..g_ws_cli_diff.len], &mut diff_n)
+
+    var applied = false
+    if rc == 0 && apply_diff {
+        var apply_n = 0usize
+        let arc = engine.WsApply(cells_bin, ws_opts.StateDir, ws_name, target_dir, g_ws_cli_out[0..g_ws_cli_out.len], &mut apply_n)
+        if arc != 0 {
+            eprintln("eusocia ws exec: cells ws apply failed (rc={}): {}", arc, str.from_bytes(g_ws_cli_out[0..apply_n]))
+            if created_ephemeral && !keep_ws {
+                var rmn = 0usize
+                let _ = engine.WsRm(cells_bin, ws_opts.StateDir, ws_name, g_ws_cli_out[0..g_ws_cli_out.len], &mut rmn)
+            }
+            return 1
+        }
+        applied = true
+    }
+
+    if created_ephemeral && !keep_ws {
+        var rmn = 0usize
+        let _ = engine.WsRm(cells_bin, ws_opts.StateDir, ws_name, g_ws_cli_out[0..g_ws_cli_out.len], &mut rmn)
+    }
+
+    let _ = history.RecordRunJSON(
+        hist_dir,
+        str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]),
+        str.from_bytes(g_run_state.PipelineID[0..g_run_state.PipelineIDLen]),
+        str.from_bytes(hbuf[0..hlen]),
+        str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]),
+        g_run_state.TotalCostMicros,
+        dur_ms,
+    )
+    let _ = history.RecordRunStepsFromState(hist_dir, &g_run_state)
+
+    if format == "json" {
+        var w = json.JsonInit(g_out.len)
+        json.ObjBegin(&mut w, g_out[0..g_out.len])
+        json.Key(&mut w, g_out[0..g_out.len], b"run_id")
+        json.StrVal(&mut w, g_out[0..g_out.len], g_run_state.RunID[0..g_run_state.RunIDLen])
+        json.Key(&mut w, g_out[0..g_out.len], b"target_id")
+        json.StrVal(&mut w, g_out[0..g_out.len], b"cells-ws")
+        json.Key(&mut w, g_out[0..g_out.len], b"workspace")
+        json.StrVal(&mut w, g_out[0..g_out.len], ws_name.as_bytes())
+        json.Key(&mut w, g_out[0..g_out.len], b"tier")
+        json.I64Val(&mut w, g_out[0..g_out.len], ws_opts.Tier as i64)
+        json.Key(&mut w, g_out[0..g_out.len], b"ephemeral")
+        json.BoolVal(&mut w, g_out[0..g_out.len], created_ephemeral && !keep_ws)
+        json.Key(&mut w, g_out[0..g_out.len], b"applied")
+        json.BoolVal(&mut w, g_out[0..g_out.len], applied)
+        json.Key(&mut w, g_out[0..g_out.len], b"status")
+        json.StrVal(&mut w, g_out[0..g_out.len], g_run_state.Status[0..g_run_state.StatusLen])
+        json.Key(&mut w, g_out[0..g_out.len], b"cost_micros_usd")
+        json.I64Val(&mut w, g_out[0..g_out.len], g_run_state.TotalCostMicros)
+        json.Key(&mut w, g_out[0..g_out.len], b"diff")
+        json.StrVal(&mut w, g_out[0..g_out.len], g_ws_cli_diff[0..diff_n])
+        json.Key(&mut w, g_out[0..g_out.len], b"outputs")
+        json.ObjBegin(&mut w, g_out[0..g_out.len])
+        for ni in 0usize..g_run_state.NodeCount {
+            let nd = g_run_state.Nodes[ni]
+            if nd.Done && nd.StdoutLen > 0 {
+                json.Key(&mut w, g_out[0..g_out.len], nd.ID[0..nd.IDLen])
+                json.StrVal(&mut w, g_out[0..g_out.len], nd.Stdout[0..nd.StdoutLen])
+            }
+        }
+        json.ObjEnd(&mut w, g_out[0..g_out.len])
+        json.ObjEnd(&mut w, g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..w.pos]))
+    } else {
+        println("Run {} (cells-ws {} tier={}): {}", str.from_bytes(g_run_state.RunID[0..g_run_state.RunIDLen]), ws_name, ws_opts.Tier, str.from_bytes(g_run_state.Status[0..g_run_state.StatusLen]))
+        for ni in 0usize..g_run_state.NodeCount {
+            let nd = g_run_state.Nodes[ni]
+            if nd.Done && nd.StdoutLen > 0 {
+                print("{}", str.from_bytes(nd.Stdout[0..nd.StdoutLen]))
+            }
+        }
+        if diff_n > 0 {
+            print("{}", str.from_bytes(g_ws_cli_diff[0..diff_n]))
+        }
+    }
+    return rc
+}
+
+func cmd_ws(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        ws_cli_usage()
+        return 2
+    }
+    let sub = os.argv(start_i)
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        ws_cli_usage()
+        return 0
+    }
+    let cells_bin = engine.FindCellsBin(g_ws_cli_bin[0..512])
+    if cells_bin.len == 0 {
+        eprintln("eusocia ws: `cells` binary not found (set CELLS_BIN or install cells into ~/.local/bin/cells)")
+        return 127
+    }
+    if sub == "exec" {
+        return cmd_ws_exec(cells_bin, start_i + 1, argc)
+    }
+
+    var state_dir = ""
+    var out_n = 0usize
+
+    if sub == "run" {
+        var ws_opts = engine.DefaultWsRunOpts()
+        var ws_name = ""
+        var cmd_bin = ""
+        var cmd_args: [32]str
+        var cmd_argc = 0usize
+        var i = start_i + 1
+        var after_sep = false
+        while i < argc {
+            let a = os.argv(i)
+            if after_sep {
+                if cmd_bin.len == 0 { cmd_bin = a }
+                else if cmd_argc < 32 { cmd_args[cmd_argc] = a; cmd_argc = cmd_argc + 1 }
+                i = i + 1; continue
+            }
+            if a == "--" { after_sep = true; i = i + 1; continue }
+            if a == "--kuda" { ws_opts.UseKuda = true; i = i + 1; continue }
+            if a == "--warm" { ws_opts.Warm = true; i = i + 1; continue }
+            if a == "--vm-pool-sock" && i + 1 < argc { ws_opts.VmPoolSock = os.argv(i + 1); ws_opts.Warm = true; i = i + 2; continue }
+            if str.starts_with(a, "--vm-pool-sock=") { ws_opts.VmPoolSock = str.slice(a, 15, a.len); ws_opts.Warm = true; i = i + 1; continue }
+            if a == "--no-seccomp" { ws_opts.NoSeccomp = true; i = i + 1; continue }
+            if a == "--tier" && i + 1 < argc {
+                if !ws_parse_tier(os.argv(i + 1), &mut ws_opts.Tier) { eprintln("eusocia ws run: invalid --tier"); return 2 }
+                i = i + 2; continue
+            }
+            if str.starts_with(a, "--tier=") {
+                if !ws_parse_tier(str.slice(a, 7, a.len), &mut ws_opts.Tier) { eprintln("eusocia ws run: invalid --tier"); return 2 }
+                i = i + 1; continue
+            }
+            if a == "--min-tier" && i + 1 < argc {
+                if !ws_parse_tier(os.argv(i + 1), &mut ws_opts.MinTier) { eprintln("eusocia ws run: invalid --min-tier"); return 2 }
+                i = i + 2; continue
+            }
+            if str.starts_with(a, "--min-tier=") {
+                if !ws_parse_tier(str.slice(a, 11, a.len), &mut ws_opts.MinTier) { eprintln("eusocia ws run: invalid --min-tier"); return 2 }
+                i = i + 1; continue
+            }
+            if a == "--network" && i + 1 < argc { ws_opts.Network = os.argv(i + 1); i = i + 2; continue }
+            if str.starts_with(a, "--network=") { ws_opts.Network = str.slice(a, 10, a.len); i = i + 1; continue }
+            if a == "--state-dir" && i + 1 < argc { ws_opts.StateDir = os.argv(i + 1); i = i + 2; continue }
+            if str.starts_with(a, "--state-dir=") { ws_opts.StateDir = str.slice(a, 12, a.len); i = i + 1; continue }
+            if a == "--ro" && i + 1 < argc && ws_opts.ExtraROCount < 4 {
+                ws_opts.ExtraRO[ws_opts.ExtraROCount] = os.argv(i + 1)
+                ws_opts.ExtraROCount = ws_opts.ExtraROCount + 1
+                i = i + 2; continue
+            }
+            if a == "--env" && i + 1 < argc && ws_opts.ExtraEnvCount < 8 {
+                ws_opts.ExtraEnv[ws_opts.ExtraEnvCount] = os.argv(i + 1)
+                ws_opts.ExtraEnvCount = ws_opts.ExtraEnvCount + 1
+                i = i + 2; continue
+            }
+            if a == "--timeout" && i + 1 < argc {
+                let tv = text.ParseInt(os.argv(i + 1).as_bytes()) ?? 60000i64
+                if tv > 0 { ws_opts.TimeoutMs = tv as i32 }
+                i = i + 2; continue
+            }
+            if a == "--factotum-sock" && i + 1 < argc { ws_opts.FactotumSock = os.argv(i + 1); i = i + 2; continue }
+            if a == "--egress-sock" && i + 1 < argc { ws_opts.EgressSock = os.argv(i + 1); i = i + 2; continue }
+            if str.starts_with(a, "-") { eprintln("eusocia ws run: unknown flag {}", a); return 2 }
+            if ws_name.len == 0 { ws_name = a }
+            i = i + 1
+        }
+        if ws_name.len == 0 || cmd_bin.len == 0 {
+            eprintln("usage: eusocia ws run [--tier=0|1|2] [--kuda] <name> -- <cmd> [args...]")
+            return 2
+        }
+        let rc = engine.WsRun(cells_bin, ws_name, &ws_opts, cmd_bin, cmd_args[0..cmd_argc], g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+        if out_n > 0 { print("{}", str.from_bytes(g_ws_cli_out[0..out_n])) }
+        return rc
+    }
+
+    var pos: [4]str
+    var pn = 0usize
+    var sync_to = ""
+    var i = start_i + 1
+    while i < argc {
+        let a = os.argv(i)
+        if a == "--state-dir" && i + 1 < argc { state_dir = os.argv(i + 1); i = i + 2; continue }
+        if str.starts_with(a, "--state-dir=") { state_dir = str.slice(a, 12, a.len); i = i + 1; continue }
+        if sub == "sync" && a == "--to" && i + 1 < argc { sync_to = os.argv(i + 1); i = i + 2; continue }
+        if sub == "sync" && str.starts_with(a, "--to=") { sync_to = str.slice(a, 5, a.len); i = i + 1; continue }
+        if str.starts_with(a, "-") { eprintln("eusocia ws {}: unknown flag {}", sub, a); return 2 }
+        if pn < 4 { pos[pn] = a; pn = pn + 1 }
+        i = i + 1
+    }
+
+    var rc = 2i32
+    if sub == "create" && pn == 2 {
+        rc = engine.WsCreate(cells_bin, state_dir, pos[0], pos[1], g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+    } else if (sub == "list" || sub == "ls") && pn == 0 {
+        rc = engine.WsList(cells_bin, state_dir, g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+    } else if sub == "branch" && pn == 2 {
+        rc = engine.WsBranch(cells_bin, state_dir, pos[0], pos[1], g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+    } else if sub == "diff" && pn == 1 {
+        rc = engine.WsDiff(cells_bin, state_dir, pos[0], g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+    } else if sub == "apply" && (pn == 1 || pn == 2) {
+        var tgt = ""
+        if pn == 2 { tgt = pos[1] }
+        rc = engine.WsApply(cells_bin, state_dir, pos[0], tgt, g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+    } else if sub == "sync" && pn == 1 {
+        rc = engine.WsSync(cells_bin, state_dir, pos[0], sync_to, g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+    } else if (sub == "rm" || sub == "remove") && pn == 1 {
+        rc = engine.WsRm(cells_bin, state_dir, pos[0], g_ws_cli_out[0..g_ws_cli_out.len], &mut out_n)
+    } else {
+        ws_cli_usage()
+        return 2
+    }
+    if out_n > 0 { print("{}", str.from_bytes(g_ws_cli_out[0..out_n])) }
+    return rc
+}

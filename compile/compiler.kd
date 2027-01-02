@@ -1029,6 +1029,41 @@ func resolve_afters(c: &Compiler, p: &mut ir.Program, ds: &mut diag.DiagSlab) {
     }
 }
 
+func validate_volume_attr_expr(p: &ir.Program, ei: u32, ds: &mut diag.DiagSlab) {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount { return }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+        let v = p.Values[ex.LitIdx as usize]
+        if v.Kind == ir.ValueKind.String {
+            if !dialect.IsValidVolumeSpec(ir.GetBytes(p, v.Text)) {
+                diag.AddError(ds, "EUS1104", "invalid volume spec (expected <name>:<mount>[:ro|:rw] without '..')")
+            }
+        } else if v.Kind == ir.ValueKind.List {
+            for j in 0u32..v.ListCount {
+                let lv = p.Values[p.ListVals[(v.ListStart + j) as usize] as usize]
+                if lv.Kind == ir.ValueKind.String && !dialect.IsValidVolumeSpec(ir.GetBytes(p, lv.Text)) {
+                    diag.AddError(ds, "EUS1104", "invalid volume spec (expected <name>:<mount>[:ro|:rw] without '..')")
+                }
+            }
+        }
+        return
+    }
+    if ex.Kind == ir.ExprKind.List {
+        for j in 0u32..ex.ArgCount {
+            let aei = p.ExprArgs[(ex.ArgStart + j) as usize]
+            if (aei as usize) < p.ExprCount {
+                let aex = p.Exprs[aei as usize]
+                if aex.Kind == ir.ExprKind.Literal && aex.LitIdx != ir.NONE_IDX {
+                    let av = p.Values[aex.LitIdx as usize]
+                    if av.Kind == ir.ValueKind.String && !dialect.IsValidVolumeSpec(ir.GetBytes(p, av.Text)) {
+                        diag.AddError(ds, "EUS1104", "invalid volume spec (expected <name>:<mount>[:ro|:rw] without '..')")
+                    }
+                }
+            }
+        }
+    }
+}
+
 func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, ds: &mut diag.DiagSlab) {
     // Lifecycle checks (EUS1701/1702/1703).
     if p.Lifecycle.Present {
@@ -1050,8 +1085,19 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
         if r.Kind != ir.RegionKind.Graph {
             for ai in 0u32..r.ConfigCount {
                 let a = p.Attrs[p.AttrRefs[(r.ConfigStart + ai) as usize] as usize]
-                if !dialect.IsAllowedCoreAttr(core_rkn, ir.GetStr(p, a.Name)) {
+                let aname = ir.GetStr(p, a.Name)
+                if !dialect.IsAllowedCoreAttr(core_rkn, aname) {
                     diag.AddError(ds, "EUS1103", "unknown attribute for core region")
+                } else if aname == "isolation" && (a.ExprIdx as usize) < p.ExprCount {
+                    let ex = p.Exprs[a.ExprIdx as usize]
+                    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                        let iso = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                        if iso.len > 0 && !dialect.IsValidIsolation(iso) {
+                            diag.AddError(ds, "EUS1104", "invalid isolation mode (expected local, oci, cell, cells, vm, tier2, gvisor, or sealed)")
+                        }
+                    }
+                } else if aname == "volume" || aname == "volumes" {
+                    validate_volume_attr_expr(p, a.ExprIdx, ds)
                 }
             }
         } else if r.Label.Len > 0 {
@@ -1076,8 +1122,19 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
             } else if dialect.IsCoreKind(kn) {
                 for ai in 0u32..n.ConfigCount {
                     let a = p.Attrs[(n.ConfigStart + ai) as usize]
-                    if !dialect.IsAllowedCoreAttr(kn, ir.GetStr(p, a.Name)) {
+                    let aname = ir.GetStr(p, a.Name)
+                    if !dialect.IsAllowedCoreAttr(kn, aname) {
                         diag.AddError(ds, "EUS1103", "unknown attribute for core kind")
+                    } else if aname == "isolation" && (a.ExprIdx as usize) < p.ExprCount {
+                        let ex = p.Exprs[a.ExprIdx as usize]
+                        if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                            let iso = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                            if iso.len > 0 && !dialect.IsValidIsolation(iso) {
+                                diag.AddError(ds, "EUS1104", "invalid isolation mode (expected local, oci, cell, cells, vm, tier2, gvisor, or sealed)")
+                            }
+                        }
+                    } else if aname == "volume" || aname == "volumes" {
+                        validate_volume_attr_expr(p, a.ExprIdx, ds)
                     }
                 }
             }
@@ -1088,8 +1145,19 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
             } else {
                 for ai in 0u32..n.ConfigCount {
                     let a = p.Attrs[(n.ConfigStart + ai) as usize]
-                    if !dialect.IsAllowedKudaAttr(kn, ir.GetStr(p, a.Name)) {
+                    let aname = ir.GetStr(p, a.Name)
+                    if !dialect.IsAllowedKudaAttr(kn, aname) {
                         diag.AddError(ds, "EUS1103", "unknown attribute for kuda kind")
+                    } else if aname == "isolation" && (a.ExprIdx as usize) < p.ExprCount {
+                        let ex = p.Exprs[a.ExprIdx as usize]
+                        if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                            let iso = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                            if iso.len > 0 && !dialect.IsValidIsolation(iso) {
+                                diag.AddError(ds, "EUS1104", "invalid isolation mode (expected local, oci, cell, cells, vm, tier2, gvisor, or sealed)")
+                            }
+                        }
+                    } else if aname == "volume" || aname == "volumes" {
+                        validate_volume_attr_expr(p, a.ExprIdx, ds)
                     }
                 }
             }
