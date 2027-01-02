@@ -6589,27 +6589,39 @@ func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env
         } else if flags && arg == "--" { flags = false }
         else if flags && (arg == "--verify-key" || arg == "--key") {
             i = i + 1
-            if i >= argc {
-                eprintln("eusocia verify-provenance: flag {} requires a value", arg)
+            if i >= argc || os.argv(i).len == 0 {
+                eprintln("eusocia verify-provenance: flag {} requires a non-empty value", arg)
                 return 2
             }
             key_override = os.argv(i)
             has_key_override = true
         } else if flags && str.starts_with(arg, "--verify-key=") {
             key_override = str.slice(arg, 13, arg.len)
+            if key_override.len == 0 {
+                eprintln("eusocia verify-provenance: flag --verify-key requires a non-empty value")
+                return 2
+            }
             has_key_override = true
         } else if flags && str.starts_with(arg, "--key=") {
             key_override = str.slice(arg, 6, arg.len)
+            if key_override.len == 0 {
+                eprintln("eusocia verify-provenance: flag --key requires a non-empty value")
+                return 2
+            }
             has_key_override = true
         } else if flags && arg == "--key-env" {
             i = i + 1
-            if i >= argc {
-                eprintln("eusocia verify-provenance: flag --key-env requires a value")
+            if i >= argc || os.argv(i).len == 0 {
+                eprintln("eusocia verify-provenance: flag --key-env requires a non-empty value")
                 return 2
             }
             key_env = os.argv(i)
         } else if flags && str.starts_with(arg, "--key-env=") {
             key_env = str.slice(arg, 10, arg.len)
+            if key_env.len == 0 {
+                eprintln("eusocia verify-provenance: flag --key-env requires a non-empty value")
+                return 2
+            }
         } else if path.len != 0 || (flags && str.starts_with(arg, "-")) {
             eprintln("eusocia verify-provenance: unexpected argument {}", arg)
             return 2

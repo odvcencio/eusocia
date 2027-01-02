@@ -692,7 +692,11 @@ func proof_verify_derived_sandbox(
     mut diag_len: &mut usize,
 ) -> bool uses /proc:exec {
     *diag_len = 0
-    if policy_path.len == 0 || !proof_is_safe_pkg_arg(pkg_arg) { return true }
+    if policy_path.len == 0 { return true }
+    if !proof_is_safe_pkg_arg(pkg_arg) {
+        *diag_len = b_copy(diag_out, b"unsafe package path rejected by derived sandbox gate")
+        return false
+    }
 
     var bargs: [4]str
     bargs[0] = "build"
@@ -720,14 +724,17 @@ func proof_verify_derived_sandbox(
         }
         out_n = 0
         let rrc = engine.WsRun(cells_bin, branch_ws, &cap_opts, run_bin, empty_args[0..0], g_proof_out[0..g_proof_out.len], &mut out_n)
-        // Always clean up temporary binary inside branch_ws so it never leaks into cells ws apply.
+        if rrc != 0 {
+            *diag_len = b_copy(diag_out, g_proof_out[0..out_n])
+        }
+        // Always clean up temporary binary inside branch_ws into a separate buffer so diagnostics stay intact.
         var rm_args: [2]str
         rm_args[0] = "-f"
         rm_args[1] = ".prbot_sandbox_bin"
+        var rm_buf: [512]u8
         var rm_n = 0usize
-        let _ = engine.WsRun(cells_bin, branch_ws, ws_opts, "/bin/rm", rm_args[0..2], g_proof_out[0..4096], &mut rm_n)
+        let _ = engine.WsRun(cells_bin, branch_ws, ws_opts, "/bin/rm", rm_args[0..2], rm_buf[0..512], &mut rm_n)
         if rrc != 0 {
-            *diag_len = b_copy(diag_out, g_proof_out[0..out_n])
             return false
         }
         return true
