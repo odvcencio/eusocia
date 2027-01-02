@@ -95,7 +95,7 @@ version = "0.12.0"
 source = "root"
 commit = ""
 manifest_sha256 = "be1aacef762e2808c5792e0aebadc312a03c850db59ca74e01e201924b7d4b16"
-tree_sha256 = "2e9c3134fc2cea4dc7a08cb928b686574b4d316b8be6950a73a768e4d81d9a44"
+tree_sha256 = "bbcc1d30871ab14050d909dbe3d2d1064796bc3738b2cc50e72a6a58c21c6ff6"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
