@@ -850,8 +850,13 @@ func race_build_unified_diff(
 
     var bdir_b: [640]u8
     var up_b: [704]u8
+    var vms_b: [704]u8
     let bdir = join_p(state_dir, branch_ws.as_bytes(), bdir_b[0..640])
     let upper_dir = join_p(bdir, b"upper", up_b[0..704])
+    let vmstage_dir = join_p(bdir, b"vmstage", vms_b[0..704])
+    var dir_rl: [16]u8
+    let upper_ok = fs.readlink(upper_dir, dir_rl[0..16]).err != 0
+    let vmstage_ok = fs.readlink(vmstage_dir, dir_rl[0..16]).err != 0
 
     var lpos = 0usize
     let rlen = *raw_n
@@ -878,7 +883,17 @@ func race_build_unified_diff(
             if old_n < 0 { continue }
         }
         if kind == 77u8 || kind == 65u8 {
-            new_n = udiff_read_reg_text(upper_dir, rel, g_udiff_new[0..g_udiff_new.len], &mut new_bin, &mut new_large)
+            new_n = -1
+            if upper_ok {
+                if udiff_has_symlink_component(upper_dir, rel) { continue }
+                new_n = udiff_read_reg_text(upper_dir, rel, g_udiff_new[0..g_udiff_new.len], &mut new_bin, &mut new_large)
+            }
+            // Tier-2 KVM (`virtio-9p`) stages modified workspace files in `<ws>/vmstage/<rel>`
+            // rather than `<ws>/upper/<rel>`; fall back with identical symlink & size safety checks.
+            if new_n < 0 && vmstage_ok {
+                if udiff_has_symlink_component(vmstage_dir, rel) { continue }
+                new_n = udiff_read_reg_text(vmstage_dir, rel, g_udiff_new[0..g_udiff_new.len], &mut new_bin, &mut new_large)
+            }
             if new_n < 0 { continue }
         }
         if old_bin || new_bin {
