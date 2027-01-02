@@ -2689,14 +2689,23 @@ func cmd_cluster_up(start_i: usize, argc: usize) -> i32 uses /net:rw, /fs:rw, /p
     return cluster.ServeHTTP(cdir, listen)
 }
 
-func cmd_cluster_down(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_cluster_down(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var dir = "."
+    var token = ""
+    var no_mtls = false
     var flags = true
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" { flags = false }
-        else if flags && arg == "--dir" {
+        else if flags && arg == "--no-mtls" { no_mtls = true }
+        else if flags && arg == "--token" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia cluster down: missing --token value"); return 2 }
+            token = os.argv(i)
+        } else if flags && str.starts_with(arg, "--token=") {
+            token = str.slice(arg, 8, arg.len)
+        } else if flags && arg == "--dir" {
             i = i + 1
             if i >= argc { eprintln("eusocia cluster down: missing --dir value"); return 2 }
             dir = os.argv(i)
@@ -2708,37 +2717,75 @@ func cmd_cluster_down(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exe
         }
         i = i + 1
     }
+    var cdbuf: [512]u8
+    let cdir = default_cluster_dir(dir, cdbuf[0..512])
     var pid_path_b: [600]u8
     let pid_path = join_sub(dir, b".k8d/server.pid", pid_path_b[0..600])
     var ep_path_b: [600]u8
     let ep_path = join_sub(dir, b".k8d/endpoint", ep_path_b[0..600])
+    var vp_sock_b: [600]u8
+    let vp_sock = join_sub(dir, b".k8d/vm-pool.sock", vp_sock_b[0..600])
+    var eg_sock_b: [600]u8
+    let eg_sock = join_sub(dir, b".k8d/egress.sock", eg_sock_b[0..600])
     let pid = read_pid_file(dir)
     if pid <= 0 {
+        let _ = cluster.VmPoolStop(vp_sock)
+        let _ = stdfs.RemoveIfExists(vp_sock)
+        let _ = stdfs.RemoveIfExists(eg_sock)
         let _ = stdfs.RemoveIfExists(pid_path)
         let _ = stdfs.RemoveIfExists(ep_path)
+        let _ = cluster.UnmountClusterOverlays(cdir)
         println("eusocia cluster down: no running server found in {}", dir)
         return 0
     }
+    var graceful = false
     if pid_is_alive(pid) {
-        let _ = proc.kill(pid, 15i32)
-        var stopped = false
-        for _ in 0usize..40 {
-            if !pid_is_alive(pid) {
-                stopped = true
-                break
+        var ep_b: [256]u8
+        var tok_b: [256]u8
+        var r_addr = ""
+        var r_tok = ""
+        if resolve_cluster_conn(dir, "auto", token, ep_b[0..256], tok_b[0..256], &mut r_addr, &mut r_tok) && r_addr.len > 0 {
+            if !no_mtls {
+                let _ = cluster.SetClientMtlsDir(dir)
             }
-            clock.sleep_ms(50u32)
+            var st = 0i32
+            let _ = cluster.HttpCallWithHeadersTimeout(r_addr, b"POST", b"/api/v1/shutdown", r_tok.as_bytes(), b"application/json", b"", b"{}", g_out[0..4096], &mut st, 3000u32)
+            if st == 200 {
+                for _ in 0usize..40 {
+                    if !pid_is_alive(pid) {
+                        graceful = true
+                        break
+                    }
+                    clock.sleep_ms(50u32)
+                }
+            }
         }
-        if !stopped {
-            let _ = proc.kill(pid, 9i32)
-            for _ in 0usize..10 {
-                if !pid_is_alive(pid) { break }
+        if !graceful && pid_is_alive(pid) {
+            let _ = proc.kill(pid, 15i32)
+            var stopped = false
+            for _ in 0usize..40 {
+                if !pid_is_alive(pid) {
+                    stopped = true
+                    break
+                }
                 clock.sleep_ms(50u32)
+            }
+            if !stopped {
+                let _ = proc.kill(pid, 9i32)
+                for _ in 0usize..10 {
+                    if !pid_is_alive(pid) { break }
+                    clock.sleep_ms(50u32)
+                }
             }
         }
     }
+    // Always stop warm-VM pool, unmount cluster overlays, and remove socket/PID files.
+    let _ = cluster.VmPoolStop(vp_sock)
+    let _ = stdfs.RemoveIfExists(vp_sock)
+    let _ = stdfs.RemoveIfExists(eg_sock)
     let _ = stdfs.RemoveIfExists(pid_path)
     let _ = stdfs.RemoveIfExists(ep_path)
+    let _ = cluster.UnmountClusterOverlays(cdir)
     println("stopped k8d server (pid={})", pid)
     return 0
 }

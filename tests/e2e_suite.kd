@@ -700,6 +700,28 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         kill_bg(ui_pid)
         return fail("X-Shimu-Nav partial /cluster", g_http[0..hn])
     }
+    // HIGH #1 regression: cross-origin browser CSRF on default POST /mcp (no --token) rejected with 403/415.
+    let evil_mcp = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"drain\",\"arguments\":{}}}"
+    hn = cluster.HttpCallWithHeaders(ui_addr, b"POST", b"/mcp", b"", b"text/plain", b"Origin: http://evil.example\r\n", evil_mcp, g_http[0..g_http.len], &mut hst)
+    if hst != 403 || !b_has(g_http[0..hn], b"origin_mismatch") {
+        kill_bg(ui_pid)
+        return fail("POST /mcp cross-origin CSRF must return 403 origin_mismatch", g_http[0..hn])
+    }
+    var same_orig_b: [96]u8
+    var sop = b_copy(same_orig_b[0..96], b"Origin: http://")
+    sop = sop + b_copy(same_orig_b[sop..96], ui_addr.as_bytes())
+    sop = sop + b_copy(same_orig_b[sop..96], b"\r\n")
+    hn = cluster.HttpCallWithHeaders(ui_addr, b"POST", b"/mcp", b"", b"text/plain", same_orig_b[0..sop], evil_mcp, g_http[0..g_http.len], &mut hst)
+    if hst != 415 || !b_has(g_http[0..hn], b"unsupported_content_type") {
+        kill_bg(ui_pid)
+        return fail("POST /mcp with Origin + text/plain must return 415", g_http[0..hn])
+    }
+    // Verify drain was NOT triggered by the rejected CSRF request.
+    hn = cluster.HttpCall(ui_addr, b"GET", b"/events", b"", b"", b"", g_http[0..g_http.len], &mut hst)
+    if hst != 200 || !b_has(g_http[0..hn], b"\"draining\":false") {
+        kill_bg(ui_pid)
+        return fail("POST /mcp CSRF mutated draining state!", g_http[0..hn])
+    }
     // WebMCP JSON-RPC: inspect_cluster, get_cluster_events & -32009 revision conflict
     hn = cluster.HttpCall(ui_addr, b"POST", b"/mcp", b"", b"application/json", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_cluster\",\"arguments\":{}}}", g_http[0..g_http.len], &mut hst)
     if hst != 200 || !b_has(g_http[0..hn], b"\"tables\":16") || !b_has(g_http[0..hn], b"\"secrets\":1") || !b_has(g_http[0..hn], b"\"cert_revocations\":0") {
@@ -3122,6 +3144,49 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         return fail("untrusted external tape leaked /etc/passwd!", g_out[0..out_n])
     }
 
+    // MEDIUM #5 regression: unsigned external tape with egress_tape_ref="/dev/zero" must NOT hang or probe host files.
+    var dz_tape_b: [560]u8
+    let dz_tape = join_p(v13_dir, b"devzero_egress.eus.tape", dz_tape_b[0..560])
+    let dz_canon = b"{\"schema\":\"eusocia.tape/v1\",\"run_id\":\"run-dz\",\"pipeline\":\"p\",\"source_path\":\"\",\"plan_hash\":\"\",\"target\":\"local-shell\",\"status\":\"ok\",\"work_dir\":\"/tmp\",\"tree_digest\":\"\",\"post_tree_digest\":\"\",\"egress_tape_ref\":\"/dev/zero\",\"egress_tape_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"factotum_digest\":\"\",\"total_cost_micros\":0,\"steps\":[{\"id\":\"s1\",\"kind\":\"exec\",\"argv\":[\"/bin/echo\",\"dz_ok\"],\"command\":\"\",\"exit_code\":0,\"status\":\"ok\",\"cost_micros\":0,\"stdout\":\"dz_ok\\n\",\"stdout_sha256\":\"57d24b3308045232b007290980d3f7518e001b141a82e0a81c446c88a71b7532\",\"stderr\":\"\",\"stderr_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}]}"
+    crypto.Sha256Oneshot(dz_canon, &mut evil_dig)
+    for hi in 0usize..32 {
+        evil_hex[hi * 2] = hch[(evil_dig.bytes[hi] >> 4) as usize]
+        evil_hex[hi * 2 + 1] = hch[(evil_dig.bytes[hi] & 15u8) as usize]
+    }
+    var dz_doc: [1200]u8
+    var dzp = b_copy(dz_doc[0..1200], dz_canon[0..dz_canon.len - 1])
+    dzp = dzp + b_copy(dz_doc[dzp..1200], b",\"payload_sha256\":\"")
+    dzp = dzp + b_copy(dz_doc[dzp..1200], evil_hex[0..64])
+    dzp = dzp + b_copy(dz_doc[dzp..1200], b"\"}")
+    let _ = fs.write_file(dz_tape, dz_doc[0..dzp])
+    let t_dz0 = clock.mono_ns()
+    var rep_dz: [5]str
+    rep_dz[0] = "replay"; rep_dz[1] = dz_tape; rep_dz[2] = "--dir"; rep_dz[3] = evil_dir; rep_dz[4] = "--json"
+    let _ = run_cmd(b, rep_dz[0..5], &mut out_n)
+    if (clock.mono_ns() - t_dz0) / 1000000u64 > 5000u64 {
+        return fail("replay hung on untrusted egress_tape_ref=/dev/zero!", g_out[0..out_n])
+    }
+
+    // MEDIUM #4 regression: deterministic step outputting >4096 bytes (5500 B) replays with exact digest match.
+    var big_eus_b: [560]u8; var big_tape_b: [560]u8
+    let big_eus = join_p(v13_dir, b"big_out.eus", big_eus_b[0..560])
+    let big_tape = join_p(v13_dir, b"big_out.eus.tape", big_tape_b[0..560])
+    let _ = fs.write_file(big_eus, b"pipeline \"big_out\" {\n  exec \"emit_5k\" {\n    argv = [\"/usr/bin/awk\", \"BEGIN{for(i=0;i<500;i++) printf \\\"0123456789\\\\n\\\"}\"]\n  }\n}\n")
+    var big_run: [14]str
+    big_run[0] = "run"; big_run[1] = "--ws-ephemeral"; big_run[2] = "--tier=1"
+    big_run[3] = "--dir"; big_run[4] = rep_base
+    big_run[5] = "--runs-dir"; big_run[6] = rep_runs
+    big_run[7] = "--history-dir"; big_run[8] = rep_hist
+    big_run[9] = "--record-tape"; big_run[10] = big_tape
+    big_run[11] = "--format=json"; big_run[12] = big_eus
+    if !must_ok("run >4096B stdout --record-tape", b, big_run[0..13], &mut out_n) { return 1 }
+    var big_rep: [5]str
+    big_rep[0] = "replay"; big_rep[1] = big_tape; big_rep[2] = "--base"; big_rep[3] = rep_base; big_rep[4] = "--json"
+    if !must_ok("replay >4096B deterministic stdout", b, big_rep[0..5], &mut out_n) { return 1 }
+    if !b_has(g_out[0..out_n], b"\"matched\":true") {
+        return fail("replay >4096B stdout falsely diverged!", g_out[0..out_n])
+    }
+
     // Mid-run time-travel fork from step `consume` with --override-cmd proving prefix state `out.txt` reconstructed.
     var fork_cmd: [10]str
     fork_cmd[0] = "EUSOCIA_PROVENANCE_KEY=e2e-tape-hmac"
@@ -3475,8 +3540,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                 return fail("prbot race should fail closed on non-socket --egress-sock", g_out[0..out_n])
             }
 
-            // Speculative loser cancellation: `slow=FIX_SLOW` (sleeps 8s) is immediately canceled when `good=FIX_GOOD` wins.
-            var spec_race: [18]str
+            // Speculative loser cancellation + MEDIUM #3 regression: `slow=FIX_SLOW` (sleeps 8s)
+            // is immediately canceled (full subtree) and ZERO workspaces leak in `--state-dir`.
+            var spec_state_b: [560]u8
+            let spec_state = join_p(v13_dir, b"spec-state", spec_state_b[0..560])
+            let _ = fs.mkdir_all(spec_state)
+            var spec_race: [20]str
             spec_race[0] = "race"; spec_race[1] = "--agent"; spec_race[2] = "inu"
             spec_race[3] = "--agent-bin"; spec_race[4] = inu_bin
             spec_race[5] = "--agent-harness"; spec_race[6] = inu_har
@@ -3485,12 +3554,19 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             spec_race[11] = "--candidate"; spec_race[12] = "good=FIX_GOOD"
             spec_race[13] = "--pkg"; spec_race[14] = "math.kd"
             spec_race[15] = "--budget"; spec_race[16] = "$0.05"
-            spec_race[17] = "--format=json"
+            spec_race[17] = "--state-dir"; spec_race[18] = spec_state
+            spec_race[19] = "--format=json"
             let t_spec0 = clock.mono_ns()
-            if !must_ok("prbot race --agent inu speculative cancel", prbot, spec_race[0..18], &mut out_n) { return 1 }
+            if !must_ok("prbot race --agent inu speculative cancel", prbot, spec_race[0..20], &mut out_n) { return 1 }
             let spec_ms = (clock.mono_ns() - t_spec0) / 1000000u64
             if !b_has(g_out[0..out_n], b"\"winner\":\"good\"") || !b_has(g_out[0..out_n], b"\"skipped_race_lost\"") || spec_ms > 6000u64 {
                 return fail("speculative race did not cancel slow loser promptly", g_out[0..out_n])
+            }
+            var spec_ls: [4]str
+            spec_ls[0] = "ws"; spec_ls[1] = "list"; spec_ls[2] = "--state-dir"; spec_ls[3] = spec_state
+            if !must_ok("ws list after speculative cancel must be empty", b, spec_ls[0..4], &mut out_n) { return 1 }
+            if out_n > 0 {
+                return fail("speculative cancel leaked loser workspace in --state-dir!", g_out[0..out_n])
             }
 
             // Live Tier-2 warm KVM test for BOTH `prbot race --agent inu --tier=2 --warm` AND `eusocia replay --tier=2 --warm` (KVM hosts only).
@@ -3540,6 +3616,32 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                     let _ = run_cmd(cells_b, vp_dn[0..4], &mut out_n)
                     if tr_rc != 0 || !b_has(g_out2[0..tr_out_n], b"\"tier\":2") || !b_has(g_out2[0..tr_out_n], b"\"matched\":true") {
                         return fail("eusocia replay --tier=2 --warm failed", g_out2[0..tr_out_n])
+                    }
+
+                    // MEDIUM #2 regression: `eusocia cluster up -d --vm-pool` -> `eusocia cluster down` cleanly stops vm-pool.
+                    if k8d.len > 0 {
+                        var cd_dir_b: [560]u8; var cd_addr_b: [64]u8; var cd_sock_b: [600]u8
+                        let cd_dir = join_p(v13_dir, b"vmp-cluster-down", cd_dir_b[0..560])
+                        let cd_addr = next_addr(cd_addr_b[0..64])
+                        let _ = fs.mkdir_all(cd_dir)
+                        var cd_up: [10]str
+                        cd_up[0] = "cluster"; cd_up[1] = "up"; cd_up[2] = "--detach"; cd_up[3] = "--vm-pool"
+                        cd_up[4] = "--no-mtls"; cd_up[5] = "--no-auth"
+                        cd_up[6] = "--dir"; cd_up[7] = cd_dir
+                        cd_up[8] = "--listen"; cd_up[9] = cd_addr
+                        if !must_ok("cluster up -d --vm-pool", b, cd_up[0..10], &mut out_n) { return 1 }
+                        let cd_sock = join_p(cd_dir, b".k8d/vm-pool.sock", cd_sock_b[0..600])
+                        var cd_dn: [4]str
+                        cd_dn[0] = "cluster"; cd_dn[1] = "down"; cd_dn[2] = "--dir"; cd_dn[3] = cd_dir
+                        if !must_ok("cluster down stops vm-pool cleanly", b, cd_dn[0..4], &mut out_n) { return 1 }
+                        if fs.exists(cd_sock) {
+                            return fail("eusocia cluster down left .k8d/vm-pool.sock behind!", b"")
+                        }
+                        var vps: [4]str
+                        vps[0] = "vm-pool"; vps[1] = "status"; vps[2] = "--sock"; vps[3] = cd_sock
+                        if run_cmd(cells_b, vps[0..4], &mut out_n) == 0 {
+                            return fail("eusocia cluster down orphaned cells-vm-zygote!", g_out[0..out_n])
+                        }
                     }
                 }
             }

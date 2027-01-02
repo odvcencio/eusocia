@@ -63,6 +63,13 @@ var g_race_inu_out_len: [8]usize
 var g_race_inu_env_state: [600]u8
 var g_race_inu_tier_flag: [32]u8
 var g_race_read_chunk: [4096]u8
+var g_race_pre_ws: [64][128]u8
+var g_race_pre_ws_lens: [64]usize
+var g_race_pre_ws_cnt: usize = 0
+var g_race_proc_lbuf: [65536]u8
+var g_race_proc_pids: [2048]i32
+var g_race_proc_ppids: [2048]i32
+var g_race_stat_buf: [512]u8
 
 func race_usage() uses /io/stderr:wo {
     eprintln("usage: prbot race --base <dir> --candidate <name>=<overlay-dir|prompt> [--candidate ...] [options]")
@@ -171,6 +178,175 @@ func stage_overlay_dir(src_dir: str, dst_dir: str, depth: u32) -> bool uses /fs:
     return true
 }
 
+func race_parse_pid_digits(s: []u8) -> i32 {
+    if s.len == 0 || s.len > 10 { return -1 }
+    var acc = 0i64
+    for i in 0usize..s.len {
+        if s[i] < 48u8 || s[i] > 57u8 { return -1 }
+        acc = acc * 10i64 + ((s[i] - 48u8) as i64)
+    }
+    return acc as i32
+}
+
+func race_read_ppid(pid: i32) -> i32 uses /fs:ro {
+    var pbuf: [64]u8
+    var nb: [16]u8
+    let ps = text.FormatI64(pid as i64, nb[0..16]) ?? b""
+    if ps.len == 0 { return -1 }
+    var p = b_copy(pbuf[0..64], b"/proc/")
+    p = p + b_copy(pbuf[p..64], ps)
+    p = p + b_copy(pbuf[p..64], b"/stat")
+    let fd = fs.open_ro(str.from_bytes(pbuf[0..p])) ?? -1i32
+    if fd < 0 { return -1 }
+    let got = fs.pread(fd, 0u64, g_race_stat_buf[0..512]) ?? 0usize
+    fs.close(fd)
+    if got < 6 { return -1 }
+    // Find last ')' in /proc/<pid>/stat; fields after it are: ' ' <state> ' ' <ppid> ' '
+    var rp = got
+    while rp > 0 {
+        rp = rp - 1
+        if g_race_stat_buf[rp] == 41u8 { break }
+    }
+    if g_race_stat_buf[rp] != 41u8 || rp + 4 >= got { return -1 }
+    var pos = rp + 1
+    while pos < got && g_race_stat_buf[pos] == 32u8 { pos = pos + 1 }
+    if pos < got { pos = pos + 1 } // state char
+    while pos < got && g_race_stat_buf[pos] == 32u8 { pos = pos + 1 }
+    let start = pos
+    while pos < got && g_race_stat_buf[pos] >= 48u8 && g_race_stat_buf[pos] <= 57u8 { pos = pos + 1 }
+    if pos <= start { return -1 }
+    return race_parse_pid_digits(g_race_stat_buf[start..pos])
+}
+
+// race_collect_descendants scans /proc to gather root_pid and all descendant PIDs
+// (breadth-first, parents before children) before signaling so reparenting cannot
+// hide grandchildren (e.g. inu -> cells -> cells-shim -> sh -> sleep).
+func race_collect_descendants(root_pid: i32, mut out: []mut i32) -> usize uses /fs:ro {
+    if root_pid <= 1 || out.len == 0 { return 0 }
+    let n = fs.list("/proc", g_race_proc_lbuf[0..65536]) ?? 0usize
+    var pcnt = 0usize
+    var off = 0usize
+    while off + 19 <= n && pcnt < 2048 {
+        let reclen = (g_race_proc_lbuf[off + 16] as usize) | ((g_race_proc_lbuf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > n { break }
+        var end = off + 19
+        while end < off + reclen && g_race_proc_lbuf[end] != 0u8 { end = end + 1 }
+        let nm = g_race_proc_lbuf[off + 19..end]
+        off = off + reclen
+        let pid_i = race_parse_pid_digits(nm)
+        if pid_i > 1 {
+            let ppid_i = race_read_ppid(pid_i)
+            if ppid_i > 0 {
+                g_race_proc_pids[pcnt] = pid_i
+                g_race_proc_ppids[pcnt] = ppid_i
+                pcnt = pcnt + 1
+            }
+        }
+    }
+    out[0] = root_pid
+    var dcnt = 1usize
+    var q = 0usize
+    while q < dcnt {
+        let parent = out[q]
+        q = q + 1
+        for k in 0usize..pcnt {
+            if g_race_proc_ppids[k] == parent {
+                let child = g_race_proc_pids[k]
+                var seen = false
+                for m in 0usize..dcnt {
+                    if out[m] == child { seen = true; break }
+                }
+                if !seen && dcnt < out.len {
+                    out[dcnt] = child
+                    dcnt = dcnt + 1
+                }
+            }
+        }
+    }
+    return dcnt
+}
+
+// race_terminate_subtree cleanly terminates root_pid AND its entire descendant tree
+// (SIGTERM leaves-first -> wait -> SIGKILL leaves-first + fresh sweep + reap).
+func race_terminate_subtree(root_pid: i32) uses /fs:ro, /proc:exec, /clock:ro {
+    if root_pid <= 1 { return }
+    var desc: [64]i32
+    let dcnt = race_collect_descendants(root_pid, desc[0..64])
+    // Send SIGTERM bottom-up (grandchildren -> children -> root).
+    var k = dcnt
+    while k > 0 {
+        k = k - 1
+        let _ = proc.kill(desc[k], 15)
+    }
+    var lcode = 137i32
+    var reaped = false
+    for _ in 0usize..15 {
+        let lwr = proc.wait_nb(root_pid, &mut lcode)
+        if lwr.err != 0 || lwr.val { reaped = true; break }
+        clock.sleep_ms(10u32)
+    }
+    // Re-scan in case root spawned another child before dying, then SIGKILL all saved & newly found.
+    var desc2: [64]i32
+    let dcnt2 = race_collect_descendants(root_pid, desc2[0..64])
+    k = dcnt2
+    while k > 0 {
+        k = k - 1
+        let _ = proc.kill(desc2[k], 9)
+    }
+    k = dcnt
+    while k > 0 {
+        k = k - 1
+        let _ = proc.kill(desc[k], 9)
+    }
+    if !reaped {
+        for _ in 0usize..30 {
+            let lwr = proc.wait_nb(root_pid, &mut lcode)
+            if lwr.err != 0 || lwr.val { break }
+            clock.sleep_ms(10u32)
+        }
+    }
+    clock.sleep_ms(30u32)
+}
+
+func race_snapshot_existing_ws(cells_bin: str, state_dir: str) uses /proc:exec {
+    g_race_pre_ws_cnt = 0
+    var lbuf: [16384]u8
+    var ln = 0usize
+    if engine.WsList(cells_bin, state_dir, lbuf[0..16384], &mut ln) != 0 || ln == 0 {
+        return
+    }
+    var pos = 0usize
+    while pos < ln && g_race_pre_ws_cnt < 64 {
+        let s = pos
+        while pos < ln && lbuf[pos] != 10u8 { pos = pos + 1 }
+        let e = pos
+        if pos < ln { pos = pos + 1 }
+        var we = s
+        while we < e && lbuf[we] != 32u8 && lbuf[we] != 9u8 && lbuf[we] != 13u8 { we = we + 1 }
+        if we > s {
+            let wnm = str.from_bytes(lbuf[s..we])
+            if engine.ValidWsName(wnm) {
+                g_race_pre_ws_lens[g_race_pre_ws_cnt] = b_copy(g_race_pre_ws[g_race_pre_ws_cnt][0..128], lbuf[s..we])
+                g_race_pre_ws_cnt = g_race_pre_ws_cnt + 1
+            }
+        }
+    }
+}
+
+func race_was_preexisting_ws(name: str) -> bool {
+    let nb = name.as_bytes()
+    for i in 0usize..g_race_pre_ws_cnt {
+        if g_race_pre_ws_lens[i] == nb.len {
+            var eq = true
+            for j in 0usize..nb.len {
+                if g_race_pre_ws[i][j] != nb[j] { eq = false; break }
+            }
+            if eq { return true }
+        }
+    }
+    return false
+}
+
 func race_cleanup(cells_bin: str, state_dir: str, root_ws: str, root_created: bool, cand_cnt: usize, keep_idx: i32, owned_state: bool) uses /fs:rw, /proc:exec {
     var out_n = 0usize
     var keep_ws = ""
@@ -188,26 +364,24 @@ func race_cleanup(cells_bin: str, state_dir: str, root_ws: str, root_created: bo
     if root_created {
         let _ = engine.WsRm(cells_bin, state_dir, root_ws, g_race_cmd_out[0..4096], &mut out_n)
     }
-    // If we own state_dir and kept a winner workspace, sweep any other workspaces
-    // (e.g. from speculatively canceled inu children that hadn't printed JSON yet).
-    if owned_state && keep_idx >= 0 {
-        var lbuf: [16384]u8
-        var ln = 0usize
-        if engine.WsList(cells_bin, state_dir, lbuf[0..16384], &mut ln) == 0 && ln > 0 {
-            var pos = 0usize
-            while pos < ln {
-                let s = pos
-                while pos < ln && lbuf[pos] != 10u8 { pos = pos + 1 }
-                var e = pos
-                if pos < ln { pos = pos + 1 }
-                // First whitespace-delimited column is workspace name.
-                var we = s
-                while we < e && lbuf[we] != 32u8 && lbuf[we] != 9u8 && lbuf[we] != 13u8 { we = we + 1 }
-                if we > s {
-                    let wnm = str.from_bytes(lbuf[s..we])
-                    if engine.ValidWsName(wnm) && wnm != keep_ws {
-                        let _ = engine.WsRm(cells_bin, state_dir, wnm, g_race_cmd_out[0..4096], &mut out_n)
-                    }
+    // Always sweep every non-kept workspace created during this race (including canceled
+    // `inu` losers that hadn't printed JSON yet) via `cells ws rm` BEFORE `RemoveAll`,
+    // because overlayfs `work/work` has mode 0000 and fails raw unlink with EACCES.
+    var lbuf: [16384]u8
+    var ln = 0usize
+    if engine.WsList(cells_bin, state_dir, lbuf[0..16384], &mut ln) == 0 && ln > 0 {
+        var pos = 0usize
+        while pos < ln {
+            let s = pos
+            while pos < ln && lbuf[pos] != 10u8 { pos = pos + 1 }
+            let e = pos
+            if pos < ln { pos = pos + 1 }
+            var we = s
+            while we < e && lbuf[we] != 32u8 && lbuf[we] != 9u8 && lbuf[we] != 13u8 { we = we + 1 }
+            if we > s {
+                let wnm = str.from_bytes(lbuf[s..we])
+                if engine.ValidWsName(wnm) && wnm != keep_ws && (owned_state || !race_was_preexisting_ws(wnm)) {
+                    let _ = engine.WsRm(cells_bin, state_dir, wnm, g_race_cmd_out[0..4096], &mut out_n)
                 }
             }
         }
@@ -712,6 +886,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     var root_created = false
     var root_ws = ""
 
+    // Snapshot any pre-existing workspaces when caller passed an external --state-dir
+    // so race_cleanup sweeps ONLY workspaces created by this race.
+    g_race_pre_ws_cnt = 0
+    if !owned_state {
+        race_snapshot_existing_ws(cells_bin, state_dir)
+    }
+
     if agent_mode == "inu" {
         // Pre-admit candidates within the exact micro-USD budget ceiling (EUS5101).
         var admitted: [8]bool
@@ -811,14 +992,8 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             if clock.mono_ns() > deadline_ns {
                 for ci in 0usize..cand_cnt {
                     if active_pids[ci] > 0 {
-                        let _ = proc.kill(active_pids[ci], 9)
                         if active_pipes[ci] >= 0 { fs.close(active_pipes[ci]); active_pipes[ci] = -1 }
-                        var kcode = 124i32
-                        for _ in 0usize..20 {
-                            let wr = proc.wait_nb(active_pids[ci], &mut kcode)
-                            if wr.err != 0 || wr.val { break }
-                            clock.sleep_ms(10u32)
-                        }
+                        race_terminate_subtree(active_pids[ci])
                         active_pids[ci] = 0
                         active_left = active_left - 1
                         race_set_status(&mut g_race_cands[ci], b"agent_timeout")
@@ -874,26 +1049,11 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 }
                 if race_verify_branch(cells_bin, state_dir, &ws_opts, ci, pkg_arg, verify_arg, test_arg) {
                     winner_idx = ci as i32
-                    // Immediately cancel any still-running losing `inu` sessions (SIGTERM -> SIGKILL) and reap them.
+                    // Immediately cancel any still-running losing `inu` sessions (full process subtree) and reap them.
                     for oi in 0usize..cand_cnt {
                         if active_pids[oi] > 0 {
-                            let _ = proc.kill(active_pids[oi], 15)
                             if active_pipes[oi] >= 0 { fs.close(active_pipes[oi]); active_pipes[oi] = -1 }
-                            var lcode = 137i32
-                            var reaped = false
-                            for _ in 0usize..10 {
-                                let lwr = proc.wait_nb(active_pids[oi], &mut lcode)
-                                if lwr.err != 0 || lwr.val { reaped = true; break }
-                                clock.sleep_ms(10u32)
-                            }
-                            if !reaped {
-                                let _ = proc.kill(active_pids[oi], 9)
-                                for _ in 0usize..30 {
-                                    let lwr = proc.wait_nb(active_pids[oi], &mut lcode)
-                                    if lwr.err != 0 || lwr.val { break }
-                                    clock.sleep_ms(10u32)
-                                }
-                            }
+                            race_terminate_subtree(active_pids[oi])
                             active_pids[oi] = 0
                             active_left = active_left - 1
                             race_set_status(&mut g_race_cands[oi], b"skipped_race_lost")

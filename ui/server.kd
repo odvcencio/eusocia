@@ -622,6 +622,21 @@ func ui_load_cluster(runs_dir: str) uses /fs:rw {
     let _ = cluster.LoadOrInit(str.from_bytes(cdir_b[0..cp]), &mut g_ui_cluster)
 }
 
+func ui_content_type_is_json(ct: []u8) -> bool {
+    let want = b"application/json"
+    if ct.len < want.len { return false }
+    for i in 0usize..want.len {
+        var c = ct[i]
+        if c >= 65u8 && c <= 90u8 { c = c + 32u8 }
+        if c != want[i] { return false }
+    }
+    if ct.len > want.len {
+        let nx = ct[want.len]
+        if nx != 59u8 && nx != 32u8 && nx != 9u8 { return false }
+    }
+    return true
+}
+
 func ui_origin_matches_host(origin: []u8, host: []u8) -> bool {
     if origin.len == 0 { return true }
     if host.len == 0 { return false }
@@ -1022,6 +1037,22 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
             let mn = write_manifest(resp_buf[0..resp_buf.len], "/mcp")
             let _ = http.WriteJSON(conn, 200, resp_buf[0..mn])
         } else if ps == "/mcp" && req.method == http.Method.Post {
+            // Defend POST /mcp against cross-origin browser CSRF (including CORS simple requests).
+            let mcp_origin = http.RequestHeader(req.raw, req.raw.len, b"Origin") ?? b""
+            let mcp_host = http.RequestHeader(req.raw, req.raw.len, b"Host") ?? b""
+            if mcp_origin.len > 0 {
+                if !ui_origin_matches_host(mcp_origin, mcp_host) {
+                    let _ = http.WriteJSON(conn, 403, b"{\"error\":\"origin_mismatch\"}")
+                    net.close(conn)
+                    continue
+                }
+                let mcp_ct = http.RequestHeader(req.raw, req.raw.len, b"Content-Type") ?? b""
+                if !ui_content_type_is_json(mcp_ct) {
+                    let _ = http.WriteJSON(conn, 415, b"{\"error\":\"unsupported_content_type\"}")
+                    net.close(conn)
+                    continue
+                }
+            }
             if g_ui_auth_token_len > 0 {
                 let auth = http.RequestHeader(req.raw, req.raw.len, b"Authorization") ?? b""
                 if auth.len < 8 || !bytes_eq(auth[0..7], b"Bearer ") || !crypto.ConstantTimeEq(auth[7..auth.len], g_ui_auth_token[0..g_ui_auth_token_len]) {

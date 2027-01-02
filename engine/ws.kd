@@ -570,18 +570,18 @@ func exec_single_node_in_ws(
     if !check_budget(p, n, st, step_cost) {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"EUS5101: budget ceiling exceeded")
-        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, g_cmd_out[0..safe_out_len], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
         return 1
     }
     if exit_code == 0 {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
-        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"ok", step_cost, st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"ok", step_cost, g_cmd_out[0..safe_out_len], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
         return 0
     }
     st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
     let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"")
-    TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
+    TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, g_cmd_out[0..safe_out_len], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
     return 1
 }
 

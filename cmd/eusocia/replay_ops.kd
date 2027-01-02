@@ -181,6 +181,26 @@ func rep_exec_tape_step(
     return 0
 }
 
+func rep_is_safe_reg_file(path: str) -> bool uses /fs:ro {
+    if path.len == 0 || path.len > 512 { return false }
+    let pb = path.as_bytes()
+    for i in 0usize..pb.len {
+        if pb[i] < 32u8 || pb[i] == 127u8 { return false }
+    }
+    var i = 0usize
+    while i < pb.len {
+        while i < pb.len && pb[i] == 47u8 { i = i + 1 }
+        let s = i
+        while i < pb.len && pb[i] != 47u8 { i = i + 1 }
+        if i - s == 2 && pb[s] == 46u8 && pb[s + 1] == 46u8 { return false }
+    }
+    var rl: [32]u8
+    if fs.readlink(path, rl[0..32]).err == 0 { return false }
+    let md = fs.mode(path)
+    if md.err != 0 { return false }
+    return (md.val & 61440usize) == 32768usize // S_IFREG
+}
+
 func rep_is_safe_base_dir(path: str) -> bool uses /fs:ro {
     if path.len == 0 || path == "/" || path.len > 512 { return false }
     let pb = path.as_bytes()
@@ -302,16 +322,21 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
         return 1
     }
 
-    // Verify referenced egress tape digest if present on disk.
-    if g_rep_tape_a.EgressTapeRefLen > 0 && g_rep_tape_a.EgressTapeSha256Len == 64 {
+    let is_ext_tape = str.ends_with(target_arg, ".json") || str.ends_with(target_arg, ".tape") || str.index_of(target_arg, "/") >= 0 || fs.exists(target_arg)
+
+    // Verify referenced egress tape digest ONLY for local runs or HMAC-authenticated tapes,
+    // strictly rejecting symlinks, '..' traversal, and non-regular files (e.g. /dev/zero).
+    if (!is_ext_tape || verify_key.len > 0) && g_rep_tape_a.EgressTapeRefLen > 0 && g_rep_tape_a.EgressTapeSha256Len == 64 {
         let eref = str.from_bytes(g_rep_tape_a.EgressTapeRef[0..g_rep_tape_a.EgressTapeRefLen])
-        if fs.exists(eref) {
-            var cur_eh: [64]u8
-            let ehn = history.FileSha256Hex(eref, cur_eh[0..64])
-            if ehn != 64 || !history.ConstTimeHexEq(cur_eh[0..64], g_rep_tape_a.EgressTapeSha256[0..64]) {
-                eprintln("eusocia replay: referenced egress tape {} digest mismatch", eref)
-                return 1
-            }
+        if !rep_is_safe_reg_file(eref) {
+            eprintln("eusocia replay: unsafe or non-regular egress_tape_ref: {}", eref)
+            return 1
+        }
+        var cur_eh: [64]u8
+        let ehn = history.FileSha256Hex(eref, cur_eh[0..64])
+        if ehn != 64 || !history.ConstTimeHexEq(cur_eh[0..64], g_rep_tape_a.EgressTapeSha256[0..64]) {
+            eprintln("eusocia replay: referenced egress tape {} digest mismatch", eref)
+            return 1
         }
     }
 
@@ -331,7 +356,6 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
     }
 
     var base_dir = base_override
-    let is_ext_tape = str.ends_with(target_arg, ".json") || str.ends_with(target_arg, ".tape") || str.index_of(target_arg, "/") >= 0 || fs.exists(target_arg)
     // Never blindly trust tape.work_dir from an unauthenticated external tape file:
     // use explicit --base, or authenticated/local-run tape.work_dir, otherwise fall back to --dir.
     if base_dir.len == 0 && g_rep_tape_a.WorkDirLen > 0 && (!is_ext_tape || verify_key.len > 0) {

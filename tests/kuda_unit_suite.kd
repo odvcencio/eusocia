@@ -790,6 +790,9 @@ func test_v013_tape_sign_verify_and_diff() -> i32 uses /fs:rw {
     let n3 = engine.ComputeTreeDigest(dir2, d3[0..64])
     if n3 != 64 || str.from_bytes(d1[0..64]) == str.from_bytes(d3[0..64]) { return 1402 }
 
+    // MEDIUM #5: FileSha256Hex must reject non-regular character devices like /dev/zero immediately.
+    if history.FileSha256Hex("/dev/zero", d3[0..64]) != 0 { return 1413 }
+
     // Build a ParsedTape, serialize with HMAC, verify, tamper-check, parse, and diff.
     var ta: engine.ParsedTape
     ta.RunIDLen = 5; ta.RunID[0] = 114u8; ta.RunID[1] = 117u8; ta.RunID[2] = 110u8; ta.RunID[3] = 45u8; ta.RunID[4] = 49u8

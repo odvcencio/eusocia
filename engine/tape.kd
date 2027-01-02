@@ -98,6 +98,7 @@ var g_tape_list_buf: [65536]u8
 var g_tape_canon: [262144]u8
 var g_tape_io_buf: [262144]u8
 var g_tape_scrub_tmp: [2048]u8
+var g_tape_so_scrub: [65536]u8
 var g_tape_fact_names: [32][64]u8
 var g_tape_fact_lens: [32]usize
 
@@ -382,12 +383,12 @@ func TapeRecordStep(
     g_tape_active.Steps[idx].ExitCode = exit_code
     g_tape_active.Steps[idx].StatusLen = copy_b(g_tape_active.Steps[idx].Status[0..32], status)
     g_tape_active.Steps[idx].CostMicros = cost_micros
-    // Scrub stdout and stderr defensively (even if caller already scrubbed).
-    var so_tmp: [4096]u8
-    var so_n = copy_b(so_tmp[0..4096], stdout_b)
-    so_n = scrub_program_secrets(so_tmp[0..4096], so_n)
-    g_tape_active.Steps[idx].StdoutLen = copy_b(g_tape_active.Steps[idx].Stdout[0..4096], so_tmp[0..so_n])
-    let _ = history.Sha256Hex(so_tmp[0..so_n], g_tape_active.Steps[idx].StdoutSha256[0..64])
+    // Scrub FULL stdout (up to 64 KiB, matching g_cmd_out & replay's g_rep_cmd_out)
+    // before computing StdoutSha256, while capping the stored Stdout preview at 4096 bytes.
+    var so_n = copy_b(g_tape_so_scrub[0..65536], stdout_b)
+    so_n = scrub_program_secrets(g_tape_so_scrub[0..65536], so_n)
+    g_tape_active.Steps[idx].StdoutLen = copy_b(g_tape_active.Steps[idx].Stdout[0..4096], g_tape_so_scrub[0..so_n])
+    let _ = history.Sha256Hex(g_tape_so_scrub[0..so_n], g_tape_active.Steps[idx].StdoutSha256[0..64])
 
     var se_tmp: [1024]u8
     var se_n = copy_b(se_tmp[0..1024], stderr_b)
@@ -396,6 +397,28 @@ func TapeRecordStep(
     let _ = history.Sha256Hex(se_tmp[0..se_n], g_tape_active.Steps[idx].StderrSha256[0..64])
 
     g_tape_active.StepCount = idx + 1
+}
+
+// TapeRecordStepWithStdoutHash records a step whose full stdout (up to 64 KiB) was
+// already hashed incrementally (e.g. parallel literal waves).
+func TapeRecordStepWithStdoutHash(
+    step_id: []u8,
+    kind: []u8,
+    argv_bin: str,
+    argv_tail: []str,
+    cmd_str: str,
+    exit_code: i32,
+    status: []u8,
+    cost_micros: i64,
+    stdout_preview: []u8,
+    stdout_sha256_hex: []u8,
+    stderr_b: []u8,
+) uses /env:ro {
+    TapeRecordStep(step_id, kind, argv_bin, argv_tail, cmd_str, exit_code, status, cost_micros, stdout_preview, stderr_b)
+    if g_tape_initialized && g_tape_active.StepCount > 0 && stdout_sha256_hex.len == 64 {
+        let idx = g_tape_active.StepCount - 1
+        let _ = copy_b(g_tape_active.Steps[idx].StdoutSha256[0..64], stdout_sha256_hex)
+    }
 }
 
 // WriteTapeJSON serializes a ParsedTape into canonical eusocia.tape/v1 JSON with
