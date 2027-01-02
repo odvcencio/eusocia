@@ -202,7 +202,7 @@ func test_egress_manifests_and_shimu_ui() -> i32 uses /fs:rw, /proc:exec, /net:r
     var hlen2 = 0usize
     let fn_len = ui.RenderControlCenterPage(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 16usize, "/", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, 3i32, &t, html[0..65536], hdr[0..1024], &mut hlen2)
     if fn_len < 100 || !cluster.BytesHasSub(html[0..fn_len], b"<!doctype html>") { return 810 }
-    if !cluster.BytesHasSub(html[0..fn_len], b"Shimu v0.8.1") || !cluster.BytesHasSub(html[0..fn_len], b"@layer tokens") { return 811 }
+    if !cluster.BytesHasSub(html[0..fn_len], b"Shimu v0.11.0") || !cluster.BytesHasSub(html[0..fn_len], b"@layer tokens") { return 811 }
     let p_req = b"GET /cluster HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
     let pn_len = ui.RenderControlCenterPage(p_req, 23usize, "/cluster", &g_ir, b"abc123", ".eusocia/runs", 3u64, false, 3i32, &t, html[0..65536], hdr[0..1024], &mut hlen2)
     if pn_len < 50 || cluster.BytesHasSub(html[0..pn_len], b"<!doctype html>") { return 812 }
@@ -641,6 +641,121 @@ func test_v011_wave8_to_10() -> i32 uses /fs:rw, /clock:ro, /rand:ro, /proc:exec
     return 0
 }
 
+// Pure (zero-capability) test statically proving emit + dialect + volume parsing stay capability-pure.
+func test_v012_pure_emit_isolation_and_volumes() -> i32 {
+    if !dialect.IsValidIsolation("cells") || !dialect.IsValidIsolation("vm") || !dialect.IsValidIsolation("sealed") { return 1301 }
+    if dialect.IsValidIsolation("bogus") { return 1302 }
+    if !target.ValidIsolation(b"cells") || !target.ValidIsolation(b"vm") || target.ValidIsolation(b"bad") { return 1303 }
+
+    // Volume spec parsing & traversal/mode rejection (pure).
+    var vn: [64]u8
+    var vm: [64]u8
+    var vnl = 0usize
+    var vml = 0usize
+    var vro = false
+    if !target.ParseVolumeSpec(b"repo:/work:ro", vn[0..64], &mut vnl, vm[0..64], &mut vml, &mut vro) { return 1304 }
+    if str.from_bytes(vn[0..vnl]) != "repo" || str.from_bytes(vm[0..vml]) != "/work" || !vro { return 1305 }
+    if !target.ParseVolumeSpec(b"out:/out", vn[0..64], &mut vnl, vm[0..64], &mut vml, &mut vro) { return 1306 }
+    if vro { return 1307 }
+    if target.ParseVolumeSpec(b"../escape:/work", vn[0..64], &mut vnl, vm[0..64], &mut vml, &mut vro) { return 1308 }
+    if target.ParseVolumeSpec(b"vol:/../etc:ro", vn[0..64], &mut vnl, vm[0..64], &mut vml, &mut vro) { return 1309 }
+    if target.ParseVolumeSpec(b"vol:/data:exec", vn[0..64], &mut vnl, vm[0..64], &mut vml, &mut vro) { return 1310 }
+    if target.ParseVolumeSpec(b"onlyname", vn[0..64], &mut vnl, vm[0..64], &mut vml, &mut vro) { return 1311 }
+
+    dialect.Reset(&mut g_dialects)
+    let opts = compile.CompileOptions.{ AllowSunset: false, TargetName: "kudanetes", HasTarget: true, Caps: target.CapabilitiesFor("kudanetes") }
+
+    // Invalid isolation attribute rejected at compile time (EUS1104).
+    let bad_iso = b"pipeline \"bad\" {\n  isolation = \"quantum\"\n  exec \"s\" { argv = [\"/bin/true\"] }\n}\n"
+    if compile.CompileSource("bad_iso.eus", bad_iso, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 1312
+    }
+
+    // Valid isolation = "cells" + volume/volumes attributes compile and emit cleanly.
+    let src = b"use kuda\npipeline \"cow\" {\n  isolation = \"cells\"\n  volumes = [\"cache:/cache:ro\", \"work:/work\"]\n  kuda.check \"chk\" { package = \"./cmd/app\" }\n}\n"
+    if !compile.CompileSource("cow.eus", src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 1313
+    }
+    var jbuf: [16384]u8
+    let jn = target.Emit("kudanetes", &g_ir, jbuf[0..16384])
+    if jn <= 0 { return 1314 }
+    let js = jbuf[0..jn as usize]
+    if !cluster.BytesHasSub(js, b"\"isolation\":\"cells\"") { return 1315 }
+    if !cluster.BytesHasSub(js, b"\"name\":\"cache\",\"mount\":\"/cache\",\"read_only\":true") { return 1316 }
+    if !cluster.BytesHasSub(js, b"\"name\":\"work\",\"mount\":\"/work\",\"read_only\":false") { return 1317 }
+
+    // CLI override isolation="vm" + CLI --volume prepended & deduplicated (ro wins on duplicate).
+    var kopts = target.KudanetesEmitOpts.{
+        FedRegion: b"",
+        FedTier: b"",
+        FedMaxCostMicros: 0i64,
+        FedLocality: b"",
+        FedSpillover: false,
+        Isolation: b"vm",
+        VolumeCount: 2,
+    }
+    kopts.Volumes[0] = b"repo:/src:ro"
+    kopts.Volumes[1] = b"work:/work:ro"
+    let jn2 = target.EmitKudanetesJobJSONWithOpts(&g_ir, &kopts, jbuf[0..16384])
+    if jn2 == 0 { return 1318 }
+    let js2 = jbuf[0..jn2]
+    if !cluster.BytesHasSub(js2, b"\"isolation\":\"vm\"") { return 1319 }
+    if !cluster.BytesHasSub(js2, b"\"name\":\"repo\",\"mount\":\"/src\",\"read_only\":true") { return 1320 }
+    if !cluster.BytesHasSub(js2, b"\"name\":\"work\",\"mount\":\"/work\",\"read_only\":true") { return 1321 }
+    return 0
+}
+
+func test_v012_bm25_history_recall() -> i32 uses /fs:rw {
+    let hdir = "/tmp/eusocia-unit-bm25-hist"
+    let _ = stdfs.RemoveAll(hdir)
+    let _ = fs.mkdir_all(hdir)
+    defer { let _ = stdfs.RemoveAll(hdir) }
+
+    if !history.RecordRunDiagnosticJSON(hdir, "run-pay-1", "payments", "hash1", "domain_failed", 1000, 42, "refund rounding overflow refund rounding mismatch") { return 1331 }
+    if !history.RecordRunDiagnosticJSON(hdir, "run-pay-2", "payments", "hash2", "ok", 500, 20, "single refund note") { return 1332 }
+    if !history.RecordRunDiagnosticJSON(hdir, "run-ana-1", "analytics", "hash3", "ok", 200, 10, "warehouse nightly rollup ok") { return 1333 }
+    if !history.RecordStepDiagnostic(hdir, "run-pay-1", "payments", "verify_refund", "domain_failed", 1, "EUS5101 refund rounding budget ceiling exceeded") { return 1334 }
+    if !history.RecordSunsetJSON(hdir, "legacy_billing", "legacy.eus", "replaced legacy refund cron by streaming pipeline", "v2/refund.eus", "dig123") { return 1335 }
+
+    var out: [32768]u8
+    let n1 = history.SearchJSON(hdir, b"refund rounding", out[0..32768])
+    if n1 == 0 { return 1336 }
+    let s1 = out[0..n1]
+    if !cluster.BytesHasSub(s1, b"\"engine\":\"deltadb.search.bm25\"") { return 1337 }
+    if !cluster.BytesHasSub(s1, b"\"kind\":\"run\"") || !cluster.BytesHasSub(s1, b"\"kind\":\"step\"") || !cluster.BytesHasSub(s1, b"\"kind\":\"sunset\"") { return 1338 }
+    if cluster.BytesHasSub(s1, b"run-ana-1") { return 1339 }
+    if !cluster.BytesHasSub(s1, b"[refund]") { return 1340 }
+
+    // Boolean exclusion: `refund -legacy` must exclude the sunset tombstone.
+    let n2 = history.SearchJSON(hdir, b"refund -legacy", out[0..32768])
+    if n2 == 0 { return 1341 }
+    let s2 = out[0..n2]
+    if cluster.BytesHasSub(s2, b"legacy_billing") { return 1342 }
+    if !cluster.BytesHasSub(s2, b"run-pay-1") { return 1343 }
+
+    // Limit enforcement: limit=1 returns only top-ranked BM25 match.
+    let n3 = history.SearchJSONWithLimit(hdir, b"refund rounding", 1usize, out[0..32768])
+    if n3 == 0 { return 1344 }
+    let s3 = out[0..n3]
+    if cluster.BytesHasSub(s3, b"legacy_billing") { return 1345 }
+
+    // Non-matching and whitespace-only queries return empty matches.
+    let n4 = history.SearchJSON(hdir, b"zxqkv_missing_term", out[0..32768])
+    if n4 == 0 || !cluster.BytesHasSub(out[0..n4], b"\"matches\":[]") { return 1346 }
+    let n5 = history.SearchJSON(hdir, b"    ", out[0..32768])
+    if n5 == 0 || !cluster.BytesHasSub(out[0..n5], b"\"matches\":[]") { return 1347 }
+    return 0
+}
+
+func test_v012_ws_helpers() -> i32 uses /fs:ro, /env:ro {
+    if !engine.ValidWsName("ws-1") || !engine.ValidWsName("race.cand_0") { return 1351 }
+    if engine.ValidWsName("") || engine.ValidWsName(".") || engine.ValidWsName("..") || engine.ValidWsName("../x") || engine.ValidWsName("a/b") { return 1352 }
+    var cbuf: [512]u8
+    let cb = engine.FindCellsBin(cbuf[0..512])
+    if cb.len == 0 { return 1353 }
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
@@ -664,6 +779,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if rc != 0 { eprintln("FAIL test_uuid_and_stdfs code={}", rc); return rc }
     rc = test_v011_wave8_to_10()
     if rc != 0 { eprintln("FAIL test_v011_wave8_to_10 code={}", rc); return rc }
+    rc = test_v012_pure_emit_isolation_and_volumes()
+    if rc != 0 { eprintln("FAIL test_v012_pure_emit_isolation_and_volumes code={}", rc); return rc }
+    rc = test_v012_bm25_history_recall()
+    if rc != 0 { eprintln("FAIL test_v012_bm25_history_recall code={}", rc); return rc }
+    rc = test_v012_ws_helpers()
+    if rc != 0 { eprintln("FAIL test_v012_ws_helpers code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

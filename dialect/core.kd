@@ -53,7 +53,13 @@ func is_common_exec_attr(attr: str) -> bool {
         attr == "partition" || attr == "account" || attr == "digest_mode" ||
         attr == "when" || attr == "condition" || attr == "timeout" ||
         attr == "retry" || attr == "cache" || attr == "budget" || attr == "on_interrupt" ||
-        attr == "cpu_sec" || attr == "mem_mb" || attr == "nofile" || attr == "fsize_mb"
+        attr == "cpu_sec" || attr == "mem_mb" || attr == "nofile" || attr == "fsize_mb" ||
+        attr == "isolation" || attr == "volume" || attr == "volumes" || attr == "workspace" || attr == "tier"
+}
+
+func IsValidIsolation(iso: str) -> bool {
+    return iso == "local" || iso == "oci" || iso == "cell" || iso == "cells" ||
+        iso == "vm" || iso == "tier2" || iso == "gvisor" || iso == "sealed"
 }
 
 // IsAllowedCoreAttr matches dialect/core/core.go KindSpec attributes.
@@ -63,7 +69,8 @@ func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
     }
     if kind == "pipeline" {
         return attr == "description" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when" ||
-            attr == "isolation" || attr == "cpu_sec" || attr == "mem_mb" || attr == "nofile" || attr == "fsize_mb"
+            attr == "isolation" || attr == "volume" || attr == "volumes" || attr == "workspace" || attr == "tier" ||
+            attr == "cpu_sec" || attr == "mem_mb" || attr == "nofile" || attr == "fsize_mb"
     }
     if kind == "stage" {
         return attr == "description" || attr == "after" || attr == "timeout" || attr == "budget" || attr == "condition" || attr == "when" || attr == "command" || attr == "argv" || attr == "working_dir"
@@ -105,8 +112,8 @@ func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
         return is_common_exec_attr(attr) || attr == "image" || attr == "command" || attr == "argv"
     }
     if kind == "cell" {
-        return is_common_exec_attr(attr) || attr == "toolchain" || attr == "image" || attr == "workspace" ||
-            attr == "isolation" || attr == "multi_tenant" || attr == "network" || attr == "network_allowlist" ||
+        return is_common_exec_attr(attr) || attr == "toolchain" || attr == "kuda_toolchain" || attr == "image" ||
+            attr == "multi_tenant" || attr == "network" || attr == "network_allowlist" ||
             attr == "egress" || attr == "pids" || attr == "max_pids" || attr == "secrets" || attr == "command" || attr == "argv"
     }
     if kind == "verify" {

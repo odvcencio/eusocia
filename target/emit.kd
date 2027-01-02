@@ -698,6 +698,11 @@ func emit_k8d_step(p: &ir.Program, n: &ir.Node, step_id: []u8, has_scatter: bool
         json.Key(w, dst, b"image")
         json.StrVal(w, dst, img_s)
     }
+    let step_iso = find_attr_str(p, n, "isolation")
+    if step_iso.len > 0 {
+        json.Key(w, dst, b"isolation")
+        json.StrVal(w, dst, step_iso)
+    }
 
     let argv_ex = find_node_attr_expr(p, n, "argv")
     let cmd_ex = find_node_attr_expr(p, n, "command")
@@ -1056,13 +1061,218 @@ func emit_k8d_limits(p: &ir.Program, w: &mut json.JsonBuf, mut dst: []mut u8) {
     json.ObjEnd(w, dst)
 }
 
-func EmitKudanetesJobJSONWithFed(
+struct KudanetesEmitOpts {
+    FedRegion: []u8,
+    FedTier: []u8,
+    FedMaxCostMicros: i64,
+    FedLocality: []u8,
+    FedSpillover: bool,
+    Isolation: []u8,
+    Volumes: [4][]u8,
+    VolumeCount: usize,
+}
+
+func ValidIsolation(iso: []u8) -> bool {
+    return emit_bytes_eq(iso, b"local") ||
+        emit_bytes_eq(iso, b"oci") ||
+        emit_bytes_eq(iso, b"cell") ||
+        emit_bytes_eq(iso, b"cells") ||
+        emit_bytes_eq(iso, b"vm") ||
+        emit_bytes_eq(iso, b"tier2") ||
+        emit_bytes_eq(iso, b"gvisor") ||
+        emit_bytes_eq(iso, b"sealed")
+}
+
+func vol_has_dotdot(s: []u8) -> bool {
+    if s.len == 0 { return true }
+    var seg_start = 0usize
+    var i = 0usize
+    while i <= s.len {
+        if i == s.len || s[i] == 47u8 {
+            let seg = s[seg_start..i]
+            if seg.len == 2 && seg[0] == 46u8 && seg[1] == 46u8 {
+                return true
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func vol_safe_name(s: []u8) -> bool {
+    if s.len == 0 || s.len > 64 { return false }
+    if s.len == 1 && s[0] == 46u8 { return false }
+    if s.len == 2 && s[0] == 46u8 && s[1] == 46u8 { return false }
+    for i in 0usize..s.len {
+        let c = s[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+    }
+    return true
+}
+
+func vol_safe_mount(s: []u8) -> bool {
+    if s.len == 0 || s.len > 64 || vol_has_dotdot(s) { return false }
+    for i in 0usize..s.len {
+        let c = s[i]
+        if c < 33u8 || c > 126u8 || c == 58u8 || c == 92u8 { return false }
+    }
+    return true
+}
+
+// ParseVolumeSpec parses `<name>:<mount>[:ro|:rw]` purely with zero runtime capabilities.
+func ParseVolumeSpec(
+    spec: []u8,
+    mut name_out: []mut u8,
+    mut name_len: &mut usize,
+    mut mount_out: []mut u8,
+    mut mount_len: &mut usize,
+    mut read_only: &mut bool,
+) -> bool {
+    *name_len = 0
+    *mount_len = 0
+    *read_only = false
+    if spec.len == 0 { return false }
+    var c1: i64 = -1
+    var c2: i64 = -1
+    for i in 0usize..spec.len {
+        if spec[i] == 58u8 {
+            if c1 < 0 { c1 = i as i64 }
+            else if c2 < 0 { c2 = i as i64 }
+            else { return false }
+        }
+    }
+    if c1 <= 0 { return false }
+    let nm = spec[0..c1 as usize]
+    var mt = b""
+    if c2 < 0 {
+        mt = spec[(c1 as usize) + 1..spec.len]
+    } else {
+        mt = spec[(c1 as usize) + 1..c2 as usize]
+        let mode = spec[(c2 as usize) + 1..spec.len]
+        if emit_bytes_eq(mode, b"ro") {
+            *read_only = true
+        } else if emit_bytes_eq(mode, b"rw") {
+            *read_only = false
+        } else {
+            return false
+        }
+    }
+    if !vol_safe_name(nm) || !vol_safe_mount(mt) { return false }
+    if nm.len > name_out.len || mt.len > mount_out.len { return false }
+    for i in 0usize..nm.len { name_out[i] = nm[i] }
+    for i in 0usize..mt.len { mount_out[i] = mt[i] }
+    *name_len = nm.len
+    *mount_len = mt.len
+    return true
+}
+
+struct ParsedVol {
+    Name: [64]u8,
+    NameLen: usize,
+    Mount: [64]u8,
+    MountLen: usize,
+    ReadOnly: bool,
+}
+
+func add_parsed_vol(
+    spec: []u8,
+    mut vols: []mut ParsedVol,
+    mut count: &mut usize,
+) {
+    if *count >= vols.len { return }
+    var pv: ParsedVol
+    var nlen = 0usize
+    var mlen = 0usize
+    var ro = false
+    if !ParseVolumeSpec(spec, pv.Name[0..64], &mut nlen, pv.Mount[0..64], &mut mlen, &mut ro) {
+        return
+    }
+    pv.NameLen = nlen
+    pv.MountLen = mlen
+    pv.ReadOnly = ro
+    for i in 0usize..*count {
+        if emit_bytes_eq(vols[i].Name[0..vols[i].NameLen], pv.Name[0..pv.NameLen]) &&
+           emit_bytes_eq(vols[i].Mount[0..vols[i].MountLen], pv.Mount[0..pv.MountLen]) {
+            if pv.ReadOnly { vols[i].ReadOnly = true }
+            return
+        }
+    }
+    vols[*count] = pv
+    *count = *count + 1
+}
+
+func collect_vol_expr(p: &ir.Program, ei: u32, mut vols: []mut ParsedVol, mut count: &mut usize) {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount { return }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+        let v = p.Values[ex.LitIdx as usize]
+        if v.Kind == ir.ValueKind.String {
+            add_parsed_vol(ir.GetBytes(p, v.Text), vols, count)
+        } else if v.Kind == ir.ValueKind.List {
+            for j in 0u32..v.ListCount {
+                let lv = p.Values[p.ListVals[(v.ListStart + j) as usize] as usize]
+                if lv.Kind == ir.ValueKind.String {
+                    add_parsed_vol(ir.GetBytes(p, lv.Text), vols, count)
+                }
+            }
+        }
+        return
+    }
+    if ex.Kind == ir.ExprKind.List {
+        for j in 0u32..ex.ArgCount {
+            let s = expr_lit_str_bytes(p, p.ExprArgs[(ex.ArgStart + j) as usize])
+            if s.len > 0 { add_parsed_vol(s, vols, count) }
+        }
+    }
+}
+
+func emit_k8d_volumes(p: &ir.Program, opts: &KudanetesEmitOpts, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    var vols: [4]ParsedVol
+    var vcnt = 0usize
+    var cli_n = opts.VolumeCount
+    if cli_n > 4 { cli_n = 4 }
+    for i in 0usize..cli_n {
+        add_parsed_vol(opts.Volumes[i], vols[0..4], &mut vcnt)
+    }
+    for ri in 0usize..p.RegionCount {
+        let r = p.Regions[ri]
+        for ai in 0u32..r.ConfigCount {
+            let a = p.Attrs[p.AttrRefs[(r.ConfigStart + ai) as usize] as usize]
+            if ir.StrEqLit(p, a.Name, "volume") || ir.StrEqLit(p, a.Name, "volumes") {
+                collect_vol_expr(p, a.ExprIdx, vols[0..4], &mut vcnt)
+            }
+        }
+    }
+    for ni in 0usize..p.NodeCount {
+        let n = p.Nodes[ni]
+        for ai in 0u32..n.ConfigCount {
+            let a = p.Attrs[(n.ConfigStart + ai) as usize]
+            if ir.StrEqLit(p, a.Name, "volume") || ir.StrEqLit(p, a.Name, "volumes") {
+                collect_vol_expr(p, a.ExprIdx, vols[0..4], &mut vcnt)
+            }
+        }
+    }
+    if vcnt == 0 { return }
+    json.Key(w, dst, b"volumes")
+    json.ArrBegin(w, dst)
+    for i in 0usize..vcnt {
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"name")
+        json.StrVal(w, dst, vols[i].Name[0..vols[i].NameLen])
+        json.Key(w, dst, b"mount")
+        json.StrVal(w, dst, vols[i].Mount[0..vols[i].MountLen])
+        json.Key(w, dst, b"read_only")
+        json.BoolVal(w, dst, vols[i].ReadOnly)
+        json.ObjEnd(w, dst)
+    }
+    json.ArrEnd(w, dst)
+}
+
+func EmitKudanetesJobJSONWithOpts(
     p: &ir.Program,
-    fed_region: []u8,
-    fed_tier: []u8,
-    fed_max_cost_micros: i64,
-    fed_locality: []u8,
-    fed_spillover: bool,
+    opts: &KudanetesEmitOpts,
     mut dst: []mut u8,
 ) -> usize {
     var hbuf: [64]u8
@@ -1094,15 +1304,22 @@ func EmitKudanetesJobJSONWithFed(
     json.Key(&mut w, dst, b"budget_micros")
     json.I64Val(&mut w, dst, budget)
 
-    // Emit top-level isolation if any region or node specifies isolation = "...".
+    // Emit top-level isolation: CLI override takes precedence over region/node isolation = "...".
     var iso_emitted = false
-    for ri in 0usize..p.RegionCount {
-        let iso = find_region_attr_str(p, &p.Regions[ri], "isolation")
-        if iso.len > 0 {
-            json.Key(&mut w, dst, b"isolation")
-            json.StrVal(&mut w, dst, iso)
-            iso_emitted = true
-            break
+    if opts.Isolation.len > 0 {
+        json.Key(&mut w, dst, b"isolation")
+        json.StrVal(&mut w, dst, opts.Isolation)
+        iso_emitted = true
+    }
+    if !iso_emitted {
+        for ri in 0usize..p.RegionCount {
+            let iso = find_region_attr_str(p, &p.Regions[ri], "isolation")
+            if iso.len > 0 {
+                json.Key(&mut w, dst, b"isolation")
+                json.StrVal(&mut w, dst, iso)
+                iso_emitted = true
+                break
+            }
         }
     }
     if !iso_emitted {
@@ -1116,6 +1333,9 @@ func EmitKudanetesJobJSONWithFed(
         }
     }
 
+    // Emit top-level CoW volume mounts (CLI --volume flags and workflow volume/volumes attrs).
+    emit_k8d_volumes(p, opts, &mut w, dst)
+
     // Emit top-level resource limits when any region or step sets cpu_sec/mem_mb/nofile/fsize_mb.
     emit_k8d_limits(p, &mut w, dst)
 
@@ -1123,29 +1343,29 @@ func EmitKudanetesJobJSONWithFed(
     emit_k8d_secrets(p, &mut w, dst)
 
     // Emit optional declarative federation placement policy (pure JSON, zero runtime caps).
-    let has_fed = fed_region.len > 0 || fed_tier.len > 0 || fed_max_cost_micros > 0i64 || fed_locality.len > 0 || fed_spillover
+    let has_fed = opts.FedRegion.len > 0 || opts.FedTier.len > 0 || opts.FedMaxCostMicros > 0i64 || opts.FedLocality.len > 0 || opts.FedSpillover
     if has_fed {
         json.Key(&mut w, dst, b"federation")
         json.ObjBegin(&mut w, dst)
-        if fed_region.len > 0 {
+        if opts.FedRegion.len > 0 {
             json.Key(&mut w, dst, b"regions")
             json.ArrBegin(&mut w, dst)
-            json.StrVal(&mut w, dst, fed_region)
+            json.StrVal(&mut w, dst, opts.FedRegion)
             json.ArrEnd(&mut w, dst)
         }
-        if fed_tier.len > 0 {
+        if opts.FedTier.len > 0 {
             json.Key(&mut w, dst, b"tier")
-            json.StrVal(&mut w, dst, fed_tier)
+            json.StrVal(&mut w, dst, opts.FedTier)
         }
-        if fed_max_cost_micros > 0i64 {
+        if opts.FedMaxCostMicros > 0i64 {
             json.Key(&mut w, dst, b"max_cost_micros")
-            json.I64Val(&mut w, dst, fed_max_cost_micros)
+            json.I64Val(&mut w, dst, opts.FedMaxCostMicros)
         }
-        if fed_locality.len > 0 {
+        if opts.FedLocality.len > 0 {
             json.Key(&mut w, dst, b"data_locality")
-            json.StrVal(&mut w, dst, fed_locality)
+            json.StrVal(&mut w, dst, opts.FedLocality)
         }
-        if fed_spillover {
+        if opts.FedSpillover {
             json.Key(&mut w, dst, b"spillover")
             json.BoolVal(&mut w, dst, true)
         }
@@ -1188,8 +1408,38 @@ func EmitKudanetesJobJSONWithFed(
     return w.pos
 }
 
+func EmitKudanetesJobJSONWithFed(
+    p: &ir.Program,
+    fed_region: []u8,
+    fed_tier: []u8,
+    fed_max_cost_micros: i64,
+    fed_locality: []u8,
+    fed_spillover: bool,
+    mut dst: []mut u8,
+) -> usize {
+    var opts = KudanetesEmitOpts.{
+        FedRegion: fed_region,
+        FedTier: fed_tier,
+        FedMaxCostMicros: fed_max_cost_micros,
+        FedLocality: fed_locality,
+        FedSpillover: fed_spillover,
+        Isolation: b"",
+        VolumeCount: 0,
+    }
+    return EmitKudanetesJobJSONWithOpts(p, &opts, dst)
+}
+
 func EmitKudanetesJobJSON(p: &ir.Program, mut dst: []mut u8) -> usize {
-    return EmitKudanetesJobJSONWithFed(p, b"", b"", 0i64, b"", false, dst)
+    var opts = KudanetesEmitOpts.{
+        FedRegion: b"",
+        FedTier: b"",
+        FedMaxCostMicros: 0i64,
+        FedLocality: b"",
+        FedSpillover: false,
+        Isolation: b"",
+        VolumeCount: 0,
+    }
+    return EmitKudanetesJobJSONWithOpts(p, &opts, dst)
 }
 
 func Emit(target_name: str, p: &ir.Program, mut dst: []mut u8) -> i64 {

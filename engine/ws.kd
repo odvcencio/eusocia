@@ -1,0 +1,564 @@
+// Zero-checkout CoW `cells ws` engine integration.
+// Runs Eusocia workflows and commands inside ephemeral or named Copy-on-Write
+// cell worktrees (--tier=1 OverlayFS or --tier=2 KVM --kuda) without mutating
+// the host workspace or creating git worktrees in ~/work.
+pkg engine
+
+import (
+    eusocia.history
+    eusocia.ir
+    eusocia.journal
+    std.env
+    std.text
+)
+
+var g_ws_env_state: [600]u8
+var g_ws_tier_flag: [32]u8
+var g_ws_min_tier_flag: [32]u8
+var g_ws_net_flag: [64]u8
+var g_ws_timeout_buf: [32]u8
+var g_ws_prov_buf: [65536]u8
+
+struct WsRunOpts {
+    Tier: i32,
+    MinTier: i32,
+    UseKuda: bool,
+    Warm: bool,
+    VmPoolSock: str,
+    Network: str,
+    TimeoutMs: i32,
+    StateDir: str,
+    FactotumSock: str,
+    EgressSock: str,
+    ExtraRO: [4]str,
+    ExtraROCount: usize,
+    ExtraEnv: [8]str,
+    ExtraEnvCount: usize,
+    NoSeccomp: bool,
+}
+
+func DefaultWsRunOpts() -> WsRunOpts {
+    return WsRunOpts.{
+        Tier: 1,
+        MinTier: 0,
+        UseKuda: false,
+        Warm: false,
+        VmPoolSock: "",
+        Network: "none",
+        TimeoutMs: 60000,
+        StateDir: "",
+        FactotumSock: "",
+        EgressSock: "",
+        ExtraROCount: 0,
+        ExtraEnvCount: 0,
+        NoSeccomp: false,
+    }
+}
+
+func ValidWsName(name: str) -> bool {
+    let nb = name.as_bytes()
+    if nb.len == 0 || nb.len > 64 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0usize..nb.len {
+        let b = nb[i]
+        let ok = (b >= 97u8 && b <= 122u8) ||
+            (b >= 65u8 && b <= 90u8) ||
+            (b >= 48u8 && b <= 57u8) ||
+            b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    return true
+}
+
+func ws_join(dir: str, rel: []u8, mut dst: []mut u8) -> str {
+    var p = copy_b(dst, dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + copy_b(dst[p..dst.len], rel)
+    return str.from_bytes(dst[0..p])
+}
+
+// FindCellsBin locates the `cells` runtime binary via CELLS_BIN, PATH,
+// ~/.local/bin/cells, or standard install locations.
+func FindCellsBin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let env_cb = env.GetOr("CELLS_BIN", "")
+    if env_cb.len > 0 && fs.exists(env_cb) {
+        let n = copy_b(dst, env_cb.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let path_env = env.GetOr("PATH", "/usr/local/bin:/usr/bin:/bin")
+    let pb = path_env.as_bytes()
+    var s = 0usize
+    while s <= pb.len {
+        var e = s
+        while e < pb.len && pb[e] != 58u8 { e = e + 1 }
+        if e > s {
+            var p = copy_b(dst, pb[s..e])
+            if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+            p = p + copy_b(dst[p..dst.len], b"cells")
+            let cand = str.from_bytes(dst[0..p])
+            if fs.exists(cand) { return cand }
+        }
+        if e >= pb.len { break }
+        s = e + 1
+    }
+    let home = env.GetOr("HOME", "")
+    if home.len > 0 {
+        let cand = ws_join(home, b".local/bin/cells", dst)
+        if fs.exists(cand) { return cand }
+        let dev = ws_join(home, b"work/cells/dist/cells", dst)
+        if fs.exists(dev) { return dev }
+    }
+    if fs.exists("/usr/local/bin/cells") { return "/usr/local/bin/cells" }
+    if fs.exists("/usr/bin/cells") { return "/usr/bin/cells" }
+    return ""
+}
+
+// ws_exec_cells invokes `cells` directly via proc.run (or /usr/bin/env when overriding
+// CELLS_STATE_DIR) with zero shell interpolation.
+func ws_exec_cells(
+    cells_bin: str,
+    state_dir: str,
+    args: []str,
+    timeout_ms: i32,
+    mut out: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /proc:exec {
+    *out_len = 0
+    if cells_bin.len == 0 { return 127 }
+    var tms = timeout_ms
+    if tms <= 0 { tms = 60000 }
+    if state_dir.len > 0 {
+        var sp = copy_b(g_ws_env_state[0..600], b"CELLS_STATE_DIR=")
+        sp = sp + copy_b(g_ws_env_state[sp..600], state_dir.as_bytes())
+        var wrap: [64]str
+        wrap[0] = str.from_bytes(g_ws_env_state[0..sp])
+        wrap[1] = cells_bin
+        var wn = 2usize
+        for i in 0usize..args.len {
+            if wn < 64 {
+                wrap[wn] = args[i]
+                wn = wn + 1
+            }
+        }
+        return proc.run("/usr/bin/env", wrap[0..wn], b"", out, out_len, tms) ?? -1i32
+    }
+    return proc.run(cells_bin, args, b"", out, out_len, tms) ?? -1i32
+}
+
+func WsCreate(cells_bin: str, state_dir: str, name: str, base_or_cell: str, mut out: []mut u8, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    if !ValidWsName(name) || base_or_cell.len == 0 { *out_len = 0; return 2 }
+    var args: [4]str
+    args[0] = "ws"
+    args[1] = "create"
+    args[2] = name
+    args[3] = base_or_cell
+    return ws_exec_cells(cells_bin, state_dir, args[0..4], 60000, out, out_len)
+}
+
+func WsList(cells_bin: str, state_dir: str, mut out: []mut u8, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    var args: [2]str
+    args[0] = "ws"
+    args[1] = "list"
+    return ws_exec_cells(cells_bin, state_dir, args[0..2], 30000, out, out_len)
+}
+
+func WsBranch(cells_bin: str, state_dir: str, src: str, dst_name: str, mut out: []mut u8, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    if !ValidWsName(src) || !ValidWsName(dst_name) { *out_len = 0; return 2 }
+    var args: [4]str
+    args[0] = "ws"
+    args[1] = "branch"
+    args[2] = src
+    args[3] = dst_name
+    return ws_exec_cells(cells_bin, state_dir, args[0..4], 60000, out, out_len)
+}
+
+func WsDiff(cells_bin: str, state_dir: str, name: str, mut out: []mut u8, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    if !ValidWsName(name) { *out_len = 0; return 2 }
+    var args: [3]str
+    args[0] = "ws"
+    args[1] = "diff"
+    args[2] = name
+    return ws_exec_cells(cells_bin, state_dir, args[0..3], 30000, out, out_len)
+}
+
+func WsApply(cells_bin: str, state_dir: str, name: str, target_dir: str, mut out: []mut u8, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    if !ValidWsName(name) { *out_len = 0; return 2 }
+    var args: [4]str
+    args[0] = "ws"
+    args[1] = "apply"
+    args[2] = name
+    var ac = 3usize
+    if target_dir.len > 0 {
+        args[3] = target_dir
+        ac = 4
+    }
+    return ws_exec_cells(cells_bin, state_dir, args[0..ac], 60000, out, out_len)
+}
+
+func WsSync(cells_bin: str, state_dir: str, name: str, to_mode: str, mut out: []mut u8, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    if !ValidWsName(name) { *out_len = 0; return 2 }
+    var args: [4]str
+    args[0] = "ws"
+    args[1] = "sync"
+    var ac = 2usize
+    if to_mode == "overlay" {
+        args[ac] = "--to=overlay"; ac = ac + 1
+    } else if to_mode == "stage" {
+        args[ac] = "--to=stage"; ac = ac + 1
+    } else if to_mode.len > 0 {
+        *out_len = 0
+        return 2
+    }
+    args[ac] = name; ac = ac + 1
+    return ws_exec_cells(cells_bin, state_dir, args[0..ac], 60000, out, out_len)
+}
+
+func WsRm(cells_bin: str, state_dir: str, name: str, mut out: []mut u8, mut out_len: &mut usize) -> i32 uses /proc:exec {
+    if !ValidWsName(name) { *out_len = 0; return 2 }
+    var args: [3]str
+    args[0] = "ws"
+    args[1] = "rm"
+    args[2] = name
+    return ws_exec_cells(cells_bin, state_dir, args[0..3], 30000, out, out_len)
+}
+
+func WsRun(
+    cells_bin: str,
+    name: str,
+    opts: &WsRunOpts,
+    cmd_bin: str,
+    cmd_args: []str,
+    mut out: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /proc:exec {
+    if !ValidWsName(name) || cmd_bin.len == 0 { *out_len = 0; return 2 }
+    var args: [62]str
+    var ac = 0usize
+    args[ac] = "ws"; ac = ac + 1
+    args[ac] = "run"; ac = ac + 1
+
+    var tier = opts.Tier
+    if tier < 0 { tier = 0 }
+    if tier > 2 { tier = 2 }
+    var nb: [16]u8
+    let ts = text.FormatI64(tier as i64, nb[0..16]) ?? b"1"
+    var tp = copy_b(g_ws_tier_flag[0..32], b"--tier=")
+    tp = tp + copy_b(g_ws_tier_flag[tp..32], ts)
+    args[ac] = str.from_bytes(g_ws_tier_flag[0..tp]); ac = ac + 1
+
+    if opts.MinTier > 0 {
+        var mt = opts.MinTier
+        if mt > 2 { mt = 2 }
+        let mts = text.FormatI64(mt as i64, nb[0..16]) ?? b"0"
+        var mp = copy_b(g_ws_min_tier_flag[0..32], b"--min-tier=")
+        mp = mp + copy_b(g_ws_min_tier_flag[mp..32], mts)
+        args[ac] = str.from_bytes(g_ws_min_tier_flag[0..mp]); ac = ac + 1
+    }
+
+    var net_s = opts.Network
+    if net_s.len == 0 { net_s = "none" }
+    var np = copy_b(g_ws_net_flag[0..64], b"--network=")
+    np = np + copy_b(g_ws_net_flag[np..64], net_s.as_bytes())
+    args[ac] = str.from_bytes(g_ws_net_flag[0..np]); ac = ac + 1
+
+    if opts.UseKuda && ac < 56 {
+        args[ac] = "--kuda"; ac = ac + 1
+    }
+    if opts.Warm && ac < 56 {
+        args[ac] = "--warm"; ac = ac + 1
+    }
+    if opts.VmPoolSock.len > 0 && ac + 1 < 56 {
+        args[ac] = "--vm-pool-sock"; ac = ac + 1
+        args[ac] = opts.VmPoolSock; ac = ac + 1
+    }
+    if opts.NoSeccomp && ac < 56 {
+        args[ac] = "--no-seccomp"; ac = ac + 1
+    }
+    if opts.TimeoutMs > 0 && ac + 1 < 56 {
+        let tms = text.FormatI64(opts.TimeoutMs as i64, g_ws_timeout_buf[0..32]) ?? b"60000"
+        args[ac] = "--timeout"; ac = ac + 1
+        args[ac] = str.from_bytes(tms); ac = ac + 1
+    }
+    if opts.FactotumSock.len > 0 && ac + 1 < 56 {
+        args[ac] = "--factotum-sock"; ac = ac + 1
+        args[ac] = opts.FactotumSock; ac = ac + 1
+    }
+    if opts.EgressSock.len > 0 && ac + 1 < 56 {
+        args[ac] = "--egress-sock"; ac = ac + 1
+        args[ac] = opts.EgressSock; ac = ac + 1
+    }
+    var ro_n = opts.ExtraROCount
+    if ro_n > 4 { ro_n = 4 }
+    for ri in 0usize..ro_n {
+        if opts.ExtraRO[ri].len > 0 && ac + 1 < 56 {
+            args[ac] = "--ro"; ac = ac + 1
+            args[ac] = opts.ExtraRO[ri]; ac = ac + 1
+        }
+    }
+    var ev_n = opts.ExtraEnvCount
+    if ev_n > 8 { ev_n = 8 }
+    for ei in 0usize..ev_n {
+        if opts.ExtraEnv[ei].len > 0 && ac + 1 < 56 {
+            args[ac] = "--env"; ac = ac + 1
+            args[ac] = opts.ExtraEnv[ei]; ac = ac + 1
+        }
+    }
+
+    args[ac] = name; ac = ac + 1
+    args[ac] = "--"; ac = ac + 1
+    args[ac] = cmd_bin; ac = ac + 1
+    for ci in 0usize..cmd_args.len {
+        if ac < 62 {
+            args[ac] = cmd_args[ci]
+            ac = ac + 1
+        }
+    }
+    var outer_timeout = opts.TimeoutMs
+    if outer_timeout <= 0 { outer_timeout = 60000 }
+    return ws_exec_cells(cells_bin, opts.StateDir, args[0..ac], outer_timeout + 15000, out, out_len)
+}
+
+func exec_single_node_in_ws(
+    cells_bin: str,
+    ws_name: str,
+    ws_opts: &WsRunOpts,
+    p: &ir.Program,
+    n: &ir.Node,
+    st: &mut journal.RunState,
+    opts: &RunOptions,
+) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+    let nid = ir.GetBytes(p, n.ID)
+    let kn = ir.GetStr(p, n.KindName)
+
+    if n.Controls.HasCondition && !eval_condition(p, st, opts, n.Controls.ConditionIdx, 0) {
+        let ni = journal.FindOrAddNode(st, nid)
+        st.Nodes[ni].Done = true
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"skipped")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"skipped", b"")
+        return 0
+    }
+
+    let _ = journal.RecordEvent(opts.RunsDir, st, "node_started", nid, b"running", b"cells-ws")
+
+    var step_cost = 0i64
+    let cost_ex = find_attr(p, n, "cost")
+    if cost_ex != ir.NONE_IDX {
+        let cex = p.Exprs[cost_ex as usize]
+        if cex.Kind == ir.ExprKind.Literal && cex.LitIdx != ir.NONE_IDX {
+            let cv = p.Values[cex.LitIdx as usize]
+            if cv.Kind == ir.ValueKind.Money {
+                step_cost = cv.MoneyMicros
+            }
+        }
+    }
+
+    var eff_opts = *ws_opts
+    let iso_ex = find_attr(p, n, "isolation")
+    if iso_ex != ir.NONE_IDX {
+        let iso = resolve_expr_str(p, st, opts, iso_ex, b"", b"", 0, 0, 0)
+        if iso == "vm" || iso == "tier2" {
+            eff_opts.Tier = 2
+        } else if iso == "cells" || iso == "cell" {
+            if eff_opts.Tier < 1 { eff_opts.Tier = 1 }
+        }
+    }
+    if n.Controls.HasTimeout && n.Controls.TimeoutNs > 0 {
+        eff_opts.TimeoutMs = LocalTimeoutMs(true, n.Controls.TimeoutNs)
+    }
+
+    var exit_code = 0i32
+    var out_len = 0usize
+    var attempts = 1u32
+    if n.Controls.HasRetry { attempts = 1u32 + n.Controls.RetryAdditional }
+    var try_idx = 0u32
+
+    if ir.StrEqLit(p, n.KindDialect, "kuda") && find_attr(p, n, "argv") == ir.NONE_IDX && find_attr(p, n, "command") == ir.NONE_IDX {
+        eff_opts.UseKuda = true
+        var kargs: [16]str
+        var kc = 0usize
+        if kn == "build_sealed" {
+            kargs[kc] = "build"; kc = kc + 1
+            kargs[kc] = "--seal"; kc = kc + 1
+        } else {
+            kargs[kc] = kn; kc = kc + 1
+        }
+        let nc_ex = find_attr(p, n, "no_cache")
+        if nc_ex != ir.NONE_IDX {
+            let ncv = resolve_expr_str(p, st, opts, nc_ex, b"", b"", 0, 0, 0)
+            if ncv == "true" && kc < 16 { kargs[kc] = "--no-cache"; kc = kc + 1 }
+        }
+        let plat_ex = find_attr(p, n, "platform")
+        var plat_flag: [128]u8
+        if plat_ex != ir.NONE_IDX {
+            let pv = resolve_expr_str(p, st, opts, plat_ex, b"", b"", 0, 0, 0)
+            if pv.len > 0 && kc < 16 {
+                var pp = copy_b(plat_flag[0..128], b"--platform=")
+                pp = pp + copy_b(plat_flag[pp..128], pv.as_bytes())
+                kargs[kc] = str.from_bytes(plat_flag[0..pp]); kc = kc + 1
+            }
+        }
+        let out_ex = find_attr(p, n, "output")
+        let out_ex2 = find_attr(p, n, "out")
+        if out_ex != ir.NONE_IDX && kc + 1 < 16 {
+            let ov = resolve_expr_str(p, st, opts, out_ex, b"", b"", 0, 0, 0)
+            if ov.len > 0 { kargs[kc] = "-o"; kc = kc + 1; kargs[kc] = ov; kc = kc + 1 }
+        } else if out_ex2 != ir.NONE_IDX && kc + 1 < 16 {
+            let ov = resolve_expr_str(p, st, opts, out_ex2, b"", b"", 0, 0, 0)
+            if ov.len > 0 { kargs[kc] = "-o"; kc = kc + 1; kargs[kc] = ov; kc = kc + 1 }
+        }
+        let pkg_ex = find_attr(p, n, "package")
+        let pkg_ex2 = find_attr(p, n, "pkg")
+        let src_ex = find_attr(p, n, "src")
+        let file_ex = find_attr(p, n, "file")
+        if pkg_ex != ir.NONE_IDX && kc < 16 {
+            let pv = resolve_expr_str(p, st, opts, pkg_ex, b"", b"", 0, 0, 0)
+            if pv.len > 0 { kargs[kc] = pv; kc = kc + 1 }
+        } else if pkg_ex2 != ir.NONE_IDX && kc < 16 {
+            let pv = resolve_expr_str(p, st, opts, pkg_ex2, b"", b"", 0, 0, 0)
+            if pv.len > 0 { kargs[kc] = pv; kc = kc + 1 }
+        } else if src_ex != ir.NONE_IDX && kc < 16 {
+            let sv = resolve_expr_str(p, st, opts, src_ex, b"", b"", 0, 0, 0)
+            if sv.len > 0 { kargs[kc] = sv; kc = kc + 1 }
+        } else if file_ex != ir.NONE_IDX && kc < 16 {
+            let fv = resolve_expr_str(p, st, opts, file_ex, b"", b"", 0, 0, 0)
+            if fv.len > 0 { kargs[kc] = fv; kc = kc + 1 }
+        }
+        while try_idx < attempts {
+            try_idx = try_idx + 1u32
+            exit_code = WsRun(cells_bin, ws_name, &eff_opts, "kuda", kargs[0..kc], g_cmd_out[0..g_cmd_out.len], &mut out_len)
+            if exit_code == 0 { break }
+        }
+    } else {
+        let argv_ex = find_attr(p, n, "argv")
+        let cmd_ex = find_attr(p, n, "command")
+        while try_idx < attempts {
+            try_idx = try_idx + 1u32
+            out_len = 0
+            if argv_ex != ir.NONE_IDX && p.Exprs[argv_ex as usize].Kind == ir.ExprKind.List {
+                let lex = p.Exprs[argv_ex as usize]
+                var arg_strs: [32]str
+                var arg_cnt = 0usize
+                for j in 0u32..lex.ArgCount {
+                    if arg_cnt < 32 {
+                        arg_strs[arg_cnt] = resolve_expr_str(p, st, opts, p.ExprArgs[(lex.ArgStart + j) as usize], b"", b"", 0, 0, 0)
+                        arg_cnt = arg_cnt + 1
+                    }
+                }
+                if arg_cnt == 0 {
+                    exit_code = 1
+                } else {
+                    if arg_strs[0] == "kuda" { eff_opts.UseKuda = true }
+                    var tail: [31]str
+                    var tn = 0usize
+                    for k in 1usize..arg_cnt { tail[tn] = arg_strs[k]; tn = tn + 1 }
+                    exit_code = WsRun(cells_bin, ws_name, &eff_opts, arg_strs[0], tail[0..tn], g_cmd_out[0..g_cmd_out.len], &mut out_len)
+                }
+            } else if cmd_ex != ir.NONE_IDX {
+                let cmd_str = resolve_expr_str(p, st, opts, cmd_ex, b"", b"", 0, 0, 0)
+                var sargs: [2]str
+                sargs[0] = "-c"
+                sargs[1] = cmd_str
+                exit_code = WsRun(cells_bin, ws_name, &eff_opts, "/bin/sh", sargs[0..2], g_cmd_out[0..g_cmd_out.len], &mut out_len)
+            } else {
+                exit_code = 0
+            }
+            if exit_code == 0 { break }
+        }
+    }
+
+    let ni = journal.FindOrAddNode(st, nid)
+    st.Nodes[ni].Done = true
+    st.Nodes[ni].Started = false
+    st.Nodes[ni].ExitCode = exit_code
+    st.Nodes[ni].Attempts = try_idx
+    st.Nodes[ni].CostMicros = step_cost
+    st.TotalCostMicros = st.TotalCostMicros + step_cost
+    st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_cmd_out[0..out_len])
+
+    if !check_budget(p, n, st, step_cost) {
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"EUS5101: budget ceiling exceeded")
+        return 1
+    }
+    if exit_code == 0 {
+        st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
+        return 0
+    }
+    st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
+    let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"")
+    return 1
+}
+
+// ExecutePlanInWs executes a compiled ir.Program inside a CoW `cells ws` worktree,
+// recording journal events, micro-USD costs, and a signed eusocia.provenance/v1 receipt.
+func ExecutePlanInWs(
+    cells_bin: str,
+    ws_name: str,
+    ws_opts: &WsRunOpts,
+    p: &ir.Program,
+    st: &mut journal.RunState,
+    opts: &RunOptions,
+    mut stdout_buf: []mut u8,
+) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+    let run_id = str.from_bytes(st.RunID[0..st.RunIDLen])
+    if !journal.AcquireClaim(opts.RunsDir, run_id) {
+        return 3
+    }
+    let _ = journal.RecordEvent(opts.RunsDir, st, "run_started", b"", b"running", b"cells-ws")
+
+    var final_rc = 0i32
+    var ob = 0usize
+    var progress = true
+    while progress {
+        progress = false
+        var all_done = true
+        for i in 0usize..p.NodeCount {
+            let n = p.Nodes[i]
+            let nid = ir.GetBytes(p, n.ID)
+            if node_done(st, nid) { continue }
+            all_done = false
+            var deps_ready = true
+            var dep_failed = false
+            for ei in 0usize..p.EdgeCount {
+                let e = p.Edges[ei]
+                if e.Kind == ir.EdgeKind.Mention { continue }
+                if ir.StrEq(p, e.To.Node, n.ID) {
+                    let fid = ir.GetBytes(p, e.From.Node)
+                    if ir.FindNodeByID(p, fid) != ir.NONE_IDX {
+                        if !node_done(st, fid) { deps_ready = false }
+                        else if !node_ok(st, fid) { dep_failed = true }
+                    }
+                }
+            }
+            if dep_failed {
+                final_rc = 1
+                progress = false
+                break
+            }
+            if !deps_ready { continue }
+            let rc = exec_single_node_in_ws(cells_bin, ws_name, ws_opts, p, &n, st, opts)
+            let ni = journal.FindOrAddNode(st, nid)
+            ob = ob + copy_b(stdout_buf[ob..stdout_buf.len], st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen])
+            if rc != 0 {
+                final_rc = rc
+                progress = false
+                break
+            }
+            progress = true
+        }
+        if all_done || final_rc != 0 { break }
+    }
+
+    if final_rc == 0 {
+        st.StatusLen = copy_b(st.Status[0..32], b"ok")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"ok", b"cells-ws")
+    } else {
+        st.StatusLen = copy_b(st.Status[0..32], b"domain_failed")
+        let _ = journal.RecordEvent(opts.RunsDir, st, "run_completed", b"", b"domain_failed", b"cells-ws")
+    }
+    let key = env.GetOr("EUSOCIA_PROVENANCE_KEY", "")
+    let _ = history.WriteProvenanceForRun(opts.RunsDir, st, "cells-ws", "", key.as_bytes(), g_ws_prov_buf[0..g_ws_prov_buf.len])
+    journal.ReleaseClaim(opts.RunsDir, run_id)
+    return final_rc
+}

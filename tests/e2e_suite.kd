@@ -237,7 +237,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     // 1. Version, doctor, guide, init, new
     var a1: [1]str; a1[0] = "version"
     if !must_ok("version", b, a1[0..1], &mut out_n) { return 1 }
-    if !b_has(g_out[0..out_n], b"eusocia v0.11.0") { return fail("version prefix", g_out[0..out_n]) }
+    if !b_has(g_out[0..out_n], b"eusocia v0.12.0") { return fail("version prefix", g_out[0..out_n]) }
     var doc_args: [4]str; doc_args[0] = "doctor"; doc_args[1] = "--dir"; doc_args[2] = tmp; doc_args[3] = "--format=json"
     if !must_ok("doctor --format=json", b, doc_args[0..4], &mut out_n) { return 1 }
     if !b_has(g_out[0..out_n], b"\"landlock_abi\":") || !b_has(g_out[0..out_n], b"\"version\":") {
@@ -908,11 +908,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return 1
         }
         if !b_has(g_out[0..out_n], b"\"cluster_reachable\":true") ||
-           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.21.0\"") ||
+           !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.2") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":1") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             kill_bg(kpid)
-            return fail("doctor expected reachable v0.21.0 cluster with 1 repo", g_out[0..out_n])
+            return fail("doctor expected reachable cluster with 1 repo", g_out[0..out_n])
         }
 
         var ctop_reg: [5]str
@@ -1273,21 +1273,21 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.21.0\"") ||
+        if !b_has(g_out[0..out_n], b"\"cluster_version\":\"0.2") ||
            !b_has(g_out[0..out_n], b"\"cluster_catalog_repos\":") ||
            !b_has(g_out[0..out_n], b"\"cluster_latest_event_id\":") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.21.0 json missing enriched fields", g_out[0..out_n])
+            return fail("doctor live json missing enriched fields", g_out[0..out_n])
         }
         var lc_doc_t: [3]str
         lc_doc_t[0] = "doctor"; lc_doc_t[1] = "--dir"; lc_doc_t[2] = lc_dir
-        if !must_ok("doctor v0.21.0 live text", b, lc_doc_t[0..3], &mut out_n) {
+        if !must_ok("doctor live text", b, lc_doc_t[0..3], &mut out_n) {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return 1
         }
-        if !b_has(g_out[0..out_n], b"cluster_version:   0.21.0") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
+        if !b_has(g_out[0..out_n], b"cluster_version:   0.2") || !b_has(g_out[0..out_n], b"cluster_reachable: true") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
-            return fail("doctor v0.21.0 text missing version/reachable", g_out[0..out_n])
+            return fail("doctor live text missing version/reachable", g_out[0..out_n])
         }
 
         var ctop_t: [4]str
@@ -1412,6 +1412,20 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("cluster artifacts get content mismatch", art_got_buf[0..art_got_n as usize])
         }
 
+        // 13n2. v0.12.0 `eusocia cluster search` live BM25 recall over k8d v0.24.0 `/api/v1/search`.
+        var c_srch: [8]str
+        c_srch[0] = "cluster"; c_srch[1] = "search"; c_srch[2] = "notes.txt"
+        c_srch[3] = "--limit"; c_srch[4] = "5"
+        c_srch[5] = "--dir"; c_srch[6] = lc_dir; c_srch[7] = "--json"
+        if !must_ok("cluster search notes.txt", b, c_srch[0..8], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"hits\"") || !b_has(g_out[0..out_n], b"r-eus-11/notes.txt") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster search missing r-eus-11/notes.txt hit", g_out[0..out_n])
+        }
+
         // 13o. v0.12.0 `eusocia cluster secret` (set -> list --json metadata-only -> run --cluster auto with injection & [REDACTED] -> delete -> verify deleted)
         var sec_set: [7]str
         sec_set[0] = "cluster"; sec_set[1] = "secret"; sec_set[2] = "set"
@@ -1454,6 +1468,18 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if b_has(g_out[0..out_n], b"eus-top-secret-88") {
             let _ = run_cmd(b, cdown[0..4], &mut out_n)
             return fail("run --cluster auto leaked raw secret value", g_out[0..out_n])
+        }
+        // Verify `eusocia cluster search` never indexes or leaks plaintext secret values.
+        var sec_srch: [6]str
+        sec_srch[0] = "cluster"; sec_srch[1] = "search"; sec_srch[2] = "eus-top-secret-88"
+        sec_srch[3] = "--dir"; sec_srch[4] = lc_dir; sec_srch[5] = "--json"
+        if !must_ok("cluster search secret redaction", b, sec_srch[0..6], &mut out_n) {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return 1
+        }
+        if !b_has(g_out[0..out_n], b"\"count\":0") || b_has(g_out[0..out_n], b"\"hits\":[{") {
+            let _ = run_cmd(b, cdown[0..4], &mut out_n)
+            return fail("cluster search leaked or matched secret value", g_out[0..out_n])
         }
         var sec_del: [6]str
         sec_del[0] = "cluster"; sec_del[1] = "secret"; sec_del[2] = "delete"
@@ -2509,6 +2535,292 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         gpu_cmd[0] = "cluster"; gpu_cmd[1] = "gpu"; gpu_cmd[2] = "--local"; gpu_cmd[3] = "--dir"; gpu_cmd[4] = v11_dir
         if !must_ok("cluster gpu", b, gpu_cmd[0..5], &mut out_n) { return 1 }
         if !b_has(g_out[0..out_n], b"\"devices\"") { return fail("cluster gpu missing devices field", g_out[0..out_n]) }
+    }
+
+    // 15. v0.12.0 Frontier 3: pure emit (--isolation/--volume), zero-checkout `eusocia ws`,
+    //     autonomous `prbot race` CoW speculative worktree workflow, and BM25 history recall.
+    {
+        var v12_b: [512]u8
+        let v12_dir = join_p(tmp, b"v12-f3", v12_b[0..512])
+        let _ = fs.mkdir_all(v12_dir)
+
+        // 15a. Pure emit --target kudanetes with --isolation and --volume (plus fail-closed invalid args).
+        var iso_f_b: [560]u8
+        let iso_f = join_p(v12_dir, b"iso.eus", iso_f_b[0..560])
+        let _ = fs.write_file(iso_f, b"use kuda\npipeline \"cow_iso\" {\n  isolation = \"cells\"\n  volume = \"cache:/cache:ro\"\n  kuda.check \"chk\" { package = \"math.kd\" }\n}\n")
+        var em_a: [9]str
+        em_a[0] = "emit"; em_a[1] = "--target"; em_a[2] = "kudanetes"
+        em_a[3] = "--isolation"; em_a[4] = "vm"
+        em_a[5] = "--volume"; em_a[6] = "repo:/work:ro"
+        em_a[7] = "--volume=out:/out"
+        em_a[8] = iso_f
+        if !must_ok("emit kudanetes --isolation --volume", b, em_a[0..9], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"isolation\":\"vm\"") ||
+           !b_has(g_out[0..out_n], b"\"name\":\"repo\",\"mount\":\"/work\",\"read_only\":true") ||
+           !b_has(g_out[0..out_n], b"\"name\":\"out\",\"mount\":\"/out\",\"read_only\":false") ||
+           !b_has(g_out[0..out_n], b"\"name\":\"cache\",\"mount\":\"/cache\",\"read_only\":true") {
+            return fail("emit kudanetes isolation/volume JSON mismatch", g_out[0..out_n])
+        }
+        // Fail-closed on invalid isolation and traversal volume.
+        var em_bad_iso: [6]str
+        em_bad_iso[0] = "emit"; em_bad_iso[1] = "--target"; em_bad_iso[2] = "kudanetes"; em_bad_iso[3] = "--isolation"; em_bad_iso[4] = "bogus"; em_bad_iso[5] = iso_f
+        if run_cmd(b, em_bad_iso[0..6], &mut out_n) == 0 {
+            return fail("emit should reject invalid --isolation", g_out[0..out_n])
+        }
+        var em_bad_vol: [6]str
+        em_bad_vol[0] = "emit"; em_bad_vol[1] = "--target"; em_bad_vol[2] = "kudanetes"; em_bad_vol[3] = "--volume"; em_bad_vol[4] = "../escape:/etc:ro"; em_bad_vol[5] = iso_f
+        if run_cmd(b, em_bad_vol[0..6], &mut out_n) == 0 {
+            return fail("emit should reject traversal --volume", g_out[0..out_n])
+        }
+
+        // 15b. Zero-checkout `eusocia ws exec --tier=1 --kuda` (host base untouched + zero leftover ws).
+        var ws_base_b: [560]u8
+        var ws_state_b: [560]u8
+        var ws_eus_b: [560]u8
+        var ws_dir_b: [560]u8
+        var math_b: [600]u8
+        var cow_chk_b: [600]u8
+        let ws_base = join_p(v12_dir, b"ws-base", ws_base_b[0..560])
+        let ws_state = join_p(v12_dir, b"ws-state", ws_state_b[0..560])
+        let ws_dir = join_p(v12_dir, b"ws-eusdir", ws_dir_b[0..560])
+        let _ = fs.mkdir_all(ws_base)
+        let _ = fs.mkdir_all(ws_state)
+        let _ = fs.mkdir_all(ws_dir)
+        let _ = fs.write_file(join_p(ws_base, b"math.kd", math_b[0..600]), b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\n")
+        let ws_recipe = join_p(v12_dir, b"ws_recipe.eus", ws_eus_b[0..560])
+        let _ = fs.write_file(ws_recipe, b"use kuda\npipeline \"ws_e2e\" {\n  kuda.check \"chk\" { package = \"math.kd\" }\n  kuda.test \"tst\" { after chk\n package = \"math.kd\" }\n  exec \"mut_cow\" { after tst\n argv = [\"/bin/sh\", \"-c\", \"echo cow_marker > only_in_cow.txt\"] }\n}\n")
+
+        var ws_ex: [13]str
+        ws_ex[0] = "ws"; ws_ex[1] = "exec"; ws_ex[2] = "--tier=1"; ws_ex[3] = "--kuda"
+        ws_ex[4] = "--base"; ws_ex[5] = ws_base
+        ws_ex[6] = "--state-dir"; ws_ex[7] = ws_state
+        ws_ex[8] = "--dir"; ws_ex[9] = ws_dir
+        ws_ex[10] = "--format"; ws_ex[11] = "json"
+        ws_ex[12] = ws_recipe
+        if !must_ok("eusocia ws exec --tier=1 --kuda", b, ws_ex[0..13], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"target_id\":\"cells-ws\"") ||
+           !b_has(g_out[0..out_n], b"\"status\":\"ok\"") ||
+           !b_has(g_out[0..out_n], b"\"ephemeral\":true") ||
+           !b_has(g_out[0..out_n], b"only_in_cow.txt") ||
+           !b_has(g_out[0..out_n], b"PASS add") {
+            return fail("eusocia ws exec output mismatch", g_out[0..out_n])
+        }
+        // Host base MUST NOT contain only_in_cow.txt!
+        if fs.exists(join_p(ws_base, b"only_in_cow.txt", cow_chk_b[0..600])) {
+            return fail("eusocia ws exec mutated host base directory!", b"only_in_cow.txt leaked")
+        }
+        // Ephemeral workspace MUST be cleaned up (ws list empty).
+        var ws_ls: [4]str
+        ws_ls[0] = "ws"; ws_ls[1] = "list"; ws_ls[2] = "--state-dir"; ws_ls[3] = ws_state
+        if !must_ok("eusocia ws list after ephemeral cleanup", b, ws_ls[0..4], &mut out_n) { return 1 }
+        if out_n > 0 {
+            return fail("eusocia ws exec leaked ephemeral workspace", g_out[0..out_n])
+        }
+
+        // 15b2. Full `eusocia ws` lifecycle (create -> branch -> run -> diff -> apply -> rm) + `eusocia run --ws-ephemeral`.
+        var ws_app_tgt_b: [560]u8
+        let ws_app_tgt = join_p(v12_dir, b"ws-apply-tgt", ws_app_tgt_b[0..560])
+        let _ = fs.mkdir_all(ws_app_tgt)
+        var ws_c: [6]str
+        ws_c[0] = "ws"; ws_c[1] = "create"; ws_c[2] = "wsroot"; ws_c[3] = ws_base; ws_c[4] = "--state-dir"; ws_c[5] = ws_state
+        if !must_ok("eusocia ws create", b, ws_c[0..6], &mut out_n) { return 1 }
+        var ws_br: [6]str
+        ws_br[0] = "ws"; ws_br[1] = "branch"; ws_br[2] = "wsroot"; ws_br[3] = "wsb1"; ws_br[4] = "--state-dir"; ws_br[5] = ws_state
+        if !must_ok("eusocia ws branch", b, ws_br[0..6], &mut out_n) { return 1 }
+        var ws_rn: [11]str
+        ws_rn[0] = "ws"; ws_rn[1] = "run"; ws_rn[2] = "--tier=1"; ws_rn[3] = "--state-dir"; ws_rn[4] = ws_state
+        ws_rn[5] = "wsb1"; ws_rn[6] = "--"; ws_rn[7] = "/bin/sh"; ws_rn[8] = "-c"; ws_rn[9] = "echo branched_ok > br.txt"; ws_rn[10] = ""
+        if !must_ok("eusocia ws run", b, ws_rn[0..10], &mut out_n) { return 1 }
+        var ws_df: [5]str
+        ws_df[0] = "ws"; ws_df[1] = "diff"; ws_df[2] = "wsb1"; ws_df[3] = "--state-dir"; ws_df[4] = ws_state
+        if !must_ok("eusocia ws diff", b, ws_df[0..5], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"A br.txt") {
+            return fail("eusocia ws diff missing A br.txt", g_out[0..out_n])
+        }
+        var ws_ap: [6]str
+        ws_ap[0] = "ws"; ws_ap[1] = "apply"; ws_ap[2] = "wsb1"; ws_ap[3] = ws_app_tgt; ws_ap[4] = "--state-dir"; ws_ap[5] = ws_state
+        if !must_ok("eusocia ws apply", b, ws_ap[0..6], &mut out_n) { return 1 }
+        if !fs.exists(join_p(ws_app_tgt, b"br.txt", cow_chk_b[0..600])) {
+            return fail("eusocia ws apply did not create br.txt in target", b"missing")
+        }
+        if fs.exists(join_p(ws_base, b"br.txt", cow_chk_b[0..600])) {
+            return fail("eusocia ws apply leaked br.txt into base", b"leaked")
+        }
+        // Bidirectional `eusocia ws sync --to=stage` and `--to=overlay` round-trip (cells v0.9.0).
+        var ws_sy: [6]str
+        ws_sy[0] = "ws"; ws_sy[1] = "sync"; ws_sy[2] = "--to=stage"; ws_sy[3] = "wsb1"; ws_sy[4] = "--state-dir"; ws_sy[5] = ws_state
+        if !must_ok("eusocia ws sync --to=stage", b, ws_sy[0..6], &mut out_n) { return 1 }
+        ws_sy[2] = "--to=overlay"
+        if !must_ok("eusocia ws sync --to=overlay", b, ws_sy[0..6], &mut out_n) { return 1 }
+        var ws_rm1: [5]str
+        ws_rm1[0] = "ws"; ws_rm1[1] = "rm"; ws_rm1[2] = "wsb1"; ws_rm1[3] = "--state-dir"; ws_rm1[4] = ws_state
+        if !must_ok("eusocia ws rm wsb1", b, ws_rm1[0..5], &mut out_n) { return 1 }
+        ws_rm1[2] = "wsroot"
+        if !must_ok("eusocia ws rm wsroot", b, ws_rm1[0..5], &mut out_n) { return 1 }
+
+        // `eusocia run --ws-ephemeral --tier=1 --kuda` integration.
+        var run_ws: [11]str
+        run_ws[0] = "run"; run_ws[1] = "--ws-ephemeral"; run_ws[2] = "--tier=1"; run_ws[3] = "--kuda"
+        run_ws[4] = "--dir"; run_ws[5] = ws_base
+        run_ws[6] = "--ws-state-dir"; run_ws[7] = ws_state
+        run_ws[8] = "--runs-dir"; run_ws[9] = join_p(ws_dir, b"run-ws-runs", cow_chk_b[0..600])
+        run_ws[10] = ws_recipe
+        var run_ws14: [14]str
+        var hdir_runws_b: [600]u8
+        for ri in 0usize..10 { run_ws14[ri] = run_ws[ri] }
+        run_ws14[10] = "--history-dir"; run_ws14[11] = join_p(ws_dir, b"run-ws-hist", hdir_runws_b[0..600])
+        run_ws14[12] = "--format=json"; run_ws14[13] = ws_recipe
+        if !must_ok("eusocia run --ws-ephemeral --tier=1 --kuda", b, run_ws14[0..14], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"target_id\":\"cells-ws\"") || !b_has(g_out[0..out_n], b"\"succeeded\":true") {
+            return fail("eusocia run --ws-ephemeral mismatch", g_out[0..out_n])
+        }
+        if fs.exists(join_p(ws_base, b"only_in_cow.txt", cow_chk_b[0..600])) {
+            return fail("eusocia run --ws-ephemeral modified host base!", b"leaked")
+        }
+
+        // 15c. Autonomous `prbot race` CoW speculative worktree workflow (dry-run + signed provenance + budget ceiling + promote + symlink reject).
+        var rbase_b: [560]u8; var rtgt_b: [560]u8
+        var csyn_b: [560]u8; var cbad_b: [560]u8; var cgood_b: [560]u8; var csym_b: [560]u8
+        var rprov_b: [560]u8; var rstate_b: [560]u8
+        let rbase = join_p(v12_dir, b"race-base", rbase_b[0..560])
+        let rtgt = join_p(v12_dir, b"race-promoted", rtgt_b[0..560])
+        let csyn = join_p(v12_dir, b"cand-syn", csyn_b[0..560])
+        let cbad = join_p(v12_dir, b"cand-bad", cbad_b[0..560])
+        let cgood = join_p(v12_dir, b"cand-good", cgood_b[0..560])
+        let csym = join_p(v12_dir, b"cand-sym", csym_b[0..560])
+        let rprov = join_p(v12_dir, b"race-prov.json", rprov_b[0..560])
+        let rstate = join_p(v12_dir, b"race-state", rstate_b[0..560])
+        let _ = fs.mkdir_all(rbase)
+        let _ = fs.mkdir_all(rtgt)
+        let _ = fs.mkdir_all(csyn)
+        let _ = fs.mkdir_all(cbad)
+        let _ = fs.mkdir_all(cgood)
+        let _ = fs.mkdir_all(csym)
+        let _ = fs.mkdir_all(rstate)
+
+        let buggy = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a - b }\ntest \"add\" { assert(add(2, 3) == 5) }\n"
+        let fixed = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\n"
+        var ftmp: [600]u8
+        let _ = fs.write_file(join_p(rbase, b"math.kd", ftmp[0..600]), buggy)
+        let _ = fs.write_file(join_p(rtgt, b"math.kd", ftmp[0..600]), buggy)
+        let _ = fs.write_file(join_p(csyn, b"math.kd", ftmp[0..600]), b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + ??? }\n")
+        let _ = fs.write_file(join_p(cbad, b"math.kd", ftmp[0..600]), b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a * b }\ntest \"add\" { assert(add(2, 3) == 5) }\n")
+        let _ = fs.write_file(join_p(cgood, b"math.kd", ftmp[0..600]), fixed)
+        let _ = fs.symlink("/etc/passwd", join_p(csym, b"leak.kd", ftmp[0..600]))
+
+        var c1_arg: [600]u8; var c2_arg: [600]u8; var c3_arg: [600]u8; var c4_arg: [600]u8
+        var p1 = b_copy(c1_arg[0..600], b"syn="); p1 = p1 + b_copy(c1_arg[p1..600], csyn.as_bytes())
+        var p2 = b_copy(c2_arg[0..600], b"wrong="); p2 = p2 + b_copy(c2_arg[p2..600], cbad.as_bytes())
+        var p3 = b_copy(c3_arg[0..600], b"good="); p3 = p3 + b_copy(c3_arg[p3..600], cgood.as_bytes())
+        var p4 = b_copy(c4_arg[0..600], b"sym="); p4 = p4 + b_copy(c4_arg[p4..600], csym.as_bytes())
+
+        var pr_dry: [24]str
+        pr_dry[0] = "race"; pr_dry[1] = "--base"; pr_dry[2] = rbase
+        pr_dry[3] = "--candidate"; pr_dry[4] = str.from_bytes(c1_arg[0..p1])
+        pr_dry[5] = "--candidate"; pr_dry[6] = str.from_bytes(c2_arg[0..p2])
+        pr_dry[7] = "--candidate"; pr_dry[8] = str.from_bytes(c4_arg[0..p4])
+        pr_dry[9] = "--candidate"; pr_dry[10] = str.from_bytes(c3_arg[0..p3])
+        pr_dry[11] = "--pkg"; pr_dry[12] = "math.kd"
+        pr_dry[13] = "--test"; pr_dry[14] = "math.kd"
+        pr_dry[15] = "--budget"; pr_dry[16] = "$0.05"
+        pr_dry[17] = "--candidate-cost"; pr_dry[18] = "$0.01"
+        pr_dry[19] = "--provenance"; pr_dry[20] = rprov
+        pr_dry[21] = "--provenance-key"; pr_dry[22] = "e2e-race-hmac"
+        pr_dry[23] = "--format=json"
+        if !must_ok("prbot race dry-run + signed provenance", prbot, pr_dry[0..24], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") ||
+           !b_has(g_out[0..out_n], b"\"winner\":\"good\"") ||
+           !b_has(g_out[0..out_n], b"\"promoted\":false") ||
+           !b_has(g_out[0..out_n], b"\"provenance_signed\":true") ||
+           !b_has(g_out[0..out_n], b"\"status\":\"check_failed\"") ||
+           !b_has(g_out[0..out_n], b"\"status\":\"test_failed\"") ||
+           !b_has(g_out[0..out_n], b"\"status\":\"stage_failed\"") ||
+           !b_has(g_out[0..out_n], b"M math.kd") {
+            return fail("prbot race dry-run response mismatch", g_out[0..out_n])
+        }
+        // Verify signed provenance via `eusocia verify-provenance` with EUSOCIA_PROVENANCE_KEY.
+        var vp_env: [4]str
+        vp_env[0] = "EUSOCIA_PROVENANCE_KEY=e2e-race-hmac"
+        vp_env[1] = b
+        vp_env[2] = "verify-provenance"
+        vp_env[3] = rprov
+        if !must_ok("verify prbot race provenance", "/usr/bin/env", vp_env[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"hmac_sha256 verified") {
+            return fail("prbot provenance verify missing hmac confirmation", g_out[0..out_n])
+        }
+        // Base repo MUST remain buggy (100% untouched).
+        var chk_buf: [512]u8
+        let rbn = read_file_all(join_p(rbase, b"math.kd", ftmp[0..600]), chk_buf[0..512])
+        if rbn <= 0 || !b_has(chk_buf[0..rbn as usize], b"a - b") {
+            return fail("prbot race dry-run modified host base repo!", chk_buf[0..512])
+        }
+
+        // Budget ceiling test: $0.01 budget with `wrong` first must reject `good` with budget_exceeded.
+        var pr_bud: [17]str
+        pr_bud[0] = "race"; pr_bud[1] = "--base"; pr_bud[2] = rbase
+        pr_bud[3] = "--candidate"; pr_bud[4] = str.from_bytes(c2_arg[0..p2])
+        pr_bud[5] = "--candidate"; pr_bud[6] = str.from_bytes(c3_arg[0..p3])
+        pr_bud[7] = "--pkg"; pr_bud[8] = "math.kd"
+        pr_bud[9] = "--budget"; pr_bud[10] = "$0.01"
+        pr_bud[11] = "--candidate-cost"; pr_bud[12] = "$0.01"
+        pr_bud[13] = "--state-dir"; pr_bud[14] = rstate
+        pr_bud[15] = "--format"; pr_bud[16] = "json"
+        if run_cmd(prbot, pr_bud[0..17], &mut out_n) == 0 {
+            return fail("prbot race should fail when budget ceiling exceeded", g_out[0..out_n])
+        }
+        if !b_has(g_out[0..out_n], b"\"status\":\"budget_exceeded\"") {
+            return fail("prbot race missing budget_exceeded status", g_out[0..out_n])
+        }
+
+        // Promotion test: apply winning CoW diff to --target while keeping --base untouched.
+        var pr_prom: [15]str
+        pr_prom[0] = "race"; pr_prom[1] = "--base"; pr_prom[2] = rbase
+        pr_prom[3] = "--candidate"; pr_prom[4] = str.from_bytes(c2_arg[0..p2])
+        pr_prom[5] = "--candidate"; pr_prom[6] = str.from_bytes(c3_arg[0..p3])
+        pr_prom[7] = "--pkg"; pr_prom[8] = "math.kd"
+        pr_prom[9] = "--target"; pr_prom[10] = rtgt
+        pr_prom[11] = "--state-dir"; pr_prom[12] = rstate
+        pr_prom[13] = "--format"; pr_prom[14] = "json"
+        if !must_ok("prbot race promote to target", prbot, pr_prom[0..15], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"promoted\":true") || !b_has(g_out[0..out_n], b"\"winner\":\"good\"") {
+            return fail("prbot race promote output mismatch", g_out[0..out_n])
+        }
+        let rtn = read_file_all(join_p(rtgt, b"math.kd", ftmp[0..600]), chk_buf[0..512])
+        if rtn <= 0 || !b_has(chk_buf[0..rtn as usize], b"a + b") {
+            return fail("prbot race did not apply fix to target dir", chk_buf[0..512])
+        }
+        let rbn2 = read_file_all(join_p(rbase, b"math.kd", ftmp[0..600]), chk_buf[0..512])
+        if rbn2 <= 0 || !b_has(chk_buf[0..rbn2 as usize], b"a - b") {
+            return fail("prbot race --target modified host base dir!", chk_buf[0..512])
+        }
+
+        // 15d. BM25 history search / recall CLI over real runs, steps, and sunset tombstones.
+        var hdir_b: [600]u8
+        let hdir = join_p(ws_dir, b".eusocia/history", hdir_b[0..600])
+        var sun_cmd: [8]str
+        sun_cmd[0] = "sunset"; sun_cmd[1] = "--dir"; sun_cmd[2] = hdir
+        sun_cmd[3] = "--reason"; sun_cmd[4] = "retired legacy refund cron replaced by streaming"
+        sun_cmd[5] = "--replaced-by"; sun_cmd[6] = "v2/refund.eus"
+        sun_cmd[7] = ws_recipe
+        if !must_ok("sunset for BM25 history recall", b, sun_cmd[0..8], &mut out_n) { return 1 }
+
+        var hs_step: [6]str
+        hs_step[0] = "history"; hs_step[1] = "recall"; hs_step[2] = "--dir"; hs_step[3] = hdir; hs_step[4] = "--limit=5"; hs_step[5] = "PASS add"
+        if !must_ok("history recall step diagnostic", b, hs_step[0..6], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"engine\":\"deltadb.search.bm25\"") ||
+           !b_has(g_out[0..out_n], b"\"kind\":\"step\"") ||
+           !b_has(g_out[0..out_n], b"[PASS]") {
+            return fail("history recall missing BM25 step match", g_out[0..out_n])
+        }
+
+        var hs_sun: [5]str
+        hs_sun[0] = "history"; hs_sun[1] = "search"; hs_sun[2] = "--dir"; hs_sun[3] = hdir; hs_sun[4] = "legacy refund streaming"
+        if !must_ok("history search sunset tombstone", b, hs_sun[0..5], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"kind\":\"sunset\"") ||
+           !b_has(g_out[0..out_n], b"v2/refund.eus") ||
+           !b_has(g_out[0..out_n], b"\"bm25_score\":") {
+            return fail("history search missing BM25 sunset match", g_out[0..out_n])
+        }
     }
 
     println("ALL PURE-KUDA E2E TESTS PASSED")

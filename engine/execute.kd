@@ -41,19 +41,13 @@ var g_node_env_cnt: usize = 0
 var g_node_env_lens: [16]usize
 var g_proc_dir_buf: [65536]u8
 var g_proc_env_buf: [65536]u8
-var g_eng_timer_fd: i32 = -1
 var g_race_out_buf: [16384]u8
 var g_active_lock_path: [512]u8
 var g_active_lock_path_len: usize = 0
 var g_prov_out: [65536]u8
 
-func eng_wait_ms(ms: u32) uses /net:rw {
-    if g_eng_timer_fd < 0 {
-        let fd = net.listen("127.0.0.1:0") ?? -1i32
-        if fd < 0 { return }
-        g_eng_timer_fd = fd
-    }
-    let _ = net.accept_timeout(g_eng_timer_fd, ms)
+func eng_wait_ms(ms: u32) uses /clock:ro {
+    clock.sleep_ms(ms)
 }
 
 struct RunOptions {

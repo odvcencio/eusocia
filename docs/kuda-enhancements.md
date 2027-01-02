@@ -1,132 +1,110 @@
-# Kuda (`0.21.0`) Enhancements Surfaced by Eusocia & Kudanetes (`k8d`)
+# Kuda (`0.25.0`) Enhancements Surfaced by Eusocia & Kudanetes (`k8d`)
 
-Building Eusocia (`dist/eusocia`), Kudanetes (`dist/kudanetes`), and pure-Kuda `pr-bot` (`dist/prbot`) entirely in pure Kuda `0.21.0` (`deltadb@v0.8.0`, `kudanetes@v0.21.0`, `shimu@v0.8.1`, zero Go, zero CGO) exercised native `kudac`, `std.fs`, `std.net`, `std.proc`, `std.json`, `std.plan9`, `std.factotum`, `std.mesh`, `kuda verify`, and multi-arch static cross-compilation under real orchestrator workloads.
+Building Eusocia (`dist/eusocia`), Kudanetes (`dist/kudanetes`), Cells (`cells`), and pure-Kuda `pr-bot` (`dist/prbot`) entirely in pure Kuda `0.25.0` (`deltadb@v0.9.0`, `kudanetes@v0.24.0`, `shimu@v0.11.0`, zero Go, zero CGO) exercises native `kudac`, `std.fs`, `std.net`, `std.proc`, `std.json`, `std.plan9`, `std.factotum`, `std.mesh`, `std.cell`, `deltadb.search`, `kuda verify`, and multi-arch static cross-compilation under real orchestrator and agent-sandbox workloads.
 
-> **Status update (`kuda 0.21.0`)**: Since `0.16.0`, Kuda has graduated `x.web`, `x.scene3d`, `x.mdpp`, `x.font`/`x.textlayout`, and `x.turboquant` into `std.*`, added `std.plan9` (now refusing symbolic links with `P9_ELOOP` in `ExportDirHandleFrame` and filtering `TREADDIR`), `std.factotum`, `std.mesh`, `std.http` (`Do`/`DoToFile`/`SendFileStream`), `std.https` (with RFC 7301 ALPN `OfferAlpn`/`NegotiatedAlpn` and mTLS hardening), `std.uuid`, `std.fs` helpers (`fs.mode`, `std.fs.ReadTrimmed`/`FileSize`/`RemoveIfExists`), `proc.cell_limit`/`proc.cell_spaces`, RFC 9110 `426 Upgrade Required` status text, P-256 stack clearing (`#499`), explicit dereference rules for `&T`/`chan<T>` operators (`#502`), two-stage bootstrap (`kudac/standalone/bootstrap.libs` with automatic `build.kd` fallback), and finite `bool`/`var`-clamping support in `kuda verify` (used for 12/12 non-tautological proofs in Kudanetes). Sub-package capability boundaries (`input/sender/kuda.toml` in `shimu@v0.8.1`) are enforced by `KD4202` across `kuda.lock`. The remaining proposals below continue to track open ergonomics/diagnostics gaps.
+> **Status update (`kuda 0.25.0`)**: Most runtime primitives originally proposed against `0.16.0`–`0.21.0` have now **shipped** in `kuda 0.25.0`:
+> - **Async process lifecycle & pipes**: `proc.start`, `proc.start_pipes`, `proc.spawn`, `proc.wait_nb`, `proc.kill`, `proc.fork`, `proc.try_wait` (with explicit `env` and `cwd` arguments — already powering Eusocia's literal parallel wave executor in `engine/literal.kd`, E2E background harnesses, and Kudanetes streaming executors).
+> - **Unix domain sockets, event multiplexing & sleep**: `net.listen("unix:/path")`, `net.dial("unix:/path")` (Linux & macOS), `net.poll` (fd polling across sockets and pipes), `clock.sleep_ms`, and `factotum.dial_unix`.
+> - **Portable filesystem & directory iteration**: `std.fs.DirIter` (`DirStart`/`DirNext`), `fs.open_new` (`O_CREAT | O_EXCL`), `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.symlink`, `fs.readlink`, `fs.remove_all`, `std.fs.RemoveAll`/`CopyTree`/`WriteFileAtomic`.
+> - **Native compiler & stdlib additions**: `eprint`, `os.random`, `std.cell` (sealed-cell supervisor with Landlock, Linux namespaces, `memfd`, and ML-DSA-65 receipts), `rfork(1)` (`/proc/ns:ctl`), static escape/overlap checking (`KD3002`), static `@budget(stack = ...)` checking (`KD3006`), `par` data-race checking (`KD3007`), and `kuda facts` allocation proofs (`allocs=0` on every `cells` dataplane binary).
 
-The six high-leverage enhancements below are grounded in concrete compiler diagnostics and runtime workarounds from this repository.
+The table and sections below track the status of each original proposal and record the concrete remaining gaps on `kuda 0.25.0`.
 
 ---
 
-## KUDA-ENH-001 — Native `kudac` Lowering Parity (`KD2415`)
+## Summary Status on `kuda 0.25.0`
 
-### Observed Gaps on `kuda 0.16.0 (linux/amd64)`
-
-| Feature | Minimal Repro | Diagnostic / Status | Workaround in Eusocia |
+| Proposal | Status on `kuda 0.25.0` | Shipped Primitives | Remaining Gap(s) |
 | --- | --- | --- | --- |
-| `par for` parallel loops | `par for i in 0usize..4 { out[i] = i as i64 }` | `KD2415 not supported by the native compiler yet: the syntax at 'for'` | Background `/bin/sh` + `poll()` loop in `cluster/parallel.kd` & `engine/execute.kd` |
-| `eprint` | `eprint("msg")` | Unlowered in native backend | `eprintln` / `print` |
-| `rand.u64` | `let x = rand.u64()` | Unlowered in native backend | `clock.mono_ns() ^ os.pid()` / `crypto.Sha256Oneshot` |
-| `fs.create_new` | `fs.create_new(path)` | Unlowered in native backend | Atomic `.tmp` write + `fs.rename` |
-| `.is_none()` on `!T` | `if res.is_none()` where `res: !i32` | Only valid for `Option` | Check `res.err != 0` and read `res.val` |
-
-### Proposed Fix
-Stage0 (`emit/c23/parfor.go`) already lowers `par for` to pthreads/fibers cleanly. Porting `emitParFor` and `O_CREAT | O_EXCL` (`kd_fs_create_new`) into `kudac/emit_c23.kd` eliminates `KD2415` mismatches between the Go-based compiler and the self-hosted native compiler.
+| **KUDA-ENH-001** | **Partially shipped** | `eprint`, `os.random`, `fs.open_new`, `match` on `str`/`[]u8`/ints | Native `KD2415` gaps: general CPU `par for`, `return`/`fail`/`?` in `par`, `match` on structs/tuples/arrays/optionals, `i128`/`u128`, `log.*` |
+| **KUDA-ENH-002** | **Shipped** | `proc.start`, `proc.start_pipes`, `proc.spawn`, `proc.wait_nb`, `proc.kill`, `proc.fork`, `proc.try_wait` | Optional struct-based `SpawnOpts` & merged stdout+stderr pipe helper |
+| **KUDA-ENH-003** | **Shipped** | `net.listen("unix:/path")`, `net.dial("unix:/path")`, `net.poll`, `clock.sleep_ms`, `factotum.dial_unix` | Auto-unlink / `SO_REUSEADDR`-equivalent helper for stale Unix socket paths |
+| **KUDA-ENH-004** | **Shipped** | `std.fs.DirIter`, `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.symlink`, `fs.readlink`, `fs.remove_all` | `fs.lstat` / symlink-preserving metadata struct (`size`, `mtime`, `uid`, `mode`) in a single syscall |
+| **KUDA-ENH-005** | **Partially shipped** | `KD3002` (escaping/overlapping borrow), `KD3006` (`@budget(stack = ...)`) | Opt-in/default lint warning for large unannotated stack frames (`>= 64 KiB`) without explicit `@budget` |
+| **KUDA-ENH-006** | **Partially shipped** | `std.cell` (Landlock, namespaces, `memfd`, ML-DSA-65), `rfork(1)` (`/proc/ns:ctl`) | Direct stdlib wrappers for `mount(overlay)`, cgroup v2 limits, and `setrlimit` without custom syscall shims |
 
 ---
 
-## KUDA-ENH-002 — `std.proc` Async Process Lifecycle & Direct `cwd`/`envp`
+## KUDA-ENH-001 — Native `kudac` Lowering Parity (`KD2415`) — *Partially Shipped*
 
-### Problem
-`proc.run(bin, args, stdin, out, &mut n, timeout_ms)` is strictly synchronous and inherits no explicit `cwd` or `envp` slice. As a result:
-- Every sandboxed invocation in `engine/execute.kd` and `cluster/kudlet.kd` must exec `/usr/bin/env -i -C <ws> KEY=VAL ... <cmd>` (adding an extra process hop and risking GNU `env` flag-ordering bugs).
-- Concurrent `race` / DAG waves in `cluster/parallel.kd` must spawn `/bin/sh -c '... & printf "%d" $! > .job.pid'` and poll `.job.rc` files instead of calling `waitpid(pid, &status, WNOHANG)`.
+### Shipped by `kuda 0.25.0`
+- `eprint` — lowered natively in `kudac`.
+- `os.random` — native CSPRNG fill (replaces `rand.u64` workaround for IDs, nonces, and keys).
+- `fs.open_new` — atomic `O_CREAT | O_EXCL` file creation.
+- `match` over integers, `str`, and `[]u8` slices (including `|` alternatives).
 
-### Proposed API
-```kuda
-struct SpawnOpts {
-    Bin: str,
-    Args: []str,
-    Env: []str,      // explicit envp; empty = scrubbed minimal env
-    WorkDir: str,    // chdir() in child before execve()
-    StdoutPath: str, // optional redirect path
-    StderrPath: str,
-}
+### Remaining `KD2415` / Native Gaps Observed on `kuda 0.25.0 (linux/amd64)`
 
-func proc.spawn(opts: &SpawnOpts) -> !i32 uses /proc:exec
-func proc.wait_nb(pid: i32, mut exit_code: &mut i32) -> !bool uses /proc:exec
-func proc.kill(pid: i32, sig: i32) -> !void uses /proc:exec
-```
+| Feature | Diagnostic | Workaround in Eusocia / Kudanetes |
+| --- | --- | --- |
+| General CPU `par for` loops | `KD2415` (native MIR lowers `par for` only in narrow single-assignment GPU/kernel forms) | `proc.start_pipes` + `net.poll` worker waves (`engine/literal.kd`) |
+| `return`, `fail`, or `?` inside `par` branches | `KD2415` | Write status into branch-local slots / `chan<T>` and check after join |
+| `match` on structs, tuples, arrays, or `?T` optionals | `KD2415` | `if` / `??` / field comparisons |
+| `i128` / `u128`, `mul_hi`, `money_mul_bps`, checked arithmetic | `KD2415` | Explicit overflow guards on `i64` micro-USD (`units/money.kd`) |
+| `log.info` / structured `log.*` builtins | `KD2002` | `println` / `eprintln` / JSON event emitters |
+| Printing structs/enums directly (even with `@derive(Debug)`) | `KD2015` | Format individual fields |
 
 ---
 
-## KUDA-ENH-003 — `std.net` Unix Domain Sockets (`AF_UNIX`) & `net.poll`
+## KUDA-ENH-002 — `std.proc` Async Process Lifecycle & Direct `cwd`/`envp` — *Shipped*
 
-### Problem
-`kd_net_listen` and `kd_net_dial` in `emit/c23/net_fs_runtime.go` currently parse only IPv4 `a.b.c.d:port` strings (`inet_pton(AF_INET, ...)`). Airgapped OCI containers (`network` namespace with zero loopback/host TCP) communicate with a host L7 egress proxy best via a bind-mounted Unix domain socket (`/run/k8d-egress.sock`) rather than TCP.
+### Shipped by `kuda 0.25.0`
+`proc.start`, `proc.start_pipes`, `proc.spawn`, `proc.wait_nb`, `proc.kill`, `proc.fork`, and `proc.try_wait` are all first-class builtins in `kuda 0.25.0` with explicit `env: []str` and `cwd: str` parameters.
+- `engine/literal.kd` uses `proc.start_pipes` + `net.poll` + `proc.wait_nb` directly for concurrent DAG waves without shell wrappers.
+- `tests/e2e_suite.kd` uses `proc.start` + `proc.kill` + `proc.wait_nb` + `clock.sleep_ms` for background daemon lifecycle control.
 
-Additionally, Eusocia and Kudanetes currently emulate a `15 ms` non-spinning sleep via a cached loopback listener + `net.accept_timeout(fd, 15)`.
-
-### Drop-in C23 Extension Sketch
-```c
-#include <sys/un.h>
-
-static inline int32_t kd_net_parse_addr(kd_str_t addr, struct sockaddr_storage *ss, socklen_t *slen, int *family) {
-    if (addr.len > 5 && memcmp(addr.ptr, "unix:", 5) == 0) {
-        struct sockaddr_un *un = (struct sockaddr_un *)ss;
-        size_t plen = addr.len - 5;
-        if (plen == 0 || plen >= sizeof(un->sun_path)) return 22;
-        memset(un, 0, sizeof(*un));
-        un->sun_family = AF_UNIX;
-        memcpy(un->sun_path, addr.ptr + 5, plen);
-        *family = AF_UNIX;
-        *slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + plen + 1);
-        return 0;
-    }
-    /* fall through to existing kd_net_parse_ipv4_addr */
-}
-```
-Pairing this with `clock.sleep_ms(ms: u32)` and `net.poll(fds: []mut PollFd, timeout_ms: i32) -> !usize` removes the idle timer socket hack and enables single-threaded multiplexed proxies and remote `kudlet` watches.
+### Remaining Ergonomics Gap
+- `proc.start_pipes` currently returns stdin/stdout pipes separately without a built-in option to merge stderr into the stdout pipe or pass a `SpawnOpts` struct; callers that need combined stderr capture still redirect via file paths in `proc.start`.
 
 ---
 
-## KUDA-ENH-004 — Portable `std.fs` Directory Iterator & Metadata Helpers
+## KUDA-ENH-003 — `std.net` Unix Domain Sockets (`AF_UNIX`) & `net.poll` — *Shipped*
 
-### Problem
-`fs.list(dir, buf)` returns raw Linux `linux_dirent64` byte records, forcing every caller (`cluster/kudlet.kd`, `cluster/manifests.kd`, `cluster/rootfs.kd`, `engine/execute.kd`, `ui/server.kd`, `cmd/eusocia/ops.kd`) to hand-decode `reclen` (offset 16), `d_type` (offset 18), and NUL-terminated names (offset 19). That breaks portability on `darwin/arm64` (even though `kuda build --platform=darwin/arm64` exists!).
+### Shipped by `kuda 0.25.0`
+- `net.listen("unix:/path")` and `net.dial("unix:/path")` (1–103 byte paths without embedded NUL) on Linux and macOS.
+- `factotum.dial_unix` / `factotum.read` / `factotum.write` strictly scoped to `AF_UNIX` behind `/factotum:ctl`.
+- `net.poll(fds, events, ready, timeout_ms) -> !usize` for single-threaded multiplexed servers, SSE streaming, and pipe draining.
+- `clock.sleep_ms(ms: u32)` (eliminating the legacy loopback `net.accept_timeout` sleep hack in `engine/execute.kd`).
 
-### Proposed API
-```kuda
-struct DirEntry {
-    Name: []u8,
-    IsDir: bool,
-    IsFile: bool,
-    IsSymlink: bool,
-}
-
-func fs.read_dir(path: str, mut scratch: []mut u8, mut out: []mut DirEntry) -> !usize uses /fs:ro
-func fs.rmdir(path: str) -> !void uses /fs:rw
-func fs.chmod(path: str, mode: u32) -> !void uses /fs:rw
-func fs.symlink(target: str, link_path: str) -> !void uses /fs:rw
-```
+### Remaining Ergonomics Gap
+- `net.listen("unix:/path")` returns `EADDRINUSE` (98) if a stale socket file exists; callers still unlink manually via `fs.unlink` before binding.
 
 ---
 
-## KUDA-ENH-005 — Escape & Stack-Frame Static Diagnostics (`KD3010` / `KD3011`)
+## KUDA-ENH-004 — Portable `std.fs` Directory Iterator & Metadata Helpers — *Shipped*
 
-### Problem
-Because Kuda favors zero-GC stack/arena programming, two silent footguns frequently bite systems authors:
-1. Returning `str.from_bytes(local_buf[0..n])` where `local_buf` is a function-local fixed array silently returns a dangling stack slice.
-2. Declaring large fixed arrays (`>= 64 KiB`) inside recursive or deeply nested functions risks silent stack overflow under tight container/fiber stacks.
+### Shipped by `kuda 0.25.0`
+- `std.fs.DirIter` (`DirStart` / `DirNext` yielding `?DirEntry`) replaces raw `linux_dirent64` byte parsing across Linux and macOS.
+- `fs.rmdir`, `fs.chmod`, `fs.mode`, `fs.symlink`, `fs.readlink`, `fs.remove_all`, `fs.unlink_checked`, `std.fs.RemoveAll`, `std.fs.CopyTree`, and `std.fs.WriteFileAtomic` are all shipped.
 
-### Proposed Diagnostics
-- **`KD3010` (error)**: `slice derived from local array '<name>' escapes function return; pass caller buffer 'mut dst: []mut u8' or promote to package storage`.
-- **`KD3011` (warning)**: `stack frame of '<fn>' is <N> KiB (> 64 KiB); consider moving scratch array '<name>' to package .bss`.
+### Remaining Ergonomics Gap
+- A single portable `fs.lstat(path) -> !Stat` returning `mode`, `size`, `mtime_ns`, and symlink/device bits without following symlinks would simplify CoW diff/patch verification in `cells` and `eusocia ws`.
 
 ---
 
-## KUDA-ENH-006 — First-Class Linux Sandbox Capability (`/sys/sandbox:ctl`)
+## KUDA-ENH-005 — Escape & Stack-Frame Static Diagnostics — *Partially Shipped*
 
-### Motivation
-Kudanetes proves that a **259–350 KB static Kuda binary** can orchestrate rootless `/usr/bin/crun` OCI 1.0.2 containers, `fuse-overlayfs` CoW layers, and cgroup v2 limits with zero `containerd` daemon. Exposing a tiny opt-in Linux-only stdlib module gated behind `uses /sys/sandbox:ctl` would remove external `crun`/`unshare` subprocess overhead entirely for ultra-high-density agent pools:
+### Shipped by `kuda 0.25.0`
+- **`KD3002`**: Rejects escaping or overlapping borrows (including slices derived from local arrays escaping a function return).
+- **`KD3006`**: Enforces explicit `@budget(stack = ...)` / `@budget(threads = ...)` static resource bounds.
+- **`KD3007`**: Detects data races across `par` branches.
 
-- `sandbox.unshare(flags: u32) -> !void`
-- `sandbox.mount_overlay(lower: str, upper: str, work: str, merged: str) -> !void`
-- `sandbox.set_cgroup_limits(cgroup_dir: str, pids: i64, mem_bytes: i64, cpu_quota_us: i64) -> !void`
-- `sandbox.set_rlimit(resource: u32, soft: u64, hard: u64) -> !void`
+### Remaining Gap
+- Functions without an explicit `@budget(stack = ...)` annotation can still declare large local fixed arrays (`>= 64 KiB`) without a lint warning (`kuda lint`); adding a default large-frame lint diagnostic would catch accidental stack bloat early on deep call paths.
+
+---
+
+## KUDA-ENH-006 — First-Class Linux Sandbox Capability (`/sys/sandbox:ctl`) — *Partially Shipped*
+
+### Shipped by `kuda 0.25.0`
+- `std.cell` provides a programmatic sealed-cell supervisor on Linux with Landlock probing/enforcement, Linux namespaces, `memfd` shared memory, length-prefixed IPC framing, and ML-DSA-65 binary seal verification.
+- `rfork(1) { ... }` provides namespace isolation gated by `/proc/ns:ctl`.
+
+### Remaining Gap
+- Direct stdlib wrappers for `mount("overlay", ...)` CoW mounts, cgroup v2 (`pids.max`, `memory.max`, `cpu.max`), and `setrlimit` remain out-of-stdlib (`cells-cellmount` / `cells-shim` provide these at `allocs=0`).
 
 ---
 
 ## Verified Cross-Compilation Win Today
 
-Even before the remaining enhancements land, Kuda `0.21.0` already statically cross-compiles standalone `dist/kudanetes`, `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` to **both** `linux/amd64` and `linux/arm64` (`ELF 64-bit LSB executable, ARM aarch64, statically linked`) with zero external C cross-compiler toolchain in under 2 seconds. See [build.kd](../build.kd).
+Kuda `0.25.0` statically cross-compiles standalone `dist/kudanetes`, `dist/eusocia`, `dist/prbot`, and `dist/kuda-eval` to **both** `linux/amd64` and `linux/arm64` (`ELF 64-bit LSB executable, ARM aarch64, statically linked`) with zero external C cross-compiler toolchain in under 2 seconds. See [build.kd](../build.kd).
