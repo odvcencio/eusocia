@@ -36,6 +36,7 @@ struct PendingAfter {
 struct Compiler {
     ast: &syntax.AstSlab,
     reg: &dialect.Registry,
+    mods: &ModuleTable,
     opts: CompileOptions,
 
     // Track last node ID for pipe chaining & stage ordering.
@@ -49,6 +50,16 @@ struct Compiler {
     UsedDialectCount: usize,
     UsedAliases: [64]ir.StrId,
     UsedAliasCount: usize,
+    ModLets: [128]ModLetSym,
+    ModLetCount: usize,
+    ModFns: [64]ModFnSym,
+    ModFnCount: usize,
+    ModDefaults: [128]ModDefaultAttr,
+    ModDefaultCount: usize,
+    ModTemplates: [64]ModTemplateSym,
+    ModTemplateCount: usize,
+    ParamBinds: [32]ParamBind,
+    ParamBindCount: usize,
     RegionSeqCounter: u32,
     NodeSeqCounter: u32,
 }
@@ -335,6 +346,326 @@ func ast_to_ir_expr(a: &syntax.AstSlab, p: &mut ir.Program, ei: u32, depth: u32)
     })
 }
 
+func clone_subst_ir_expr(p: &mut ir.Program, ei: u32, pnames: []ir.StrId, pvals: []u32, depth: u32) -> u32 {
+    if ei == ir.NONE_IDX || (ei as usize) >= p.ExprCount || depth > 32u32 {
+        return ei
+    }
+    let ex = p.Exprs[ei as usize]
+    if ex.Kind == ir.ExprKind.Ident {
+        for k in 0usize..pnames.len {
+            if ir.StrEq(p, ex.Ident, pnames[k]) {
+                return pvals[k]
+            }
+        }
+        return ei
+    }
+    if ex.Kind == ir.ExprKind.Binary {
+        let nl = clone_subst_ir_expr(p, ex.Target, pnames, pvals, depth + 1u32)
+        let nr = clone_subst_ir_expr(p, ex.Right, pnames, pvals, depth + 1u32)
+        if nl == ex.Target && nr == ex.Right { return ei }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Binary, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ex.Op,
+            Target: nl, Right: nr, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: ex.Origin,
+        })
+    }
+    if ex.Kind == ir.ExprKind.Unary {
+        let nt = clone_subst_ir_expr(p, ex.Target, pnames, pvals, depth + 1u32)
+        if nt == ex.Target { return ei }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Unary, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ex.Op,
+            Target: nt, Right: ir.NONE_IDX, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: ex.Origin,
+        })
+    }
+    if ex.Kind == ir.ExprKind.List || ex.Kind == ir.ExprKind.Call {
+        var ids: [64]u32
+        var cnt = 0usize
+        var changed = false
+        for i in 0u32..ex.ArgCount {
+            if cnt < 64 {
+                let old_a = p.ExprArgs[(ex.ArgStart + i) as usize]
+                let new_a = clone_subst_ir_expr(p, old_a, pnames, pvals, depth + 1u32)
+                if new_a != old_a { changed = true }
+                ids[cnt] = new_a
+                cnt = cnt + 1
+            }
+        }
+        if !changed { return ei }
+        let astart = p.ExprArgCount as u32
+        for i in 0usize..cnt { ir.PushExprArg(p, ids[i]) }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ex.Kind, LitIdx: ir.NONE_IDX, Ident: ex.Ident, Op: ex.Op,
+            Target: ex.Target, Right: ex.Right, ArgStart: astart, ArgCount: cnt as u32, RecStart: 0, RecCount: 0, Origin: ex.Origin,
+        })
+    }
+    return ei
+}
+
+func match_sym_ref(p: &ir.Program, sym_alias: ir.StrId, sym_name: ir.StrId, raw: []u8) -> bool {
+    let dot = split_dot(raw)
+    if dot > 0 {
+        let pfx = raw[0..dot as usize]
+        let rest = raw[(dot + 1) as usize..raw.len]
+        return sym_alias.Len > 0 && mod_bytes_eq(ir.GetBytes(p, sym_alias), pfx) && mod_bytes_eq(ir.GetBytes(p, sym_name), rest)
+    }
+    return mod_bytes_eq(ir.GetBytes(p, sym_name), raw)
+}
+
+func resolve_expr_with_comp(c: &Compiler, a: &syntax.AstSlab, p: &mut ir.Program, ei: u32, depth: u32) -> u32 {
+    if ei == syntax.AST_NONE || (ei as usize) >= a.ExprCount || depth > 64u32 {
+        return ir.NONE_IDX
+    }
+    let ex = a.Exprs[ei as usize]
+    if ex.Kind == syntax.ExprKind.Ident {
+        let nm = syntax.AstGetBytes(a, ex.Name)
+        // Check innermost template parameter bindings first.
+        var bi = c.ParamBindCount
+        while bi > 0 {
+            bi = bi - 1
+            if mod_bytes_eq(ir.GetBytes(p, c.ParamBinds[bi].Name), nm) {
+                return c.ParamBinds[bi].ExprIdx
+            }
+        }
+        // Check module / local `let` bindings.
+        var li = c.ModLetCount
+        while li > 0 {
+            li = li - 1
+            if match_sym_ref(p, c.ModLets[li].ModAlias, c.ModLets[li].Name, nm) {
+                return c.ModLets[li].ExprIdx
+            }
+        }
+        return ast_to_ir_expr(a, p, ei, depth)
+    }
+    if ex.Kind == syntax.ExprKind.Call {
+        let nm = syntax.AstGetBytes(a, ex.Name)
+        var fi = c.ModFnCount
+        while fi > 0 {
+            fi = fi - 1
+            if match_sym_ref(p, c.ModFns[fi].ModAlias, c.ModFns[fi].Name, nm) {
+                let fn_sym = c.ModFns[fi]
+                var pvals: [8]u32
+                for k in 0usize..fn_sym.ParamCount {
+                    pvals[k] = ir.NONE_IDX
+                }
+                for ai in 0u32..ex.ArgCount {
+                    let arg = a.Args[(ex.ArgStart + ai) as usize]
+                    let vidx = resolve_expr_with_comp(c, a, p, arg.ExprIdx, depth + 1u32)
+                    if arg.Name.Len > 0 {
+                        let anm = syntax.AstGetBytes(a, arg.Name)
+                        for k in 0usize..fn_sym.ParamCount {
+                            if mod_bytes_eq(ir.GetBytes(p, fn_sym.ParamNames[k]), anm) {
+                                pvals[k] = vidx
+                            }
+                        }
+                    } else if (ai as usize) < fn_sym.ParamCount {
+                        pvals[ai as usize] = vidx
+                    }
+                }
+                return clone_subst_ir_expr(p, fn_sym.BodyExprIdx, fn_sym.ParamNames[0..fn_sym.ParamCount], pvals[0..fn_sym.ParamCount], 0u32)
+            }
+        }
+        var ids: [64]u32
+        var cnt = 0usize
+        for i in 0u32..ex.ArgCount {
+            if cnt < 64 {
+                let arg = a.Args[(ex.ArgStart + i) as usize]
+                let ae = resolve_expr_with_comp(c, a, p, arg.ExprIdx, depth + 1u32)
+                if ae != ir.NONE_IDX { ids[cnt] = ae; cnt = cnt + 1 }
+            }
+        }
+        let astart = p.ExprArgCount as u32
+        for i in 0usize..cnt { ir.PushExprArg(p, ids[i]) }
+        let orig = ir.Origin.{
+            File: ir.PutBytes(p, syntax.AstGetBytes(a, a.FilePath)),
+            StartLine: ex.Span.StartLine, StartCol: ex.Span.StartCol, EndLine: ex.Span.EndLine, EndCol: ex.Span.EndCol,
+        }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Call, LitIdx: ir.NONE_IDX, Ident: ir.PutBytes(p, nm), Op: ir.EmptyStr(),
+            Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: astart, ArgCount: cnt as u32, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.List {
+        var ids: [64]u32
+        var cnt = 0usize
+        for i in 0u32..ex.ArgCount {
+            if cnt < 64 {
+                let ae = resolve_expr_with_comp(c, a, p, a.ExprRefs[(ex.ArgStart + i) as usize], depth + 1u32)
+                if ae != ir.NONE_IDX { ids[cnt] = ae; cnt = cnt + 1 }
+            }
+        }
+        let astart = p.ExprArgCount as u32
+        for i in 0usize..cnt { ir.PushExprArg(p, ids[i]) }
+        let orig = ir.Origin.{
+            File: ir.PutBytes(p, syntax.AstGetBytes(a, a.FilePath)),
+            StartLine: ex.Span.StartLine, StartCol: ex.Span.StartCol, EndLine: ex.Span.EndLine, EndCol: ex.Span.EndCol,
+        }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.List, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ir.EmptyStr(),
+            Target: ir.NONE_IDX, Right: ir.NONE_IDX, ArgStart: astart, ArgCount: cnt as u32, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    if ex.Kind == syntax.ExprKind.Binary {
+        let lhs = resolve_expr_with_comp(c, a, p, ex.Left, depth + 1u32)
+        let rhs = resolve_expr_with_comp(c, a, p, ex.Right, depth + 1u32)
+        let orig = ir.Origin.{
+            File: ir.PutBytes(p, syntax.AstGetBytes(a, a.FilePath)),
+            StartLine: ex.Span.StartLine, StartCol: ex.Span.StartCol, EndLine: ex.Span.EndLine, EndCol: ex.Span.EndCol,
+        }
+        return ir.AllocExpr(p, ir.ExprEntry.{
+            Kind: ir.ExprKind.Binary, LitIdx: ir.NONE_IDX, Ident: ir.EmptyStr(), Op: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Name)),
+            Target: lhs, Right: rhs, ArgStart: 0, ArgCount: 0, RecStart: 0, RecCount: 0, Origin: orig,
+        })
+    }
+    return ast_to_ir_expr(a, p, ei, depth)
+}
+
+func mod_default_alias_for(name: []u8) -> []u8 {
+    var last_dot = -1i64
+    for i in 0usize..name.len {
+        if name[i] == 46u8 { last_dot = i as i64 }
+    }
+    if last_dot >= 0 && ((last_dot as usize) + 1) < name.len {
+        return name[(last_dot as usize) + 1..name.len]
+    }
+    return name
+}
+
+func mod_has_dup_sym(c: &Compiler, p: &ir.Program, alias_ref: ir.StrId, name_b: []u8) -> bool {
+    for i in 0usize..c.ModLetCount {
+        if ir.StrEq(p, c.ModLets[i].ModAlias, alias_ref) && mod_bytes_eq(ir.GetBytes(p, c.ModLets[i].Name), name_b) {
+            return true
+        }
+    }
+    for i in 0usize..c.ModFnCount {
+        if ir.StrEq(p, c.ModFns[i].ModAlias, alias_ref) && mod_bytes_eq(ir.GetBytes(p, c.ModFns[i].Name), name_b) {
+            return true
+        }
+    }
+    for i in 0usize..c.ModTemplateCount {
+        if ir.StrEq(p, c.ModTemplates[i].ModAlias, alias_ref) && mod_bytes_eq(ir.GetBytes(p, c.ModTemplates[i].Name), name_b) {
+            return true
+        }
+    }
+    return false
+}
+
+func register_decl_from_ast(c: &mut Compiler, a: &syntax.AstSlab, p: &mut ir.Program, ds: &mut diag.DiagSlab, alias_ref: ir.StrId, mod_idx: i32, item_idx: u32) {
+    let it = a.Items[item_idx as usize]
+    if it.Kind == syntax.ItemKind.Let && it.ExprIdx != syntax.AST_NONE {
+        let nm = syntax.AstGetBytes(a, it.Name)
+        if mod_has_dup_sym(c, p, alias_ref, nm) {
+            diag.AddError(ds, "EUS2103", "duplicate symbol in workflow module")
+            return
+        }
+        let ei = resolve_expr_with_comp(c, a, p, it.ExprIdx, 0u32)
+        if c.ModLetCount < MAX_MOD_LETS && ei != ir.NONE_IDX {
+            c.ModLets[c.ModLetCount] = ModLetSym.{ ModAlias: alias_ref, Name: ir.PutBytes(p, nm), ExprIdx: ei }
+            c.ModLetCount = c.ModLetCount + 1
+        }
+    } else if it.Kind == syntax.ItemKind.Fn && it.ExprIdx != syntax.AST_NONE {
+        let nm = syntax.AstGetBytes(a, it.Name)
+        if mod_has_dup_sym(c, p, alias_ref, nm) {
+            diag.AddError(ds, "EUS2103", "duplicate symbol in workflow module")
+            return
+        }
+        if c.ModFnCount < MAX_MOD_FNS {
+            let body_ei = resolve_expr_with_comp(c, a, p, it.ExprIdx, 0u32)
+            var f = ModFnSym.{ ModAlias: alias_ref, Name: ir.PutBytes(p, nm), ModIdx: mod_idx, ParamCount: 0, BodyExprIdx: body_ei }
+            for pi in 0u32..it.ParamCount {
+                if f.ParamCount < MAX_TPL_PARAMS {
+                    let prm = a.Params[(it.ParamStart + pi) as usize]
+                    f.ParamNames[f.ParamCount] = ir.PutBytes(p, syntax.AstGetBytes(a, prm.Name))
+                    f.ParamCount = f.ParamCount + 1
+                }
+            }
+            c.ModFns[c.ModFnCount] = f
+            c.ModFnCount = c.ModFnCount + 1
+        }
+    } else if it.Kind == syntax.ItemKind.Defaults {
+        let kind_ref = ir.PutBytes(p, syntax.AstGetBytes(a, it.Name))
+        for bi in 0u32..it.BodyCount {
+            let bit = a.Items[a.ItemRefs[(it.BodyStart + bi) as usize] as usize]
+            if bit.Kind == syntax.ItemKind.Attr && bit.ExprIdx != syntax.AST_NONE && c.ModDefaultCount < MAX_MOD_DEFAULTS {
+                let ei = resolve_expr_with_comp(c, a, p, bit.ExprIdx, 0u32)
+                if ei != ir.NONE_IDX {
+                    c.ModDefaults[c.ModDefaultCount] = ModDefaultAttr.{
+                        KindName: kind_ref,
+                        AttrName: ir.PutBytes(p, syntax.AstGetBytes(a, bit.Name)),
+                        ExprIdx: ei,
+                    }
+                    c.ModDefaultCount = c.ModDefaultCount + 1
+                }
+            }
+        }
+    } else if it.Kind == syntax.ItemKind.Template {
+        let nm = syntax.AstGetBytes(a, it.Name)
+        if mod_has_dup_sym(c, p, alias_ref, nm) {
+            diag.AddError(ds, "EUS2103", "duplicate symbol in workflow module")
+            return
+        }
+        if c.ModTemplateCount < MAX_MOD_TEMPLATES {
+            var tpl = ModTemplateSym.{ ModAlias: alias_ref, Name: ir.PutBytes(p, nm), ModIdx: mod_idx, ItemIdx: item_idx, ParamCount: 0 }
+            for pi in 0u32..it.ParamCount {
+                if tpl.ParamCount < MAX_TPL_PARAMS {
+                    let prm = a.Params[(it.ParamStart + pi) as usize]
+                    tpl.ParamNames[tpl.ParamCount] = ir.PutBytes(p, syntax.AstGetBytes(a, prm.Name))
+                    tpl.ParamCount = tpl.ParamCount + 1
+                }
+            }
+            c.ModTemplates[c.ModTemplateCount] = tpl
+            c.ModTemplateCount = c.ModTemplateCount + 1
+        }
+    }
+}
+
+func import_module_symbols(c: &mut Compiler, p: &mut ir.Program, ds: &mut diag.DiagSlab, mod_idx: usize, alias_b: []u8, depth: u32) {
+    if depth > 16u32 || mod_idx >= c.mods.Count { return }
+    let src = ModTableGetSource(c.mods, mod_idx)
+    let path_s = str.from_bytes(c.mods.Mods[mod_idx].RelPath[0..c.mods.Mods[mod_idx].RelPathLen])
+    if !syntax.ParseAndDecode(path_s, src, &mut g_mod_ast, ds) {
+        return
+    }
+    let alias_ref = ir.PutBytes(p, alias_b)
+    // Collect any transitive module imports first before g_mod_ast is reused.
+    var sub_mods: [8]usize
+    var sub_aliases: [8][64]u8
+    var sub_alens: [8]usize
+    var sub_cnt = 0usize
+    for i in 0u32..g_mod_ast.RootCount {
+        let item_idx = g_mod_ast.ItemRefs[(g_mod_ast.RootStart + i) as usize]
+        let it = g_mod_ast.Items[item_idx as usize]
+        if it.Kind == syntax.ItemKind.Use {
+            let ub = syntax.AstGetBytes(&g_mod_ast, it.Name)
+            if !ModIsBuiltinOrDialect(c.reg, ub) && sub_cnt < 8 {
+                let dep = ModTableFind(c.mods, ub)
+                if dep >= 0 {
+                    sub_mods[sub_cnt] = dep as usize
+                    if it.Alias.Len > 0 {
+                        sub_alens[sub_cnt] = mod_copy_b(sub_aliases[sub_cnt][0..64], syntax.AstGetBytes(&g_mod_ast, it.Alias))
+                    } else {
+                        sub_alens[sub_cnt] = mod_copy_b(sub_aliases[sub_cnt][0..64], mod_default_alias_for(ub))
+                    }
+                    sub_cnt = sub_cnt + 1
+                }
+            }
+        }
+    }
+    for k in 0usize..sub_cnt {
+        import_module_symbols(c, p, ds, sub_mods[k], sub_aliases[k][0..sub_alens[k]], depth + 1u32)
+    }
+    // Re-parse this module into g_mod_ast if transitive imports overwrote it.
+    if sub_cnt > 0 {
+        if !syntax.ParseAndDecode(path_s, src, &mut g_mod_ast, ds) { return }
+    }
+    for i in 0u32..g_mod_ast.RootCount {
+        let item_idx = g_mod_ast.ItemRefs[(g_mod_ast.RootStart + i) as usize]
+        let it = g_mod_ast.Items[item_idx as usize]
+        if it.Kind == syntax.ItemKind.Let || it.Kind == syntax.ItemKind.Fn ||
+           it.Kind == syntax.ItemKind.Defaults || it.Kind == syntax.ItemKind.Template {
+            register_decl_from_ast(c, &g_mod_ast, p, ds, alias_ref, mod_idx as i32, item_idx)
+        }
+    }
+}
+
 func resolve_dialect(c: &Compiler, p: &ir.Program, prefix: []u8) -> ir.StrId {
     if prefix.len == 0 {
         return ir.EmptyStr()
@@ -467,6 +798,7 @@ func apply_telemetry_block(c: &Compiler, p: &mut ir.Program, start: u32, count: 
 
 func lower_block_items(
     c: &mut Compiler,
+    a: &syntax.AstSlab,
     p: &mut ir.Program,
     ds: &mut diag.DiagSlab,
     reg_idx: u32,
@@ -494,76 +826,87 @@ func lower_block_items(
     let is_seq = p.Regions[reg_idx as usize].Kind == ir.RegionKind.Seq
 
     for i in 0u32..item_count {
-        let it = c.ast.Items[c.ast.ItemRefs[(item_start + i) as usize] as usize]
+        let item_idx = a.ItemRefs[(item_start + i) as usize]
+        let it = a.Items[item_idx as usize]
         if it.Kind == syntax.ItemKind.Use {
-            let prov_bytes = syntax.AstGetBytes(c.ast, it.Name)
-            if !dialect.HasDialect(c.reg, prov_bytes) {
-                diag.Add(ds, "EUS1101", diag.Severity.Error, "unknown dialect in use declaration", "", syntax.AstGetStr(c.ast, c.ast.FilePath), it.Span.StartByte, it.Span.EndByte, it.Span.StartLine, it.Span.StartCol, it.Span.EndLine, it.Span.EndCol)
+            let prov_bytes = syntax.AstGetBytes(a, it.Name)
+            if dialect.HasDialect(c.reg, prov_bytes) {
+                let prov = ir.PutBytes(p, prov_bytes)
+                var alias = prov
+                if it.Alias.Len > 0 {
+                    alias = ir.PutBytes(p, syntax.AstGetBytes(a, it.Alias))
+                }
+                if c.UsedAliasCount < 64 {
+                    c.UsedDialects[c.UsedDialectCount] = prov
+                    c.UsedAliases[c.UsedAliasCount] = alias
+                    c.UsedDialectCount = c.UsedDialectCount + 1
+                    c.UsedAliasCount = c.UsedAliasCount + 1
+                }
+                let _ = ir.AllocDialect(p, prov, ir.PutStr(p, "1"))
+            } else {
+                let midx = ModTableFind(c.mods, prov_bytes)
+                if midx >= 0 {
+                    var ab = mod_default_alias_for(prov_bytes)
+                    if it.Alias.Len > 0 { ab = syntax.AstGetBytes(a, it.Alias) }
+                    import_module_symbols(c, p, ds, midx as usize, ab, 0u32)
+                } else {
+                    diag.Add(ds, "EUS2102", diag.Severity.Error, "missing workflow module or unknown dialect in use declaration", "", syntax.AstGetStr(a, a.FilePath), it.Span.StartByte, it.Span.EndByte, it.Span.StartLine, it.Span.StartCol, it.Span.EndLine, it.Span.EndCol)
+                }
             }
-            let prov = ir.PutBytes(p, prov_bytes)
-            var alias = prov
-            if it.Alias.Len > 0 {
-                alias = ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Alias))
-            }
-            if c.UsedAliasCount < 64 {
-                c.UsedDialects[c.UsedDialectCount] = prov
-                c.UsedAliases[c.UsedAliasCount] = alias
-                c.UsedDialectCount = c.UsedDialectCount + 1
-                c.UsedAliasCount = c.UsedAliasCount + 1
-            }
-            let _ = ir.AllocDialect(p, prov, ir.PutStr(p, "1"))
         } else if it.Kind == syntax.ItemKind.Param {
-            let ti = ast_to_ir_type(c.ast, p, it.TypeIdx)
+            let ti = ast_to_ir_type(a, p, it.TypeIdx)
             let has_def = it.ExprIdx != syntax.AST_NONE
             var def_idx = ir.NONE_IDX
             if has_def {
-                def_idx = ast_to_ir_value(c.ast, p, it.ExprIdx)
+                def_idx = ast_to_ir_value(a, p, it.ExprIdx)
             }
             let _ = ir.AllocParam(p, ir.Parameter.{
-                Name: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Name)),
+                Name: ir.PutBytes(p, syntax.AstGetBytes(a, it.Name)),
                 TypeIdx: ti,
                 HasDefault: has_def,
                 DefaultIdx: def_idx,
                 Origin: ir.EmptyOrigin(),
             })
-        } else if it.Kind == syntax.ItemKind.Let {
-            if c.LetCount < 512 {
-                c.Lets[c.LetCount] = LetEntry.{ Name: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Name)), ExprIdx: it.ExprIdx }
+        } else if it.Kind == syntax.ItemKind.Let || it.Kind == syntax.ItemKind.Fn ||
+                  it.Kind == syntax.ItemKind.Defaults || it.Kind == syntax.ItemKind.Template {
+            if it.Kind == syntax.ItemKind.Let && c.LetCount < 512 {
+                c.Lets[c.LetCount] = LetEntry.{ Name: ir.PutBytes(p, syntax.AstGetBytes(a, it.Name)), ExprIdx: it.ExprIdx }
                 c.LetCount = c.LetCount + 1
             }
+            register_decl_from_ast(c, a, p, ds, ir.EmptyStr(), -1, item_idx)
         } else if it.Kind == syntax.ItemKind.Attr {
-            let k = syntax.AstGetStr(c.ast, it.Name)
+            let k = syntax.AstGetStr(a, it.Name)
             if k == "timeout" && it.ExprIdx != syntax.AST_NONE {
-                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                let ex = a.Exprs[it.ExprIdx as usize]
                 if ex.LitKind == syntax.LitKind.Duration {
                     reg_controls.HasTimeout = true
                     reg_controls.TimeoutNs = ex.IntVal
                 }
             } else if k == "budget" && it.ExprIdx != syntax.AST_NONE {
-                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                let ex = a.Exprs[it.ExprIdx as usize]
                 if ex.LitKind == syntax.LitKind.Money {
                     reg_controls.HasBudget = true
                     reg_controls.BudgetMicros = ex.IntVal
                     reg_controls.BudgetCurrency = ir.PutStr(p, "USD")
                 }
             } else if k == "concurrency" && it.ExprIdx != syntax.AST_NONE {
-                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                let ex = a.Exprs[it.ExprIdx as usize]
                 if ex.LitKind == syntax.LitKind.Int {
                     reg_controls.HasConcurrency = true
                     reg_controls.Concurrency = ex.IntVal as i32
                 }
             } else if (k == "when" || k == "condition") && it.ExprIdx != syntax.AST_NONE {
                 reg_controls.HasCondition = true
-                reg_controls.ConditionIdx = ast_to_ir_expr(c.ast, p, it.ExprIdx, 0)
+                reg_controls.ConditionIdx = resolve_expr_with_comp(c, a, p, it.ExprIdx, 0u32)
             } else if k == "max" && it.ExprIdx != syntax.AST_NONE {
-                let ex = c.ast.Exprs[it.ExprIdx as usize]
+                let ex = a.Exprs[it.ExprIdx as usize]
                 if ex.LitKind == syntax.LitKind.Int {
                     p.Regions[reg_idx as usize].MaxBound = ex.IntVal as i32
                 }
             } else if it.ExprIdx != syntax.AST_NONE && attr_cnt < 128 {
-                let ae = ast_to_ir_expr(c.ast, p, it.ExprIdx, 0)
+                let ae = resolve_expr_with_comp(c, a, p, it.ExprIdx, 0u32)
                 if ae != ir.NONE_IDX {
-                    let ai = ir.AllocAttr(p, ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Name)), ae)
+                    let ai = ir.AllocAttr(p, ir.PutBytes(p, syntax.AstGetBytes(a, it.Name)), ae)
                     if ai != ir.NONE_IDX {
                         attrs[attr_cnt] = ai
                         attr_cnt = attr_cnt + 1
@@ -575,17 +918,17 @@ func lower_block_items(
             let seg = b"for_each"
             let rid = join_id(p, prefix, seg)
             let child_idx = ir.AllocRegion(p, ir.Region.{
-                ID: rid, Kind: ir.RegionKind.Matrix, Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Alias)),
-                BindVar: ir.PutBytes(p, syntax.AstGetBytes(c.ast, it.Alias)),
+                ID: rid, Kind: ir.RegionKind.Matrix, Label: ir.PutBytes(p, syntax.AstGetBytes(a, it.Alias)),
+                BindVar: ir.PutBytes(p, syntax.AstGetBytes(a, it.Alias)),
                 NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0, ReadStart: 0, ReadCount: 0,
                 ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(), ConfigStart: 0, ConfigCount: 0,
                 ExportStart: 0, ExportCount: 0, HasCollection: it.ExprIdx != syntax.AST_NONE,
-                CollectionIdx: ast_to_ir_expr(c.ast, p, it.ExprIdx, 0), MaxBound: 0,
+                CollectionIdx: resolve_expr_with_comp(c, a, p, it.ExprIdx, 0u32), MaxBound: 0,
                 HasSeed: false, SeedIdx: ir.NONE_IDX, HasYield: false, YieldIdx: ir.NONE_IDX, HasExitCond: false, ExitCondIdx: ir.NONE_IDX,
             })
             if child_idx != ir.NONE_IDX {
                 var cctrl = ir.EmptyControls()
-                let _ = lower_block_items(c, p, ds, child_idx, rid, it.BodyStart, it.BodyCount, &mut cctrl, depth + 1)
+                let _ = lower_block_items(c, a, p, ds, child_idx, rid, it.BodyStart, it.BodyCount, &mut cctrl, depth + 1)
                 p.Regions[child_idx as usize].Controls = cctrl
                 if child_cnt < 128 {
                     children[child_cnt] = child_idx
@@ -597,23 +940,23 @@ func lower_block_items(
                 last_node_id = rid
             }
         } else if it.Kind == syntax.ItemKind.ExprItem && it.ExprIdx != syntax.AST_NONE {
-            let ex = c.ast.Exprs[it.ExprIdx as usize]
+            let ex = a.Exprs[it.ExprIdx as usize]
             if ex.Kind == syntax.ExprKind.Pipe {
                 // Lower pipe chain head |> step |> step ...
                 var prev_id = ir.EmptyStr()
                 if ex.Left != syntax.AST_NONE {
-                    prev_id = lower_expr_node(c, p, ds, reg_idx, prefix, ex.Left, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
+                    prev_id = lower_expr_node(c, a, p, ds, reg_idx, prefix, ex.Left, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
                     if is_seq && last_node_id.Len > 0 && prev_id.Len > 0 {
                         edge_cnt = add_edge_to_region(p, reg_idx, last_node_id, prev_id, ir.EdgeKind.RequiresSuccess, edges[0..256], edge_cnt)
                     }
                     last_node_id = prev_id
                 }
                 for si in 0u32..ex.ArgCount {
-                    let ps = c.ast.PipeSteps[(ex.ArgStart + si) as usize]
+                    let ps = a.PipeSteps[(ex.ArgStart + si) as usize]
                     var next_last = ir.EmptyStr()
                     for ti in 0u32..ps.TargetCount {
-                        let te = c.ast.ExprRefs[(ps.TargetStart + ti) as usize]
-                        let tid = lower_expr_node(c, p, ds, reg_idx, prefix, te, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
+                        let te = a.ExprRefs[(ps.TargetStart + ti) as usize]
+                        let tid = lower_expr_node(c, a, p, ds, reg_idx, prefix, te, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
                         if prev_id.Len > 0 && tid.Len > 0 {
                             edge_cnt = add_edge_to_region(p, reg_idx, prev_id, tid, ir.EdgeKind.Pipe, edges[0..256], edge_cnt)
                         }
@@ -623,7 +966,7 @@ func lower_block_items(
                     last_node_id = prev_id
                 }
             } else {
-                let nid = lower_expr_node(c, p, ds, reg_idx, prefix, it.ExprIdx, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
+                let nid = lower_expr_node(c, a, p, ds, reg_idx, prefix, it.ExprIdx, &mut nodes, &mut node_cnt, &mut children, &mut child_cnt, &mut edges, &mut edge_cnt, depth + 1)
                 if nid.Len > 0 {
                     if is_seq && last_node_id.Len > 0 && !ir.StrEq(p, last_node_id, nid) {
                         edge_cnt = add_edge_to_region(p, reg_idx, last_node_id, nid, ir.EdgeKind.RequiresSuccess, edges[0..256], edge_cnt)
@@ -662,6 +1005,7 @@ func lower_block_items(
 
 func lower_expr_node(
     c: &mut Compiler,
+    a: &syntax.AstSlab,
     p: &mut ir.Program,
     ds: &mut diag.DiagSlab,
     reg_idx: u32,
@@ -675,11 +1019,11 @@ func lower_expr_node(
     edge_cnt: &mut usize,
     depth: u32,
 ) -> ir.StrId {
-    if ei == syntax.AST_NONE || (ei as usize) >= c.ast.ExprCount || depth > 64 {
+    if ei == syntax.AST_NONE || (ei as usize) >= a.ExprCount || depth > 64 {
         return ir.EmptyStr()
     }
-    let ex = c.ast.Exprs[ei as usize]
-    let kind_raw = syntax.AstGetBytes(c.ast, ex.Name)
+    let ex = a.Exprs[ei as usize]
+    let kind_raw = syntax.AstGetBytes(a, ex.Name)
     let kind_str = str.from_bytes(kind_raw)
 
     // Lifecycle / telemetry / cache control blocks.
@@ -695,22 +1039,90 @@ func lower_expr_node(
         return ir.EmptyStr()
     }
 
+    // Check if this Call/Block invokes an imported or local `template`.
+    if ex.Kind == syntax.ExprKind.Call || (ex.Kind == syntax.ExprKind.Block && ex.IntVal == 0) {
+        var matched_tpl: i32 = -1
+        var ti = c.ModTemplateCount
+        while ti > 0 {
+            ti = ti - 1
+            if match_sym_ref(p, c.ModTemplates[ti].ModAlias, c.ModTemplates[ti].Name, kind_raw) {
+                matched_tpl = ti as i32
+                break
+            }
+        }
+        if matched_tpl >= 0 {
+            let tpl = c.ModTemplates[matched_tpl as usize]
+            let prev_binds = c.ParamBindCount
+            let arg_start = if ex.Kind == syntax.ExprKind.Call { ex.ArgStart } else { ex.AuxStart }
+            let arg_cnt = if ex.Kind == syntax.ExprKind.Call { ex.ArgCount } else { ex.AuxCount }
+            for ai in 0u32..arg_cnt {
+                let arg = a.Args[(arg_start + ai) as usize]
+                let vidx = resolve_expr_with_comp(c, a, p, arg.ExprIdx, 0u32)
+                var pname = ir.EmptyStr()
+                if arg.Name.Len > 0 {
+                    pname = ir.PutBytes(p, syntax.AstGetBytes(a, arg.Name))
+                } else if (ai as usize) < tpl.ParamCount {
+                    pname = tpl.ParamNames[ai as usize]
+                }
+                if pname.Len > 0 && vidx != ir.NONE_IDX && c.ParamBindCount < 32 {
+                    c.ParamBinds[c.ParamBindCount] = ParamBind.{ Name: pname, ExprIdx: vidx }
+                    c.ParamBindCount = c.ParamBindCount + 1
+                }
+            }
+            // Lower template body inside a dedicated child Group region so template nodes compose cleanly.
+            c.RegionSeqCounter = c.RegionSeqCounter + 1u32
+            var tseg: [128]u8
+            var tseg_n = sanitize_segment(ir.GetBytes(p, tpl.Name), tseg[0..128])
+            let trid = join_id(p, prefix, tseg[0..tseg_n])
+            let child_idx = ir.AllocRegion(p, ir.Region.{
+                ID: trid, Kind: ir.RegionKind.Seq, Label: tpl.Name,
+                BindVar: ir.EmptyStr(), NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0,
+                ReadStart: 0, ReadCount: 0, ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(),
+                ConfigStart: 0, ConfigCount: 0, ExportStart: 0, ExportCount: 0,
+                HasCollection: false, CollectionIdx: ir.NONE_IDX, MaxBound: 0,
+                HasSeed: false, SeedIdx: ir.NONE_IDX, HasYield: false, YieldIdx: ir.NONE_IDX,
+                HasExitCond: false, ExitCondIdx: ir.NONE_IDX,
+            })
+            if child_idx != ir.NONE_IDX {
+                var tctrl = ir.EmptyControls()
+                if tpl.ModIdx < 0 {
+                    let tit = a.Items[tpl.ItemIdx as usize]
+                    let _ = lower_block_items(c, a, p, ds, child_idx, trid, tit.BodyStart, tit.BodyCount, &mut tctrl, depth + 1)
+                } else {
+                    let msrc = ModTableGetSource(c.mods, tpl.ModIdx as usize)
+                    let mpath = str.from_bytes(c.mods.Mods[tpl.ModIdx as usize].RelPath[0..c.mods.Mods[tpl.ModIdx as usize].RelPathLen])
+                    if syntax.ParseAndDecode(mpath, msrc, &mut g_mod_tpl_ast, ds) {
+                        let tit = g_mod_tpl_ast.Items[tpl.ItemIdx as usize]
+                        let _ = lower_block_items(c, &g_mod_tpl_ast, p, ds, child_idx, trid, tit.BodyStart, tit.BodyCount, &mut tctrl, depth + 1)
+                    }
+                }
+                p.Regions[child_idx as usize].Controls = tctrl
+                if *child_cnt < 128 {
+                    children[*child_cnt] = child_idx
+                    *child_cnt = *child_cnt + 1
+                }
+            }
+            c.ParamBindCount = prev_binds
+            return trid
+        }
+    }
+
     // Region kinds.
     if ex.Kind == syntax.ExprKind.Block && dialect.IsCoreRegionKind(kind_str) {
         var seg_buf: [128]u8
         var seg_len = 0usize
         if ex.Label.Len > 0 {
-            seg_len = sanitize_segment(syntax.AstGetBytes(c.ast, ex.Label), seg_buf[0..128])
+            seg_len = sanitize_segment(syntax.AstGetBytes(a, ex.Label), seg_buf[0..128])
         } else {
             seg_len = sanitize_segment(kind_raw, seg_buf[0..128])
         }
         let rid = join_id(p, prefix, seg_buf[0..seg_len])
         if p.Metadata.Name.Len == 0 && ex.Label.Len > 0 {
-            p.Metadata.Name = ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label))
+            p.Metadata.Name = ir.PutBytes(p, syntax.AstGetBytes(a, ex.Label))
         }
         let rkind = region_kind_for(kind_str)
         let child_idx = ir.AllocRegion(p, ir.Region.{
-            ID: rid, Kind: rkind, Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)),
+            ID: rid, Kind: rkind, Label: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Label)),
             BindVar: ir.EmptyStr(), NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0,
             ReadStart: 0, ReadCount: 0, ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(),
             ConfigStart: 0, ConfigCount: 0, ExportStart: 0, ExportCount: 0,
@@ -722,16 +1134,16 @@ func lower_expr_node(
             var rctrl = ir.EmptyControls()
             // Apply block args (e.g. scatter(max = 8), loop(max = 5)).
             for ai in 0u32..ex.AuxCount {
-                let arg = c.ast.Args[(ex.AuxStart + ai) as usize]
-                if arg.Name.Len > 0 && syntax.AstStrEqLit(c.ast, arg.Name, "max") && arg.ExprIdx != syntax.AST_NONE {
-                    p.Regions[child_idx as usize].MaxBound = c.ast.Exprs[arg.ExprIdx as usize].IntVal as i32
+                let arg = a.Args[(ex.AuxStart + ai) as usize]
+                if arg.Name.Len > 0 && syntax.AstStrEqLit(a, arg.Name, "max") && arg.ExprIdx != syntax.AST_NONE {
+                    p.Regions[child_idx as usize].MaxBound = a.Exprs[arg.ExprIdx as usize].IntVal as i32
                 }
             }
             if ex.Kind == syntax.ExprKind.Loop && ex.Right != syntax.AST_NONE {
                 p.Regions[child_idx as usize].HasExitCond = true
-                p.Regions[child_idx as usize].ExitCondIdx = ast_to_ir_expr(c.ast, p, ex.Right, 0)
+                p.Regions[child_idx as usize].ExitCondIdx = resolve_expr_with_comp(c, a, p, ex.Right, 0u32)
             }
-            let _ = lower_block_items(c, p, ds, child_idx, rid, ex.ArgStart, ex.ArgCount, &mut rctrl, depth + 1)
+            let _ = lower_block_items(c, a, p, ds, child_idx, rid, ex.ArgStart, ex.ArgCount, &mut rctrl, depth + 1)
             p.Regions[child_idx as usize].Controls = rctrl
             // Promote scatter(max = N) { from = [...] } into a collection-backed region.
             if rkind == ir.RegionKind.Scatter && !p.Regions[child_idx as usize].HasCollection {
@@ -752,7 +1164,7 @@ func lower_expr_node(
                 *child_cnt = *child_cnt + 1
             }
             if ex.Label.Len > 0 {
-                record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)), rid, child_idx)
+                record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(a, ex.Label)), rid, child_idx)
             }
         }
         return rid
@@ -761,29 +1173,29 @@ func lower_expr_node(
         var seg_buf: [128]u8
         var seg_len = 0usize
         if ex.Label.Len > 0 {
-            seg_len = sanitize_segment(syntax.AstGetBytes(c.ast, ex.Label), seg_buf[0..128])
+            seg_len = sanitize_segment(syntax.AstGetBytes(a, ex.Label), seg_buf[0..128])
         } else {
             seg_len = sanitize_segment(b"loop", seg_buf[0..128])
         }
         let rid = join_id(p, prefix, seg_buf[0..seg_len])
         let child_idx = ir.AllocRegion(p, ir.Region.{
-            ID: rid, Kind: ir.RegionKind.Loop, Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)),
+            ID: rid, Kind: ir.RegionKind.Loop, Label: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Label)),
             BindVar: ir.EmptyStr(), NodeStart: 0, NodeCount: 0, EdgeStart: 0, EdgeCount: 0,
             ReadStart: 0, ReadCount: 0, ChildStart: 0, ChildCount: 0, Controls: ir.EmptyControls(),
             ConfigStart: 0, ConfigCount: 0, ExportStart: 0, ExportCount: 0,
             HasCollection: false, CollectionIdx: ir.NONE_IDX, MaxBound: 0,
             HasSeed: false, SeedIdx: ir.NONE_IDX, HasYield: false, YieldIdx: ir.NONE_IDX,
-            HasExitCond: ex.Right != syntax.AST_NONE, ExitCondIdx: ast_to_ir_expr(c.ast, p, ex.Right, 0),
+            HasExitCond: ex.Right != syntax.AST_NONE, ExitCondIdx: resolve_expr_with_comp(c, a, p, ex.Right, 0u32),
         })
         if child_idx != ir.NONE_IDX {
             var rctrl = ir.EmptyControls()
             for ai in 0u32..ex.AuxCount {
-                let arg = c.ast.Args[(ex.AuxStart + ai) as usize]
-                if arg.Name.Len > 0 && syntax.AstStrEqLit(c.ast, arg.Name, "max") && arg.ExprIdx != syntax.AST_NONE {
-                    let mex = c.ast.Exprs[arg.ExprIdx as usize]
+                let arg = a.Args[(ex.AuxStart + ai) as usize]
+                if arg.Name.Len > 0 && syntax.AstStrEqLit(a, arg.Name, "max") && arg.ExprIdx != syntax.AST_NONE {
+                    let mex = a.Exprs[arg.ExprIdx as usize]
                     var mval = mex.IntVal as i32
                     if mex.Kind == syntax.ExprKind.Ident {
-                        let mname = syntax.AstGetBytes(c.ast, mex.Name)
+                        let mname = syntax.AstGetBytes(a, mex.Name)
                         for pi in 0usize..p.ParamCount {
                             let pb = ir.GetBytes(p, p.Params[pi].Name)
                             if pb.len == mname.len {
@@ -798,14 +1210,14 @@ func lower_expr_node(
                     p.Regions[child_idx as usize].MaxBound = mval
                 }
             }
-            let _ = lower_block_items(c, p, ds, child_idx, rid, ex.ArgStart, ex.ArgCount, &mut rctrl, depth + 1)
+            let _ = lower_block_items(c, a, p, ds, child_idx, rid, ex.ArgStart, ex.ArgCount, &mut rctrl, depth + 1)
             p.Regions[child_idx as usize].Controls = rctrl
             if *child_cnt < 128 {
                 children[*child_cnt] = child_idx
                 *child_cnt = *child_cnt + 1
             }
             if ex.Label.Len > 0 {
-                record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)), rid, child_idx)
+                record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(a, ex.Label)), rid, child_idx)
             }
         }
         return rid
@@ -830,7 +1242,7 @@ func lower_expr_node(
     var seg_buf: [128]u8
     var seg_len = 0usize
     if ex.Label.Len > 0 {
-        seg_len = sanitize_segment(syntax.AstGetBytes(c.ast, ex.Label), seg_buf[0..128])
+        seg_len = sanitize_segment(syntax.AstGetBytes(a, ex.Label), seg_buf[0..128])
     } else {
         c.NodeSeqCounter = c.NodeSeqCounter + 1u32
         seg_len = sanitize_segment(kind_raw, seg_buf[0..128])
@@ -845,11 +1257,11 @@ func lower_expr_node(
 
     if ex.Kind == syntax.ExprKind.Block && ex.IntVal != 0 {
         for bi in 0u32..ex.ArgCount {
-            let bit = c.ast.Items[c.ast.ItemRefs[(ex.ArgStart + bi) as usize] as usize]
+            let bit = a.Items[a.ItemRefs[(ex.ArgStart + bi) as usize] as usize]
             if bit.Kind == syntax.ItemKind.After {
                 for di in 0u32..bit.BodyCount {
                     if after_cnt < 32 {
-                        after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(c.ast, c.ast.StrRefs[(bit.BodyStart + di) as usize]))
+                        after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(a, a.StrRefs[(bit.BodyStart + di) as usize]))
                         after_cnt = after_cnt + 1
                     }
                 }
@@ -861,49 +1273,89 @@ func lower_expr_node(
                 }
                 if bit.ExprIdx != syntax.AST_NONE {
                     ctrl.HasFallback = true
-                    let fex = c.ast.Exprs[bit.ExprIdx as usize]
+                    let fex = a.Exprs[bit.ExprIdx as usize]
                     ctrl.FallbackDialect = ir.PutStr(p, "core")
-                    ctrl.FallbackName = ir.PutBytes(p, syntax.AstGetBytes(c.ast, fex.Name))
+                    ctrl.FallbackName = ir.PutBytes(p, syntax.AstGetBytes(a, fex.Name))
                 }
             } else if bit.Kind == syntax.ItemKind.Attr && bit.ExprIdx != syntax.AST_NONE {
-                let ak = syntax.AstGetStr(c.ast, bit.Name)
-                let aex = c.ast.Exprs[bit.ExprIdx as usize]
+                let ak = syntax.AstGetStr(a, bit.Name)
+                let aex = a.Exprs[bit.ExprIdx as usize]
+                let ie = resolve_expr_with_comp(c, a, p, bit.ExprIdx, 0u32)
                 if ak == "cache" {
                     ctrl.HasCache = true
-                    if aex.Kind == syntax.ExprKind.Lit && aex.LitKind == syntax.LitKind.Bool && !aex.BoolVal {
-                        ctrl.HasCache = false
+                    if ie != ir.NONE_IDX && p.Exprs[ie as usize].Kind == ir.ExprKind.Literal && p.Exprs[ie as usize].LitIdx != ir.NONE_IDX {
+                        let lv = p.Values[p.Exprs[ie as usize].LitIdx as usize]
+                        if lv.Kind == ir.ValueKind.Bool && !lv.BoolVal { ctrl.HasCache = false }
                     }
-                } else if ak == "retry" && aex.LitKind == syntax.LitKind.Int && aex.IntVal > 0 {
-                    ctrl.HasRetry = true
-                    ctrl.RetryAdditional = aex.IntVal as u32
-                } else if ak == "timeout" && aex.LitKind == syntax.LitKind.Duration {
-                    ctrl.HasTimeout = true
-                    ctrl.TimeoutNs = aex.IntVal
-                } else if ak == "budget" && aex.LitKind == syntax.LitKind.Money {
-                    ctrl.HasBudget = true
-                    ctrl.BudgetMicros = aex.IntVal
-                    ctrl.BudgetCurrency = ir.PutStr(p, "USD")
+                } else if ak == "retry" && ie != ir.NONE_IDX && p.Exprs[ie as usize].Kind == ir.ExprKind.Literal && p.Exprs[ie as usize].LitIdx != ir.NONE_IDX {
+                    let lv = p.Values[p.Exprs[ie as usize].LitIdx as usize]
+                    if lv.Kind == ir.ValueKind.Int && lv.IntVal > 0 {
+                        ctrl.HasRetry = true
+                        ctrl.RetryAdditional = lv.IntVal as u32
+                    }
+                } else if ak == "timeout" && ie != ir.NONE_IDX && p.Exprs[ie as usize].Kind == ir.ExprKind.Literal && p.Exprs[ie as usize].LitIdx != ir.NONE_IDX {
+                    let lv = p.Values[p.Exprs[ie as usize].LitIdx as usize]
+                    if lv.Kind == ir.ValueKind.Duration {
+                        ctrl.HasTimeout = true
+                        ctrl.TimeoutNs = lv.DurationNs
+                    }
+                } else if ak == "budget" && ie != ir.NONE_IDX && p.Exprs[ie as usize].Kind == ir.ExprKind.Literal && p.Exprs[ie as usize].LitIdx != ir.NONE_IDX {
+                    let lv = p.Values[p.Exprs[ie as usize].LitIdx as usize]
+                    if lv.Kind == ir.ValueKind.Money {
+                        ctrl.HasBudget = true
+                        ctrl.BudgetMicros = lv.MoneyMicros
+                        ctrl.BudgetCurrency = ir.PutStr(p, "USD")
+                    }
                 } else if ak == "when" || ak == "condition" {
                     ctrl.HasCondition = true
-                    ctrl.ConditionIdx = ast_to_ir_expr(c.ast, p, bit.ExprIdx, 0)
+                    ctrl.ConditionIdx = ie
                 } else if ak == "after" {
                     if aex.Kind == syntax.ExprKind.List {
                         for li in 0u32..aex.ArgCount {
-                            let lex = c.ast.Exprs[c.ast.ExprRefs[(aex.ArgStart + li) as usize] as usize]
+                            let lex = a.Exprs[a.ExprRefs[(aex.ArgStart + li) as usize] as usize]
                             if after_cnt < 32 {
-                                after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(c.ast, lex.Name))
+                                after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(a, lex.Name))
                                 after_cnt = after_cnt + 1
                             }
                         }
                     } else if after_cnt < 32 {
-                        after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(c.ast, aex.Name))
+                        after_deps[after_cnt] = ir.PutBytes(p, syntax.AstGetBytes(a, aex.Name))
                         after_cnt = after_cnt + 1
                     }
                 }
-                let ie = ast_to_ir_expr(c.ast, p, bit.ExprIdx, 0)
                 if ie != ir.NONE_IDX {
-                    let _ = ir.AllocAttr(p, ir.PutBytes(p, syntax.AstGetBytes(c.ast, bit.Name)), ie)
+                    let _ = ir.AllocAttr(p, ir.PutBytes(p, syntax.AstGetBytes(a, bit.Name)), ie)
                     cfg_count = cfg_count + 1u32
+                }
+            }
+        }
+    }
+
+    // Inherit matching `defaults <kind>` attributes from local file or imported modules.
+    for di in 0usize..c.ModDefaultCount {
+        let def = c.ModDefaults[di]
+        let dk = ir.GetBytes(p, def.KindName)
+        let matches_kind = mod_bytes_eq(dk, kind_raw) || mod_bytes_eq(dk, ir.GetBytes(p, name_ref))
+        if !matches_kind { continue }
+        var already = false
+        for ci in 0u32..cfg_count {
+            if ir.StrEq(p, p.Attrs[(cfg_start + ci) as usize].Name, def.AttrName) {
+                already = true
+                break
+            }
+        }
+        if !already {
+            let _ = ir.AllocAttr(p, def.AttrName, def.ExprIdx)
+            cfg_count = cfg_count + 1u32
+            let anm = ir.GetStr(p, def.AttrName)
+            if def.ExprIdx != ir.NONE_IDX && p.Exprs[def.ExprIdx as usize].Kind == ir.ExprKind.Literal && p.Exprs[def.ExprIdx as usize].LitIdx != ir.NONE_IDX {
+                let lv = p.Values[p.Exprs[def.ExprIdx as usize].LitIdx as usize]
+                if anm == "timeout" && lv.Kind == ir.ValueKind.Duration {
+                    ctrl.HasTimeout = true; ctrl.TimeoutNs = lv.DurationNs
+                } else if anm == "budget" && lv.Kind == ir.ValueKind.Money {
+                    ctrl.HasBudget = true; ctrl.BudgetMicros = lv.MoneyMicros; ctrl.BudgetCurrency = ir.PutStr(p, "USD")
+                } else if anm == "cache" && lv.Kind == ir.ValueKind.Bool {
+                    ctrl.HasCache = lv.BoolVal
                 }
             }
         }
@@ -915,6 +1367,8 @@ func lower_expr_node(
         var eff_csv = b""
         if ir.StrEqLit(p, dial_ref, "kuda") {
             eff_csv = dialect.KudaDefaultEffects(ir.GetStr(p, name_ref))
+        } else if ir.StrEqLit(p, dial_ref, "agent") {
+            eff_csv = dialect.AgentDefaultEffects(ir.GetStr(p, name_ref))
         } else {
             eff_csv = dialect.GetKindEffects(c.reg, ir.GetBytes(p, dial_ref), ir.GetBytes(p, name_ref))
         }
@@ -938,7 +1392,7 @@ func lower_expr_node(
     }
 
     let orig = ir.Origin.{
-        File: ir.PutBytes(p, syntax.AstGetBytes(c.ast, c.ast.FilePath)),
+        File: ir.PutBytes(p, syntax.AstGetBytes(a, a.FilePath)),
         StartLine: ex.Span.StartLine,
         StartCol: ex.Span.StartCol,
         EndLine: ex.Span.EndLine,
@@ -949,7 +1403,7 @@ func lower_expr_node(
         KindDialect: dial_ref,
         KindName: name_ref,
         KindVersion: ir.PutStr(p, "1"),
-        Label: ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)),
+        Label: ir.PutBytes(p, syntax.AstGetBytes(a, ex.Label)),
         RegionID: p.Regions[reg_idx as usize].ID,
         InputStart: 0, InputCount: 0,
         OutputStart: 0, OutputCount: 0,
@@ -965,7 +1419,7 @@ func lower_expr_node(
         *node_cnt = *node_cnt + 1
     }
     if ex.Label.Len > 0 {
-        record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(c.ast, ex.Label)), nid, reg_idx)
+        record_sym(c, ir.PutBytes(p, syntax.AstGetBytes(a, ex.Label)), nid, reg_idx)
     }
     for di in 0usize..after_cnt {
         record_after(c, nid, after_deps[di], prefix)
@@ -1135,6 +1589,14 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
                         }
                     } else if aname == "volume" || aname == "volumes" {
                         validate_volume_attr_expr(p, a.ExprIdx, ds)
+                    } else if aname == "max_capability_delta" && (a.ExprIdx as usize) < p.ExprCount {
+                        let ex = p.Exprs[a.ExprIdx as usize]
+                        if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                            let md = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                            if md.len > 0 && !dialect.IsValidCapDeltaMode(md) {
+                                diag.AddError(ds, "EUS1104", "invalid max_capability_delta (expected none, allow-ro, or any)")
+                            }
+                        }
                     }
                 }
             }
@@ -1148,6 +1610,45 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
                     let aname = ir.GetStr(p, a.Name)
                     if !dialect.IsAllowedKudaAttr(kn, aname) {
                         diag.AddError(ds, "EUS1103", "unknown attribute for kuda kind")
+                    } else if aname == "isolation" && (a.ExprIdx as usize) < p.ExprCount {
+                        let ex = p.Exprs[a.ExprIdx as usize]
+                        if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                            let iso = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                            if iso.len > 0 && !dialect.IsValidIsolation(iso) {
+                                diag.AddError(ds, "EUS1104", "invalid isolation mode (expected local, oci, cell, cells, vm, tier2, gvisor, or sealed)")
+                            }
+                        }
+                    } else if aname == "volume" || aname == "volumes" {
+                        validate_volume_attr_expr(p, a.ExprIdx, ds)
+                    } else if aname == "max_capability_delta" && (a.ExprIdx as usize) < p.ExprCount {
+                        let ex = p.Exprs[a.ExprIdx as usize]
+                        if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                            let md = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                            if md.len > 0 && !dialect.IsValidCapDeltaMode(md) {
+                                diag.AddError(ds, "EUS1104", "invalid max_capability_delta (expected none, allow-ro, or any)")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ir.StrEqLit(p, n.KindDialect, "agent") {
+            let kn = ir.GetStr(p, n.KindName)
+            if !dialect.IsAgentKind(kn) {
+                diag.AddError(ds, "EUS1102", "unknown kind in agent dialect")
+            } else {
+                for ai in 0u32..n.ConfigCount {
+                    let a = p.Attrs[(n.ConfigStart + ai) as usize]
+                    let aname = ir.GetStr(p, a.Name)
+                    if !dialect.IsAllowedAgentAttr(kn, aname) {
+                        diag.AddError(ds, "EUS1103", "unknown attribute for agent kind")
+                    } else if aname == "max_capability_delta" && (a.ExprIdx as usize) < p.ExprCount {
+                        let ex = p.Exprs[a.ExprIdx as usize]
+                        if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
+                            let md = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                            if md.len > 0 && !dialect.IsValidCapDeltaMode(md) {
+                                diag.AddError(ds, "EUS1104", "invalid max_capability_delta (expected none, allow-ro, or any)")
+                            }
+                        }
                     } else if aname == "isolation" && (a.ExprIdx as usize) < p.ExprCount {
                         let ex = p.Exprs[a.ExprIdx as usize]
                         if ex.Kind == ir.ExprKind.Literal && ex.LitIdx != ir.NONE_IDX {
@@ -1281,10 +1782,19 @@ func validate_ir(p: &ir.Program, reg: &dialect.Registry, opts: CompileOptions, d
     }
 }
 
-// CompileSource parses, decodes, lowers, and validates Eusocia source bytes into ir.Program.
-func CompileSource(file: str, src: []u8, a: &mut syntax.AstSlab, p: &mut ir.Program, reg: &dialect.Registry, opts: CompileOptions, ds: &mut diag.DiagSlab) -> bool {
+// CompileSourceWithModules parses, decodes, resolves pure in-memory workflow modules, lowers, and validates Eusocia source bytes.
+func CompileSourceWithModules(file: str, src: []u8, a: &mut syntax.AstSlab, p: &mut ir.Program, reg: &dialect.Registry, opts: CompileOptions, mods: &ModuleTable, ds: &mut diag.DiagSlab) -> bool {
     ir.Reset(p)
     diag.Reset(ds)
+    if mods.HasError {
+        diag.AddError(ds, str.from_bytes(mods.ErrCode[0..mods.ErrCodeLen]), str.from_bytes(mods.ErrMsg[0..mods.ErrMsgLen]))
+        return false
+    }
+    if mods.Count > 0 {
+        if !ModValidateGraph(mods, reg, ds) {
+            return false
+        }
+    }
     if !syntax.ParseAndDecode(file, src, a, ds) {
         return false
     }
@@ -1306,17 +1816,23 @@ func CompileSource(file: str, src: []u8, a: &mut syntax.AstSlab, p: &mut ir.Prog
     var comp = Compiler.{
         ast: a,
         reg: reg,
+        mods: mods,
         opts: opts,
         SymCount: 0,
         LetCount: 0,
         AfterCount: 0,
         UsedDialectCount: 0,
         UsedAliasCount: 0,
+        ModLetCount: 0,
+        ModFnCount: 0,
+        ModDefaultCount: 0,
+        ModTemplateCount: 0,
+        ParamBindCount: 0,
         RegionSeqCounter: 0,
         NodeSeqCounter: 0,
     }
     var rctrl = ir.EmptyControls()
-    let _ = lower_block_items(&mut comp, p, ds, root, ir.PutStr(p, "root"), a.RootStart, a.RootCount, &mut rctrl, 0)
+    let _ = lower_block_items(&mut comp, a, p, ds, root, ir.PutStr(p, "root"), a.RootStart, a.RootCount, &mut rctrl, 0)
     p.Regions[root as usize].Controls = rctrl
     resolve_afters(&comp, p, ds)
     if p.Metadata.Name.Len == 0 {
@@ -1324,4 +1840,9 @@ func CompileSource(file: str, src: []u8, a: &mut syntax.AstSlab, p: &mut ir.Prog
     }
     validate_ir(p, reg, opts, ds)
     return !diag.HasErrors(ds)
+}
+
+// CompileSource parses, decodes, lowers, and validates Eusocia source bytes into ir.Program.
+func CompileSource(file: str, src: []u8, a: &mut syntax.AstSlab, p: &mut ir.Program, reg: &dialect.Registry, opts: CompileOptions, ds: &mut diag.DiagSlab) -> bool {
+    return CompileSourceWithModules(file, src, a, p, reg, opts, &g_empty_mod_table, ds)
 }

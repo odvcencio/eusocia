@@ -270,7 +270,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     // 1. Version, doctor, guide, init, new
     var a1: [1]str; a1[0] = "version"
     if !must_ok("version", b, a1[0..1], &mut out_n) { return 1 }
-    if !b_has(g_out[0..out_n], b"eusocia v0.13.1") { return fail("version prefix", g_out[0..out_n]) }
+    if !b_has(g_out[0..out_n], b"eusocia v0.14.0") { return fail("version prefix", g_out[0..out_n]) }
     var doc_args: [4]str; doc_args[0] = "doctor"; doc_args[1] = "--dir"; doc_args[2] = tmp; doc_args[3] = "--format=json"
     if !must_ok("doctor --format=json", b, doc_args[0..4], &mut out_n) { return 1 }
     if !b_has(g_out[0..out_n], b"\"landlock_abi\":") || !b_has(g_out[0..out_n], b"\"version\":") {
@@ -3674,7 +3674,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
         if !b_has(g_out[0..out_n], b"usage: prbot") { return fail("prbot --help output", g_out[0..out_n]) }
         ph[0] = "--version"
         if !must_ok("prbot --version", prbot, ph[0..1], &mut out_n) { return 1 }
-        if !b_has(g_out[0..out_n], b"prbot v0.13.1") { return fail("prbot --version output", g_out[0..out_n]) }
+        if !b_has(g_out[0..out_n], b"prbot v0.14.0") { return fail("prbot --version output", g_out[0..out_n]) }
         var uh: [2]str; uh[0] = "ui"; uh[1] = "--help"
         if !must_ok("eusocia ui --help", b, uh[0..2], &mut out_n) { return 1 }
         if !b_has(g_out[0..out_n], b"usage: eusocia ui") { return fail("eusocia ui --help output", g_out[0..out_n]) }
@@ -4051,6 +4051,329 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
            !b_has(g_out[0..out_n], b"diff truncated: large_notes.txt exceeds 256 KiB cap") ||
            b_has(g_out[0..out_n], b"Binary file large_notes.txt") {
             return fail(">512-line hunk or >256KiB text truncation check failed", g_out[0..out_n])
+        }
+    }
+
+    // 18. v0.14.0 Wave A — All 5 Frontiers E2E:
+    //   18a. Locked pure workflow modules (`use lib.common as c`, `eusocia mod lock|verify`, `--locked`, EUS2101/EUS2102/EUS2104)
+    //   18b. Proof-carrying `prbot race` (`--diff-scope`, `--max-cap-delta`, `--require-verify`, `--require-zero-alloc`,
+    //        `--derive-sandbox`, `--escalate-backend`, `--egress-tape`, signed `proof_summary` provenance + tape)
+    //   18c. Unified `inu.tape/v1` ingestion + `--from-step --fork-models` + Shimu `/forks` & `GET /api/forks`
+    //   18d. Embedded pure-Kuda `eusocia lsp` (live stdio JSON-RPC 2.0 `Content-Length` framed session)
+    //   18e. Institutional Engineering Memory (`eusocia memory index|recall|stats` + `prbot race --memory-db`)
+    {
+        var v14_b: [512]u8
+        let v14_dir = join_p(tmp, b"v14-wave-a", v14_b[0..512])
+        let _ = fs.mkdir_all(v14_dir)
+
+        // 18a. Pure Workflow Modules + Lockfile Verification
+        var mod_dir_b: [560]u8; var mod_lib_b: [580]u8; var mod_f_b: [600]u8
+        let mod_dir = join_p(v14_dir, b"mods", mod_dir_b[0..560])
+        let mod_lib = join_p(mod_dir, b"lib", mod_lib_b[0..580])
+        let _ = fs.mkdir_all(mod_lib)
+        let mod_common = join_p(mod_lib, b"common.eus", mod_f_b[0..600])
+        let _ = fs.write_file(mod_common, b"let MSG = \"mod-ok\"\nfn id(x: String) -> String = x\ndefaults { timeout = 45s }\ntemplate greet(m: String) {\n  core.shell \"hi\" { command = m }\n}\n")
+        var mod_main_b: [600]u8
+        let mod_main = join_p(mod_dir, b"main.eus", mod_main_b[0..600])
+        let _ = fs.write_file(mod_main, b"use core\nuse lib.common as c\npipeline \"mod_e2e\" {\n  c.greet(c.id(c.MSG))\n}\n")
+
+        var mchk: [2]str; mchk[0] = "check"; mchk[1] = mod_main
+        if !must_ok("v0.14 module check", b, mchk[0..2], &mut out_n) { return 1 }
+
+        var mexp: [4]str; mexp[0] = "explain"; mexp[1] = "--format"; mexp[2] = "json"; mexp[3] = mod_main
+        if !must_ok("v0.14 module explain", b, mexp[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"hi") { return fail("module template expansion missing step hi", g_out[0..out_n]) }
+
+        var mlock: [3]str; mlock[0] = "mod"; mlock[1] = "lock"; mlock[2] = mod_main
+        if !must_ok("v0.14 mod lock", b, mlock[0..3], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"locked 1 module(s)") { return fail("mod lock output mismatch", g_out[0..out_n]) }
+
+        var mver: [3]str; mver[0] = "mod"; mver[1] = "verify"; mver[2] = mod_main
+        if !must_ok("v0.14 mod verify", b, mver[0..3], &mut out_n) { return 1 }
+        var mchkl: [3]str; mchkl[0] = "check"; mchkl[1] = "--locked"; mchkl[2] = mod_main
+        if !must_ok("v0.14 check --locked", b, mchkl[0..3], &mut out_n) { return 1 }
+
+        // Tamper lib/common.eus -> EUS2104 fail-closed on both `mod verify` and `check --locked`!
+        let _ = fs.write_file(mod_common, b"let MSG = \"tampered\"\nfn id(x: String) -> String = x\ntemplate greet(m: String) { core.shell \"hi\" { command = m } }\n")
+        if run_cmd(b, mver[0..3], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS2104") {
+            return fail("tampered module should fail mod verify with EUS2104", g_out[0..out_n])
+        }
+        if run_cmd(b, mchkl[0..3], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS2104") {
+            return fail("tampered module should fail check --locked with EUS2104", g_out[0..out_n])
+        }
+
+        // Cyclic module graph -> EUS2101.
+        var cyc_dir_b: [560]u8; var cf1_b: [600]u8; var cf2_b: [600]u8; var cf3_b: [600]u8
+        let cyc_dir = join_p(v14_dir, b"mod-cycle", cyc_dir_b[0..560])
+        let _ = fs.mkdir_all(cyc_dir)
+        let _ = fs.write_file(join_p(cyc_dir, b"a.eus", cf1_b[0..600]), b"use b\nlet A = \"1\"\n")
+        let _ = fs.write_file(join_p(cyc_dir, b"b.eus", cf2_b[0..600]), b"use a\nlet B = \"2\"\n")
+        let cyc_entry = join_p(cyc_dir, b"entry.eus", cf3_b[0..600])
+        let _ = fs.write_file(cyc_entry, b"use core\nuse a\npipeline \"p\" { core.shell \"s\" { command = \"echo ok\" } }\n")
+        mchk[1] = cyc_entry
+        if run_cmd(b, mchk[0..2], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS2101") {
+            return fail("cyclic module should fail with EUS2101", g_out[0..out_n])
+        }
+
+        // Symlink module escape -> EUS2102.
+        var sym_dir_b: [560]u8; var sf1_b: [600]u8; var sf2_b: [600]u8
+        let sym_dir = join_p(v14_dir, b"mod-sym", sym_dir_b[0..560])
+        let _ = fs.mkdir_all(sym_dir)
+        let _ = fs.symlink(mod_common, join_p(sym_dir, b"ext.eus", sf1_b[0..600]))
+        let sym_entry = join_p(sym_dir, b"entry.eus", sf2_b[0..600])
+        let _ = fs.write_file(sym_entry, b"use core\nuse ext\npipeline \"p\" { core.shell \"s\" { command = \"echo ok\" } }\n")
+        mchk[1] = sym_entry
+        if run_cmd(b, mchk[0..2], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"EUS2102") {
+            return fail("symlink module escape should fail with EUS2102", g_out[0..out_n])
+        }
+
+        // 18b. Proof-Carrying `prbot race` Guardrails + Escalation + Egress Tape + Memory Closed Loop
+        var p14_races_b: [560]u8; var p14_runs_b: [560]u8; var p14_mem_b: [560]u8
+        let p14_races = join_p(v14_dir, b"races", p14_races_b[0..560])
+        let p14_runs = join_p(v14_dir, b"runs", p14_runs_b[0..560])
+        let p14_mem = join_p(v14_dir, b"memory.tbs1", p14_mem_b[0..560])
+        let _ = fs.mkdir_all(p14_races); let _ = fs.mkdir_all(p14_runs)
+
+        // Pre-seed institutional memory via CLI (including a secret token to verify scrubbing!).
+        var mp_json_b: [580]u8; var ms_json_b: [580]u8
+        let mp_json = join_p(v14_dir, b"seed_patch.json", mp_json_b[0..580])
+        let ms_json = join_p(v14_dir, b"seed_sunset.json", ms_json_b[0..580])
+        let _ = fs.write_file(mp_json, b"{\"id\":\"hist-fix-1\",\"repo\":\"demo\",\"error_sig\":\"assertion failed add sub sk-leak1234567890abcd\",\"fix_summary\":\"change a - b to a + b in src/math.kd\",\"diff_excerpt\":\"+return a + b\"}")
+        let _ = fs.write_file(ms_json, b"{\"pipeline_id\":\"old_ci\",\"source_path\":\"old.eus\",\"reason\":\"migrated to proof_gate\",\"replaced_by\":\"proof_ci\",\"source_digest\":\"deadbeef\"}")
+        var mi1: [5]str; mi1[0] = "memory"; mi1[1] = "index"; mi1[2] = mp_json; mi1[3] = "--db"; mi1[4] = p14_mem
+        if !must_ok("v0.14 memory index patch", b, mi1[0..5], &mut out_n) { return 1 }
+        mi1[2] = ms_json
+        if !must_ok("v0.14 memory index sunset", b, mi1[0..5], &mut out_n) { return 1 }
+        var mst: [4]str; mst[0] = "memory"; mst[1] = "stats"; mst[2] = "--db"; mst[3] = p14_mem
+        if !must_ok("v0.14 memory stats", b, mst[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"patch_count\":1") || !b_has(g_out[0..out_n], b"\"sunset_count\":1") {
+            return fail("memory stats mismatch", g_out[0..out_n])
+        }
+        var mrec: [6]str; mrec[0] = "memory"; mrec[1] = "recall"; mrec[2] = "assertion failed add"; mrec[3] = "--db"; mrec[4] = p14_mem; mrec[5] = "--json"
+        if !must_ok("v0.14 memory recall", b, mrec[0..6], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"id\":\"hist-fix-1\"") || b_has(g_out[0..out_n], b"sk-leak1234567890") {
+            return fail("memory recall missing hit or leaked secret", g_out[0..out_n])
+        }
+
+        if fs.exists(prbot) {
+            var pb_b: [560]u8; var psrc_b: [580]u8; var ptst_b: [580]u8; var pf_b: [600]u8
+            let pb_dir = join_p(v14_dir, b"proof-base", pb_b[0..560])
+            let pb_src = join_p(pb_dir, b"src", psrc_b[0..580])
+            let pb_tst = join_p(pb_dir, b"tests", ptst_b[0..580])
+            let _ = fs.mkdir_all(pb_src); let _ = fs.mkdir_all(pb_tst)
+
+            let base_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a - b }\nverify \"add_monotone\"(x: u16, y: u16) {\n  let s: u64 = (x as u64) + (y as u64)\n  verify.invariant(s >= (x as u64), \"no underflow\")\n}\ntest \"add\" { assert(add(2, 3) == 5) }\nfunc main() -> i32 { return 0 }\n"
+            let _ = fs.write_file(join_p(pb_src, b"math.kd", pf_b[0..600]), base_kd)
+            let _ = fs.write_file(join_p(pb_tst, b"keep.txt", pf_b[0..600]), b"keep\n")
+
+            // Candidate 1: modifies tests/keep.txt -> rejected by `--diff-scope 'src/*.kd'`!
+            var c1_b: [560]u8; var c1t_b: [580]u8
+            let c1_dir = join_p(v14_dir, b"cand-scope-bad", c1_b[0..560])
+            let c1_tst = join_p(c1_dir, b"tests", c1t_b[0..580])
+            let _ = fs.mkdir_all(c1_tst)
+            let _ = fs.write_file(join_p(c1_tst, b"keep.txt", pf_b[0..600]), b"tampered\n")
+
+            // Candidate 2: fixes src/math.kd BUT adds `uses /net:rw` -> rejected by `--max-cap-delta none`!
+            var c2_b: [560]u8; var c2s_b: [580]u8
+            let c2_dir = join_p(v14_dir, b"cand-cap-bad", c2_b[0..560])
+            let c2_src = join_p(c2_dir, b"src", c2s_b[0..580])
+            let _ = fs.mkdir_all(c2_src)
+            let cap_bad_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\nverify \"add_monotone\"(x: u16, y: u16) {\n  let s: u64 = (x as u64) + (y as u64)\n  verify.invariant(s >= (x as u64), \"no underflow\")\n}\ntest \"add\" { assert(add(2, 3) == 5) }\nfunc main() -> i32 uses /net:rw { return 0 }\n"
+            let _ = fs.write_file(join_p(c2_src, b"math.kd", pf_b[0..600]), cap_bad_kd)
+
+            // Candidate 3: clean fix (in scope, zero cap delta, PROVED verify block, zero allocs)!
+            var c3_b: [560]u8; var c3s_b: [580]u8
+            let c3_dir = join_p(v14_dir, b"cand-good", c3_b[0..560])
+            let c3_src = join_p(c3_dir, b"src", c3s_b[0..580])
+            let _ = fs.mkdir_all(c3_src)
+            let good_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\nverify \"add_monotone\"(x: u16, y: u16) {\n  let s: u64 = (x as u64) + (y as u64)\n  verify.invariant(s >= (x as u64), \"no underflow\")\n}\ntest \"add\" { assert(add(2, 3) == 5) }\nfunc main() -> i32 { return 0 }\n"
+            let _ = fs.write_file(join_p(c3_src, b"math.kd", pf_b[0..600]), good_kd)
+
+            // Dummy external egress tape file for `--egress-tape`.
+            var et_b: [580]u8; var pt_b: [580]u8; var pp_b: [580]u8
+            let et_path = join_p(v14_dir, b"egress.tape.json", et_b[0..580])
+            let pt_path = join_p(v14_dir, b"proof.tape.json", pt_b[0..580])
+            let pp_path = join_p(v14_dir, b"proof.prov.json", pp_b[0..580])
+            let _ = fs.write_file(et_path, b"{\"schema\":\"k8d.egress.tape/v1\",\"requests\":[]}\n")
+
+            var cs1_b: [600]u8; var cs2_b: [600]u8; var cs3_b: [600]u8
+            var cp1 = b_copy(cs1_b[0..600], b"scope_bad="); cp1 = cp1 + b_copy(cs1_b[cp1..600], c1_dir.as_bytes())
+            var cp2 = b_copy(cs2_b[0..600], b"cap_bad="); cp2 = cp2 + b_copy(cs2_b[cp2..600], c2_dir.as_bytes())
+            var cp3 = b_copy(cs3_b[0..600], b"good="); cp3 = cp3 + b_copy(cs3_b[cp3..600], c3_dir.as_bytes())
+
+            var pr14: [30]str
+            pr14[0] = "race"; pr14[1] = "--base"; pr14[2] = pb_dir
+            pr14[3] = "--candidate"; pr14[4] = str.from_bytes(cs1_b[0..cp1])
+            pr14[5] = "--candidate"; pr14[6] = str.from_bytes(cs2_b[0..cp2])
+            pr14[7] = "--candidate"; pr14[8] = str.from_bytes(cs3_b[0..cp3])
+            pr14[9] = "--pkg"; pr14[10] = "src/math.kd"
+            pr14[11] = "--diff-scope"; pr14[12] = "src/*.kd"
+            pr14[13] = "--max-cap-delta"; pr14[14] = "none"
+            pr14[15] = "--require-verify"; pr14[16] = "--require-zero-alloc"; pr14[17] = "--derive-sandbox"
+            pr14[18] = "--egress-tape"; pr14[19] = et_path
+            pr14[20] = "--memory-db"; pr14[21] = p14_mem
+            pr14[22] = "--races-dir"; pr14[23] = p14_races
+            pr14[24] = "--record-tape"; pr14[25] = pt_path
+            pr14[26] = "--provenance"; pr14[27] = pp_path
+            pr14[28] = "--provenance-key=v14-proof-key"; pr14[29] = "--format=json"
+            if !must_ok("v0.14 proof-carrying prbot race", prbot, pr14[0..30], &mut out_n) { return 1 }
+            if !b_has(g_out[0..out_n], b"\"winner\":\"good\"") ||
+               !b_has(g_out[0..out_n], b"\"status\":\"diff_scope_violated\"") ||
+               !b_has(g_out[0..out_n], b"\"status\":\"cap_delta_violated\"") ||
+               !b_has(g_out[0..out_n], b"\"verify_ok\":true") ||
+               !b_has(g_out[0..out_n], b"\"proved_blocks\":1") ||
+               !b_has(g_out[0..out_n], b"\"cap_delta\":\"none\"") ||
+               !b_has(g_out[0..out_n], b"\"allocs_zero\":true") ||
+               !b_has(g_out[0..out_n], b"\"derived_policy_sha256\":\"") ||
+               !b_has(g_out[0..out_n], b"\"egress_tape_sha256\":\"") ||
+               !b_has(g_out[0..out_n], b"\"memory_recalled\":true") ||
+               !b_has(g_out[0..out_n], b"\"memory_indexed\":true") {
+                return fail("v0.14 proof-carrying prbot race JSON mismatch", g_out[0..out_n])
+            }
+
+            // Verify signed provenance carries embedded proof_summary AND verifies cleanly.
+            var vp14: [4]str; vp14[0] = "EUSOCIA_PROVENANCE_KEY=v14-proof-key"; vp14[1] = b; vp14[2] = "verify-provenance"; vp14[3] = pp_path
+            if !must_ok("v0.14 verify-provenance with proof_summary", "/usr/bin/env", vp14[0..4], &mut out_n) { return 1 }
+            var prov_raw: [16384]u8
+            let prn = read_file_all(pp_path, prov_raw[0..16384])
+            if prn <= 0 || !b_has(prov_raw[0..prn as usize], b"\"proof_summary\":") || !b_has(prov_raw[0..prn as usize], b"\"proved_blocks\":1") {
+                return fail("provenance missing proof_summary", prov_raw[0..256])
+            }
+
+            // Memory DB patch_count incremented from 1 -> 2 after auto-indexing winner!
+            if !must_ok("v0.14 memory stats after race auto-index", b, mst[0..4], &mut out_n) { return 1 }
+            if !b_has(g_out[0..out_n], b"\"patch_count\":2") {
+                return fail("memory db did not auto-index winning patch", g_out[0..out_n])
+            }
+
+            // Tiered escalation (`--escalate-backend`): primary fails -> escalates -> succeeds!
+            var esc_spec_b: [600]u8
+            var esp = b_copy(esc_spec_b[0..600], b"overlay:")
+            esp = esp + b_copy(esc_spec_b[esp..600], c3_dir.as_bytes())
+            var pr_esc: [12]str
+            pr_esc[0] = "race"; pr_esc[1] = "--base"; pr_esc[2] = pb_dir
+            pr_esc[3] = "--candidate"; pr_esc[4] = str.from_bytes(cs1_b[0..cp1])
+            pr_esc[5] = "--pkg"; pr_esc[6] = "src/math.kd"
+            pr_esc[7] = "--diff-scope"; pr_esc[8] = "src/*.kd"
+            pr_esc[9] = "--escalate-backend"; pr_esc[10] = str.from_bytes(esc_spec_b[0..esp])
+            pr_esc[11] = "--format=json"
+            if !must_ok("v0.14 prbot race --escalate-backend", prbot, pr_esc[0..12], &mut out_n) { return 1 }
+            if !b_has(g_out[0..out_n], b"\"escalated\":true") || !b_has(g_out[0..out_n], b"\"winner\":\"escalate-overlay\"") {
+                return fail("tiered escalation did not trigger/win", g_out[0..out_n])
+            }
+        }
+
+        // 18c. Unified `inu.tape/v1` Ingestion + Mid-Run Multi-Model Forking + Shimu `/forks` & `/api/forks`
+        var fk_base_b: [560]u8; var fk_tape_b: [580]u8
+        let fk_base = join_p(v14_dir, b"fork-base", fk_base_b[0..560])
+        let _ = fs.mkdir_all(fk_base)
+        let _ = fs.write_file(join_p(fk_base, b"note.txt", mod_f_b[0..600]), b"init\n")
+        let fk_tape = join_p(v14_dir, b"agent.inu.tape.json", fk_tape_b[0..580])
+        let inu_tape_json = b"{\"format\":\"inu.tape/v1\",\"session\":\"inu-e2e-1\",\"mode\":\"cells\",\"steps\":[{\"index\":0,\"kind\":\"argv\",\"argv\":[\"/bin/sh\",\"-c\",\"echo prefix > note.txt && echo STEP0_OK\"],\"exit_code\":0,\"output\":\"STEP0_OK\\n\"},{\"index\":1,\"kind\":\"argv\",\"argv\":[\"/bin/sh\",\"-c\",\"cat note.txt\"],\"exit_code\":0,\"output\":\"prefix\\n\"}]}\n"
+        let _ = fs.write_file(fk_tape, inu_tape_json)
+
+        var rep_inu: [5]str
+        rep_inu[0] = "replay"; rep_inu[1] = fk_tape; rep_inu[2] = "--base"; rep_inu[3] = fk_base; rep_inu[4] = "--json"
+        if !must_ok("v0.14 replay inu.tape/v1", b, rep_inu[0..5], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"matched\":true") { return fail("inu.tape/v1 replay did not match", g_out[0..out_n]) }
+
+        var diff_inu: [4]str
+        diff_inu[0] = "diff-runs"; diff_inu[1] = fk_tape; diff_inu[2] = fk_tape; diff_inu[3] = "--json"
+        if !must_ok("v0.14 diff-runs inu.tape/v1", b, diff_inu[0..4], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"identical\":true") { return fail("inu.tape/v1 diff-runs not identical", g_out[0..out_n]) }
+
+        var rep_fk: [13]str
+        rep_fk[0] = "replay"; rep_fk[1] = fk_tape
+        rep_fk[2] = "--base"; rep_fk[3] = fk_base
+        rep_fk[4] = "--from-step"; rep_fk[5] = "1"
+        rep_fk[6] = "--fork-models"; rep_fk[7] = "cmd:echo modelA >> note.txt,cmd:echo modelB >> note.txt"
+        rep_fk[8] = "--races-dir"; rep_fk[9] = p14_races
+        rep_fk[10] = "--runs-dir"; rep_fk[11] = p14_runs
+        rep_fk[12] = "--json"
+        if !must_ok("v0.14 replay --from-step 1 --fork-models", b, rep_fk[0..13], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"mode\":\"multi_model_fork\"") ||
+           !b_has(g_out[0..out_n], b"\"fork_step\":\"step_1\"") ||
+           !b_has(g_out[0..out_n], b"\"parent_tape_sha256\":\"") ||
+           !b_has(g_out[0..out_n], b"modelA") ||
+           !b_has(g_out[0..out_n], b"modelB") {
+            return fail("multi_model_fork JSON mismatch", g_out[0..out_n])
+        }
+
+        // Boot live Shimu Control Center UI and verify `/forks`, `X-Shimu-Nav: 1`, `GET /api/forks`, and proof badges on `/races`!
+        var ui14_wf_b: [580]u8; var ui14_addr_b: [64]u8; var ui14_pid_b: [580]u8
+        let ui14_wf = join_p(v14_dir, b"ui14.eus", ui14_wf_b[0..580])
+        let _ = fs.write_file(ui14_wf, b"use core\npipeline \"ui14\" { core.shell \"ok\" { command = \"echo ok\" } }\n")
+        let ui14_addr = next_addr(ui14_addr_b[0..64])
+        let ui14_port = str.slice(ui14_addr, 10, ui14_addr.len)
+        let ui14_pid = join_p(v14_dir, b"ui14.pid", ui14_pid_b[0..580])
+        var ui14_args: [10]str
+        ui14_args[0] = "ui"; ui14_args[1] = "--port"; ui14_args[2] = ui14_port
+        ui14_args[3] = "--dir"; ui14_args[4] = v14_dir
+        ui14_args[5] = "--runs-dir"; ui14_args[6] = p14_runs
+        ui14_args[7] = "--races-dir"; ui14_args[8] = p14_races
+        ui14_args[9] = ui14_wf
+        if !spawn_bg(ui14_pid, b, ui14_args[0..10]) { return fail("spawn v14 ui", b"") }
+
+        var hst14 = 0i32
+        var hn14 = wait_http(ui14_addr, b"/forks", &mut hst14)
+        if hst14 != 200 || !b_has(g_http[0..hn14], b"Mid-Run Model Forks") ||
+           !b_has(g_http[0..hn14], b"step_1") || !b_has(g_http[0..hn14], b"modelA") || !b_has(g_http[0..hn14], b"modelB") {
+            kill_bg(ui14_pid)
+            return fail("GET /forks missing expected fork comparison data", g_http[0..hn14])
+        }
+        hn14 = cluster.HttpCallWithHeaders(ui14_addr, b"GET", b"/forks", b"", b"", b"X-Shimu-Nav: 1\r\n", b"", g_http[0..g_http.len], &mut hst14)
+        if hst14 != 200 || !b_has(g_http[0..hn14], b"<title>Eusocia Mid-Run Model Forks</title><main id='main'") {
+            kill_bg(ui14_pid)
+            return fail("GET /forks X-Shimu-Nav partial mismatch", g_http[0..hn14])
+        }
+        hn14 = cluster.HttpCall(ui14_addr, b"GET", b"/api/forks", b"", b"", b"", g_http[0..g_http.len], &mut hst14)
+        if hst14 != 200 || !b_has(g_http[0..hn14], b"\"forks\":[") || !b_has(g_http[0..hn14], b"\"kind\":\"fork\"") {
+            kill_bg(ui14_pid)
+            return fail("GET /api/forks mismatch", g_http[0..hn14])
+        }
+        if fs.exists(prbot) {
+            hn14 = cluster.HttpCall(ui14_addr, b"GET", b"/races", b"", b"", b"", g_http[0..g_http.len], &mut hst14)
+            if hst14 != 200 || !b_has(g_http[0..hn14], b"PROVED 1") || !b_has(g_http[0..hn14], b"cap_delta: none") || !b_has(g_http[0..hn14], b"allocs=0") {
+                kill_bg(ui14_pid)
+                return fail("GET /races missing proof badges", g_http[0..hn14])
+            }
+        }
+        kill_bg(ui14_pid)
+
+        // 18d. Embedded Pure-Kuda `eusocia lsp` (Live stdio JSON-RPC 2.0 session)
+        var lsp_in: [8192]u8
+        var lp = 0usize
+        let m1 = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}"
+        let m2 = b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
+        let m3 = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.eus\",\"languageId\":\"eusocia\",\"version\":1,\"text\":\"use kuda\\npipeline \\\"p\\\" {\\n  kuda.proof_gate \\\"g\\\" { max_capability_delta = \\\"none\\\" }\\n}\\n\"}}}"
+        let m4 = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.eus\"},\"position\":{\"line\":2,\"character\":6}}}"
+        let m5 = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.eus\"},\"position\":{\"line\":2,\"character\":10}}}"
+        let m6 = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.eus\",\"version\":2},\"contentChanges\":[{\"text\":\"use kuda\\npipeline \\\"p\\\" {\\n  kuda.proof_gate \\\"g\\\" { max_capability_delta = \\\"bad\\\" }\\n}\\n\"}]}}"
+        let m7 = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/t.eus\"}}}"
+        let m8 = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}"
+        let m9 = b"{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"
+
+        var msgs: [9][]u8
+        msgs[0] = m1; msgs[1] = m2; msgs[2] = m3; msgs[3] = m4; msgs[4] = m5
+        msgs[5] = m6; msgs[6] = m7; msgs[7] = m8; msgs[8] = m9
+        for mi in 0usize..9 {
+            var nb_l: [24]u8
+            let ls = text.FormatU64(msgs[mi].len as u64, nb_l[0..24]) ?? b"0"
+            lp = lp + b_copy(lsp_in[lp..8192], b"Content-Length: ")
+            lp = lp + b_copy(lsp_in[lp..8192], ls)
+            lp = lp + b_copy(lsp_in[lp..8192], b"\r\n\r\n")
+            lp = lp + b_copy(lsp_in[lp..8192], msgs[mi])
+        }
+        var lsp_args: [1]str; lsp_args[0] = "lsp"
+        out_n = 0
+        let lsp_rc = proc.run(b, lsp_args[0..1], lsp_in[0..lp], g_out[0..g_out.len], &mut out_n, 15000) ?? -1i32
+        if lsp_rc != 0 { return fail("eusocia lsp exited non-zero", g_out[0..out_n]) }
+        if !b_has(g_out[0..out_n], b"\"name\":\"eusocia-lsp\"") ||
+           !b_has(g_out[0..out_n], b"textDocument/publishDiagnostics") ||
+           !b_has(g_out[0..out_n], b"kuda.proof_gate") ||
+           !b_has(g_out[0..out_n], b"agent.race") ||
+           !b_has(g_out[0..out_n], b"\"code\":\"EUS1104\"") {
+            return fail("eusocia lsp response missing expected capabilities/hover/completion/diagnostics", g_out[0..out_n])
         }
     }
 

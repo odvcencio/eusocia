@@ -10,11 +10,12 @@ import (
     eusocia.syntax
     eusocia.compile
     eusocia.explain
+    eusocia.lsp
     eusocia.target
     std.text
 )
 
-const VERSION: str = "0.13.1"
+const VERSION: str = "0.14.0"
 const MAX_SOURCE: usize = 8388608
 
 var g_ir: ir.Program
@@ -253,6 +254,9 @@ func write_file_bytes(path: str, data: []u8) -> bool uses /fs:rw {
     return true
 }
 
+var g_mod_locked: bool = false
+var g_mod_lock_override: str = ""
+
 func compile_file_with_target(path: str, target_name: str, allow_sunset: bool) -> i32 uses /fs:ro, /io/stderr:wo {
     let n = read_file_into(path, g_src[0..MAX_SOURCE])
     if n < 0 {
@@ -269,7 +273,8 @@ func compile_file_with_target(path: str, target_name: str, allow_sunset: bool) -
         eprintln("eusocia: unknown target {}", target_name)
         return -1
     }
-    let ok = compile.CompileSource(path, g_src[0..n as usize], &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags)
+    load_modules_for_source(path, g_src[0..n as usize], &g_dialects, g_mod_locked, g_mod_lock_override, &mut g_mod_table)
+    let ok = compile.CompileSourceWithModules(path, g_src[0..n as usize], &mut g_ast, &mut g_ir, &g_dialects, opts, &g_mod_table, &mut g_diags)
     if ok {
         return 0
     }
@@ -337,11 +342,20 @@ func cmd_check(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo, /
     var lock_override = ""
     var allow_sunset = false
     var flags = true
+    g_mod_locked = false
+    g_mod_lock_override = ""
     dialect.Reset(&mut g_dialects)
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" {
             flags = false
+        } else if flags && arg == "--locked" {
+            g_mod_locked = true
+        } else if flags && arg == "--mod-lockfile" {
+            i = i + 1
+            if i < argc { g_mod_lock_override = os.argv(i) }
+        } else if flags && str.starts_with(arg, "--mod-lockfile=") {
+            g_mod_lock_override = str.slice(arg, 15, arg.len)
         } else if flags && (arg == "--allow-sunset" || arg == "--allow_sunset") {
             allow_sunset = true
         } else if flags && arg == "--format" {
@@ -454,11 +468,20 @@ func cmd_explain(start_i: usize, argc: usize) -> i32 uses /fs:ro, /io/stdout:wo,
     var fixtures_path = ""
     var allow_sunset = false
     var flags = true
+    g_mod_locked = false
+    g_mod_lock_override = ""
     dialect.Reset(&mut g_dialects)
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" {
             flags = false
+        } else if flags && arg == "--locked" {
+            g_mod_locked = true
+        } else if flags && arg == "--mod-lockfile" {
+            i = i + 1
+            if i < argc { g_mod_lock_override = os.argv(i) }
+        } else if flags && str.starts_with(arg, "--mod-lockfile=") {
+            g_mod_lock_override = str.slice(arg, 15, arg.len)
         } else if flags && (arg == "--allow-sunset" || arg == "--allow_sunset") {
             allow_sunset = true
         } else if flags && arg == "--format" {
@@ -558,11 +581,20 @@ func cmd_emit(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /i
     var volumes: [4]str
     var vol_cnt = 0usize
     var flags = true
+    g_mod_locked = false
+    g_mod_lock_override = ""
     dialect.Reset(&mut g_dialects)
     while i < argc {
         let arg = os.argv(i)
         if flags && arg == "--" {
             flags = false
+        } else if flags && arg == "--locked" {
+            g_mod_locked = true
+        } else if flags && arg == "--mod-lockfile" {
+            i = i + 1
+            if i < argc { g_mod_lock_override = os.argv(i) }
+        } else if flags && str.starts_with(arg, "--mod-lockfile=") {
+            g_mod_lock_override = str.slice(arg, 15, arg.len)
         } else if flags && (arg == "--allow-sunset" || arg == "--allow_sunset") {
             allow_sunset = true
         } else if flags && arg == "--target" {
@@ -757,12 +789,22 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if cmd == "cluster" { return cmd_cluster(2, argc) }
     if cmd == "inspect" { return cmd_inspect(2, argc) }
     if cmd == "verify-provenance" { return cmd_verify_provenance(2, argc) }
+    if cmd == "mod" { return cmd_mod(2, argc) }
+    if cmd == "memory" { return cmd_memory(2, argc) }
+    if cmd == "lsp" {
+        if argc > 2 && (os.argv(2) == "-h" || os.argv(2) == "--help") {
+            println("usage: eusocia lsp (JSON-RPC 2.0 Language Server over stdio)")
+            return 0
+        }
+        dialect.Reset(&mut g_dialects)
+        return lsp.ServeStdio(&g_dialects)
+    }
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         println("eusocia v{} — durable workflow & agent orchestrator", VERSION)
-        println("  core:    parse, fmt, check, explain, emit, import, init, new, doctor, guide")
+        println("  core:    parse, fmt, check, explain, emit, mod, lsp, import, init, new, doctor, guide")
         println("  run:     run, resume, runs, status, replay, diff-runs, approve, signal, pause, stop, recover, backfill, cron")
         println("  ws:      ws create|list|branch|run|exec|diff|apply|sync|rm (zero-checkout CoW worktrees)")
-        println("  ops:     adapters, cache, history, sunset, inspect, verify-provenance, ui, serve")
+        println("  ops:     adapters, cache, history, memory, sunset, inspect, verify-provenance, ui, serve")
         println("  cluster: up, down, status, top, search, backup, restore, gc, logs, events, exec, cron, artifacts, vault, secret, factotum, ca, join, fed, fn, vol, svc-mesh, gpu, rollout, 9p, cpu, ingress, mesh, images, apply, get, submit, self-check, doctor")
         return 0
     }

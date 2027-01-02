@@ -1,0 +1,769 @@
+// Institutional Engineering Memory backed by DeltaDB (TBS1) + BM25 recall
+// (deltadb.search). Indexes verified winning patches, proof summaries, and
+// SunsetRecord tombstones with automatic secret scrubbing before storage or
+// agent context injection.
+pkg history
+
+import (
+    deltadb.search
+    deltadb.storage
+    std.fs as stdfs
+    std.json
+)
+
+const (
+    MEM_SNAP_CAP: usize = 2097152
+    MEM_DOC_PATCH: u64 = 10u64
+    MEM_DOC_SUNSET: u64 = 11u64
+    DEFAULT_MEMORY_DB: str = ".eusocia/memory.tbs1"
+)
+
+var g_mem_snap: [2097152]u8
+var g_mem_rows: [256]u32
+var g_mem_sun_rows: [256]u32
+var g_mem_cell: [1024]u8
+var g_mem_cell2: [1024]u8
+var g_mem_doc: [3072]u8
+var g_mem_snip: [512]u8
+var g_mem_path: [512]u8
+var g_mem_parent: [512]u8
+var g_mem_file: [262144]u8
+var g_mem_scrub_a: [2048]u8
+var g_mem_scrub_b: [2048]u8
+var g_mem_scrub_c: [2048]u8
+var g_mem_scrub_d: [1024]u8
+
+struct MemTables {
+    Patches: i32,
+    Sunsets: i32,
+    Ready: bool,
+}
+
+func mem_copy_b(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func mem_append_b(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    if pos >= dst.len || src.len == 0 { return pos }
+    return pos + mem_copy_b(dst[pos..dst.len], src)
+}
+
+func mem_starts_with_ci(s: []u8, pos: usize, pfx: []u8) -> bool {
+    if pos + pfx.len > s.len { return false }
+    for i in 0usize..pfx.len {
+        var a = s[pos + i]
+        var b = pfx[i]
+        if a >= 65u8 && a <= 90u8 { a = a + 32u8 }
+        if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+        if a != b { return false }
+    }
+    return true
+}
+
+func mem_starts_with(s: []u8, pos: usize, pfx: []u8) -> bool {
+    if pos + pfx.len > s.len { return false }
+    for i in 0usize..pfx.len {
+        if s[pos + i] != pfx[i] { return false }
+    }
+    return true
+}
+
+func mem_is_tok_char(c: u8) -> bool {
+    if c >= 48u8 && c <= 57u8 { return true }
+    if c >= 65u8 && c <= 90u8 { return true }
+    if c >= 97u8 && c <= 122u8 { return true }
+    return c == 95u8 || c == 45u8 || c == 46u8 || c == 47u8 || c == 43u8 || c == 61u8
+}
+
+// MemoryScrubSecrets redacts API keys, AWS access keys, GitHub/GitLab/Slack tokens,
+// Bearer/Authorization headers, and PEM private key blocks into dst.
+func MemoryScrubSecrets(src: []u8, mut dst: []mut u8) -> usize {
+    let red = b"[REDACTED]"
+    var i = 0usize
+    var out = 0usize
+    while i < src.len && out < dst.len {
+        // PEM private key block: -----BEGIN ... PRIVATE KEY----- ... -----END ... PRIVATE KEY-----
+        if mem_starts_with(src, i, b"-----BEGIN ") {
+            var j = i + 11
+            var is_priv = false
+            while j + 11 <= src.len && j < i + 64 {
+                if mem_starts_with(src, j, b"PRIVATE KEY") {
+                    is_priv = true
+                    break
+                }
+                if src[j] == 10u8 { break }
+                j = j + 1
+            }
+            if is_priv {
+                out = mem_append_b(dst, out, red)
+                var end_p = j
+                while end_p + 10 <= src.len {
+                    if mem_starts_with(src, end_p, b"-----END ") {
+                        while end_p < src.len && src[end_p] != 10u8 { end_p = end_p + 1 }
+                        break
+                    }
+                    end_p = end_p + 1
+                }
+                i = end_p
+                continue
+            }
+        }
+        // Authorization: <rest of line>
+        if mem_starts_with_ci(src, i, b"authorization:") {
+            out = mem_append_b(dst, out, b"Authorization: ")
+            out = mem_append_b(dst, out, red)
+            i = i + 14
+            while i < src.len && src[i] != 10u8 && src[i] != 13u8 && src[i] != 34u8 {
+                i = i + 1
+            }
+            continue
+        }
+        // Bearer <token>
+        if mem_starts_with_ci(src, i, b"bearer ") {
+            var j = i + 7
+            while j < src.len && mem_is_tok_char(src[j]) { j = j + 1 }
+            if j >= i + 13 {
+                out = mem_append_b(dst, out, b"Bearer ")
+                out = mem_append_b(dst, out, red)
+                i = j
+                continue
+            }
+        }
+        // Prefixed secret tokens: sk-, ghp_, gho_, github_pat_, glpat-, xoxb-, xoxp-, AKIA
+        var pfx_len = 0usize
+        var min_tail = 8usize
+        if mem_starts_with(src, i, b"github_pat_") { pfx_len = 11; min_tail = 10 }
+        else if mem_starts_with(src, i, b"glpat-") { pfx_len = 6; min_tail = 8 }
+        else if mem_starts_with(src, i, b"xoxb-") || mem_starts_with(src, i, b"xoxp-") { pfx_len = 5; min_tail = 8 }
+        else if mem_starts_with(src, i, b"ghp_") || mem_starts_with(src, i, b"gho_") { pfx_len = 4; min_tail = 8 }
+        else if mem_starts_with(src, i, b"AKIA") { pfx_len = 4; min_tail = 12 }
+        else if mem_starts_with(src, i, b"sk-") {
+            if i == 0 || !mem_is_tok_char(src[i - 1]) {
+                pfx_len = 3; min_tail = 8
+            }
+        }
+        if pfx_len > 0 {
+            var j = i + pfx_len
+            while j < src.len && mem_is_tok_char(src[j]) { j = j + 1 }
+            if j >= i + pfx_len + min_tail {
+                out = mem_append_b(dst, out, red)
+                i = j
+                continue
+            }
+        }
+        dst[out] = src[i]
+        out = out + 1
+        i = i + 1
+    }
+    return out
+}
+
+func mem_resolve_db_path(db_in: str, mut out: []mut u8) -> str {
+    var p = db_in
+    if p.len == 0 { p = DEFAULT_MEMORY_DB }
+    let pb = p.as_bytes()
+    if pb.len >= 5 && mem_starts_with(pb, pb.len - 5, b".tbs1") {
+        let n = mem_copy_b(out, pb)
+        return str.from_bytes(out[0..n])
+    }
+    var pos = mem_copy_b(out, pb)
+    if pos > 0 && out[pos - 1] != 47u8 && pos < out.len {
+        out[pos] = 47u8
+        pos = pos + 1
+    }
+    pos = mem_append_b(out, pos, b"memory.tbs1")
+    return str.from_bytes(out[0..pos])
+}
+
+func mem_parent_dir(path: str, mut out: []mut u8) -> str {
+    let pb = path.as_bytes()
+    var slash = -1i64
+    for i in 0usize..pb.len {
+        if pb[i] == 47u8 { slash = i as i64 }
+    }
+    if slash <= 0 { return "." }
+    let n = mem_copy_b(out, pb[0..slash as usize])
+    return str.from_bytes(out[0..n])
+}
+
+func ensure_mem_schema(m: &mut MemTables) -> bool {
+    m.Patches = storage.TblCreate(b"memory_patches", true)
+    m.Sunsets = storage.TblCreate(b"memory_sunsets", true)
+    if m.Patches < 0 || m.Sunsets < 0 { return false }
+
+    if !h_add_col(m.Patches, b"id", 2, true) { return false }
+    if !h_add_col(m.Patches, b"kind", 2, false) { return false }
+    if !h_add_col(m.Patches, b"repo", 2, false) { return false }
+    if !h_add_col(m.Patches, b"error_sig", 2, false) { return false }
+    if !h_add_col(m.Patches, b"fix_summary", 2, false) { return false }
+    if !h_add_col(m.Patches, b"diff_excerpt", 2, false) { return false }
+    if !h_add_col(m.Patches, b"proof_meta", 2, false) { return false }
+    if !h_add_col(m.Patches, b"tags", 2, false) { return false }
+
+    if !h_add_col(m.Sunsets, b"pipeline_id", 2, true) { return false }
+    if !h_add_col(m.Sunsets, b"source_path", 2, false) { return false }
+    if !h_add_col(m.Sunsets, b"reason", 2, false) { return false }
+    if !h_add_col(m.Sunsets, b"replaced_by", 2, false) { return false }
+    if !h_add_col(m.Sunsets, b"digest", 2, false) { return false }
+
+    m.Ready = true
+    return true
+}
+
+func mem_path_has_symlink(path: str) -> bool uses /fs:ro {
+    let pb = path.as_bytes()
+    if pb.len == 0 { return false }
+    var rl: [16]u8
+    var i = 0usize
+    if pb[0] == 47u8 { i = 1 }
+    while i <= pb.len {
+        if i == pb.len || pb[i] == 47u8 {
+            if i > 0 {
+                let sub = str.from_bytes(pb[0..i])
+                if fs.readlink(sub, rl[0..16]).err == 0 { return true }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func load_memory_db(db_in: str, m: &mut MemTables) -> bool uses /fs:rw {
+    let path = mem_resolve_db_path(db_in, g_mem_path[0..512])
+    if mem_path_has_symlink(path) { return false }
+    let pdir = mem_parent_dir(path, g_mem_parent[0..512])
+    let _ = fs.mkdir_all(pdir)
+    if fs.exists(path) {
+        let md = fs.mode(path)
+        if md.err != 0 || (md.val & 61440usize) != 32768usize { return false }
+        let fd = fs.open_ro(path) ?? -1i32
+        if fd >= 0 {
+            let sz = fs.fsize(fd) ?? 0u64
+            if sz >= 14u64 && sz <= (MEM_SNAP_CAP as u64) {
+                let n = sz as usize
+                var off = 0usize
+                var ok_r = true
+                while off < n {
+                    let got = fs.pread(fd, off as u64, g_mem_snap[off..n]) ?? 0usize
+                    if got == 0 { ok_r = false; break }
+                    off = off + got
+                }
+                fs.close(fd)
+                if ok_r && storage.TblSnapshotDecode(g_mem_snap[0..n]) == 0 {
+                    return ensure_mem_schema(m)
+                }
+            } else {
+                fs.close(fd)
+            }
+        }
+    }
+    storage.TblReset()
+    return ensure_mem_schema(m)
+}
+
+func save_memory_db(db_in: str) -> bool uses /fs:rw, /rand:ro {
+    let path = mem_resolve_db_path(db_in, g_mem_path[0..512])
+    if mem_path_has_symlink(path) { return false }
+    let pdir = mem_parent_dir(path, g_mem_parent[0..512])
+    let _ = fs.mkdir_all(pdir)
+    let n = storage.TblSnapshotEncode(g_mem_snap[0..MEM_SNAP_CAP])
+    if n == 0 { return false }
+    let wr = stdfs.WriteFileAtomic(path, g_mem_snap[0..n])
+    return wr.err == 0 && wr.val == n
+}
+
+// MemoryIndexPatch stores a secret-scrubbed verified patch / winning race entry
+// in the DeltaDB institutional memory snapshot.
+func MemoryIndexPatch(
+    db_in: str,
+    id_in: []u8,
+    repo: []u8,
+    error_sig: []u8,
+    fix_summary: []u8,
+    diff_excerpt: []u8,
+    proof_meta: []u8,
+    tags: []u8,
+) -> bool uses /fs:rw, /rand:ro {
+    var m: MemTables
+    if !load_memory_db(db_in, &mut m) { return false }
+
+    let err_n = MemoryScrubSecrets(error_sig, g_mem_scrub_a[0..1024])
+    let fix_n = MemoryScrubSecrets(fix_summary, g_mem_scrub_b[0..1024])
+    let dif_n = MemoryScrubSecrets(diff_excerpt, g_mem_scrub_c[0..1024])
+    let tag_n = MemoryScrubSecrets(tags, g_mem_scrub_d[0..512])
+
+    var id_buf: [128]u8
+    var id_n = 0usize
+    if id_in.len > 0 {
+        id_n = mem_copy_b(id_buf[0..128], id_in)
+    } else {
+        var h_in: [512]u8
+        var hp = mem_copy_b(h_in[0..512], repo)
+        hp = mem_append_b(h_in[0..512], hp, b"|")
+        hp = mem_append_b(h_in[0..512], hp, g_mem_scrub_a[0..err_n])
+        hp = mem_append_b(h_in[0..512], hp, b"|")
+        hp = mem_append_b(h_in[0..512], hp, g_mem_scrub_b[0..fix_n])
+        var hex_b: [64]u8
+        let _ = Sha256Hex(h_in[0..hp], hex_b[0..64])
+        id_n = mem_append_b(id_buf[0..128], 0, b"patch:")
+        id_n = mem_append_b(id_buf[0..128], id_n, hex_b[0..16])
+    }
+
+    let row = hist_upsert(m.Patches, id_buf[0..id_n])
+    if row < 0 { return false }
+    let _ = storage.TblSetCell(row, 1, b"patch")
+    let _ = storage.TblSetCell(row, 2, repo)
+    let _ = storage.TblSetCell(row, 3, g_mem_scrub_a[0..err_n])
+    let _ = storage.TblSetCell(row, 4, g_mem_scrub_b[0..fix_n])
+    let _ = storage.TblSetCell(row, 5, g_mem_scrub_c[0..dif_n])
+    let _ = storage.TblSetCell(row, 6, proof_meta)
+    let _ = storage.TblSetCell(row, 7, g_mem_scrub_d[0..tag_n])
+    return save_memory_db(db_in)
+}
+
+// MemoryIndexSunset stores a SunsetRecord tombstone in institutional memory.
+func MemoryIndexSunset(
+    db_in: str,
+    pipeline_id: []u8,
+    source_path: []u8,
+    reason: []u8,
+    replaced_by: []u8,
+    digest: []u8,
+) -> bool uses /fs:rw, /rand:ro {
+    if pipeline_id.len == 0 { return false }
+    var m: MemTables
+    if !load_memory_db(db_in, &mut m) { return false }
+    let rn = MemoryScrubSecrets(reason, g_mem_scrub_a[0..1024])
+    let row = hist_upsert(m.Sunsets, pipeline_id)
+    if row < 0 { return false }
+    let _ = storage.TblSetCell(row, 1, source_path)
+    let _ = storage.TblSetCell(row, 2, g_mem_scrub_a[0..rn])
+    let _ = storage.TblSetCell(row, 3, replaced_by)
+    let _ = storage.TblSetCell(row, 4, digest)
+    return save_memory_db(db_in)
+}
+
+func mem_json_unesc(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return 0 }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len < 2 || raw[0] != 34u8 { return 0 }
+    let r = json.UnescapeString(raw, dst)
+    if r.err != 0 { return 0 }
+    return r.val.len
+}
+
+// MemoryIndexJSONBytes parses a patch record, race snapshot, provenance receipt,
+// or SunsetRecord JSON document and indexes it into institutional memory.
+func MemoryIndexJSONBytes(db_in: str, data: []u8) -> i32 uses /fs:rw, /rand:ro {
+    var s = 0usize
+    while s < data.len && data[s] <= 32u8 { s = s + 1 }
+    if s >= data.len || data[s] != 123u8 { return -1 }
+    let obj = data[s..data.len]
+
+    var kind_b: [32]u8
+    let kind_n = mem_json_unesc(obj, b"kind", kind_b[0..32])
+    var reason_b: [512]u8
+    let reason_n = mem_json_unesc(obj, b"reason", reason_b[0..512])
+    var pipe_b: [256]u8
+    var pipe_n = mem_json_unesc(obj, b"pipeline_id", pipe_b[0..256])
+    if pipe_n == 0 { pipe_n = mem_json_unesc(obj, b"pipeline", pipe_b[0..256]) }
+
+    // SunsetRecord detection: explicit kind=="sunset" OR (pipeline_id + reason).
+    if h_eq(kind_b[0..kind_n], b"sunset") || (pipe_n > 0 && reason_n > 0 && json.Field(obj, b"fix_summary").err != 0 && json.Field(obj, b"diff_excerpt").err != 0) {
+        var sp_b: [256]u8
+        let sp_n = mem_json_unesc(obj, b"source_path", sp_b[0..256])
+        var rb_b: [256]u8
+        let rb_n = mem_json_unesc(obj, b"replaced_by", rb_b[0..256])
+        var dg_b: [128]u8
+        var dg_n = mem_json_unesc(obj, b"source_digest", dg_b[0..128])
+        if dg_n == 0 { dg_n = mem_json_unesc(obj, b"digest", dg_b[0..128]) }
+        if pipe_n == 0 {
+            pipe_n = mem_json_unesc(obj, b"id", pipe_b[0..256])
+        }
+        if pipe_n == 0 { return -1 }
+        if MemoryIndexSunset(db_in, pipe_b[0..pipe_n], sp_b[0..sp_n], reason_b[0..reason_n], rb_b[0..rb_n], dg_b[0..dg_n]) {
+            return 1
+        }
+        return -1
+    }
+
+    // Patch / race / provenance / diagnostic record.
+    var id_b: [128]u8
+    var id_n = mem_json_unesc(obj, b"id", id_b[0..128])
+    if id_n == 0 { id_n = mem_json_unesc(obj, b"race_id", id_b[0..128]) }
+    if id_n == 0 { id_n = mem_json_unesc(obj, b"run_id", id_b[0..128]) }
+
+    var repo_b: [256]u8
+    var repo_n = mem_json_unesc(obj, b"repo", repo_b[0..256])
+    if repo_n == 0 { repo_n = mem_json_unesc(obj, b"work_dir", repo_b[0..256]) }
+    if repo_n == 0 && pipe_n > 0 { repo_n = mem_copy_b(repo_b[0..256], pipe_b[0..pipe_n]) }
+
+    var err_b: [1024]u8
+    var err_n = mem_json_unesc(obj, b"error_sig", err_b[0..1024])
+    if err_n == 0 { err_n = mem_json_unesc(obj, b"error", err_b[0..1024]) }
+    if err_n == 0 { err_n = mem_json_unesc(obj, b"diagnostic", err_b[0..1024]) }
+    if err_n == 0 { err_n = mem_json_unesc(obj, b"prompt", err_b[0..1024]) }
+    if err_n == 0 { err_n = mem_json_unesc(obj, b"task", err_b[0..1024]) }
+
+    var fix_b: [1024]u8
+    var fix_n = mem_json_unesc(obj, b"fix_summary", fix_b[0..1024])
+    if fix_n == 0 { fix_n = mem_json_unesc(obj, b"summary", fix_b[0..1024]) }
+    if fix_n == 0 { fix_n = mem_json_unesc(obj, b"winner", fix_b[0..1024]) }
+    if fix_n == 0 { fix_n = mem_json_unesc(obj, b"status", fix_b[0..1024]) }
+
+    var diff_b: [1024]u8
+    var diff_n = mem_json_unesc(obj, b"diff_excerpt", diff_b[0..1024])
+    if diff_n == 0 { diff_n = mem_json_unesc(obj, b"diff_preview", diff_b[0..1024]) }
+    if diff_n == 0 { diff_n = mem_json_unesc(obj, b"diff", diff_b[0..1024]) }
+
+    var proof_b: [512]u8
+    var proof_n = 0usize
+    let pf = json.Field(obj, b"proof_summary")
+    if pf.err == 0 {
+        proof_n = mem_copy_b(proof_b[0..512], obj[pf.val.start..pf.val.end])
+    } else {
+        proof_n = mem_json_unesc(obj, b"proof", proof_b[0..512])
+    }
+
+    var tags_b: [256]u8
+    var tags_n = mem_json_unesc(obj, b"tags", tags_b[0..256])
+    if tags_n == 0 { tags_n = mem_json_unesc(obj, b"schema", tags_b[0..256]) }
+
+    if err_n == 0 && fix_n == 0 && diff_n == 0 { return -1 }
+    if MemoryIndexPatch(
+        db_in,
+        id_b[0..id_n],
+        repo_b[0..repo_n],
+        err_b[0..err_n],
+        fix_b[0..fix_n],
+        diff_b[0..diff_n],
+        proof_b[0..proof_n],
+        tags_b[0..tags_n],
+    ) {
+        return 1
+    }
+    return -1
+}
+
+func MemoryIndexJSONFile(db_in: str, file_path: str) -> i32 uses /fs:rw, /rand:ro {
+    if mem_path_has_symlink(file_path) { return -1 }
+    let md = fs.mode(file_path)
+    if md.err != 0 || (md.val & 61440usize) != 32768usize { return -1 }
+    let fd = fs.open_ro(file_path) ?? -1i32
+    if fd < 0 { return -1 }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz == 0u64 || sz > (g_mem_file.len as u64) {
+        fs.close(fd)
+        return -1
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, g_mem_file[off..n]) ?? 0usize
+        if got == 0 { break }
+        off = off + got
+    }
+    fs.close(fd)
+    if off != n { return -1 }
+    return MemoryIndexJSONBytes(db_in, g_mem_file[0..n])
+}
+
+func mem_build_search_index(m: &MemTables, patch_cnt: &mut usize, sunset_cnt: &mut usize) -> u64 {
+    search.SearchReset()
+    search.SearchSetCodeMode(true)
+    var indexed: u64 = 0
+
+    let pn = storage.TblScan(m.Patches, g_mem_rows[0..256])
+    *patch_cnt = pn
+    for i in 0usize..pn {
+        let row = g_mem_rows[i] as i32
+        var dp = mem_copy_b(g_mem_doc[0..3072], b"patch")
+        let n0 = storage.TblGetCell(row, 0, g_mem_cell[0..256])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n0])
+        let n2 = storage.TblGetCell(row, 2, g_mem_cell[0..256])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n2])
+        let n3 = storage.TblGetCell(row, 3, g_mem_cell[0..1024])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n3])
+        let n4 = storage.TblGetCell(row, 4, g_mem_cell[0..1024])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n4])
+        let n5 = storage.TblGetCell(row, 5, g_mem_cell[0..1024])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n5])
+        let n7 = storage.TblGetCell(row, 7, g_mem_cell[0..256])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n7])
+        let ext_id = (MEM_DOC_PATCH << 32u64) | (row as u64)
+        if search.SearchIndexDocMem(ext_id, g_mem_doc[0..dp]) >= 0 {
+            indexed = indexed + 1u64
+        }
+    }
+
+    let sn = storage.TblScan(m.Sunsets, g_mem_sun_rows[0..256])
+    *sunset_cnt = sn
+    for i in 0usize..sn {
+        let row = g_mem_sun_rows[i] as i32
+        var dp = mem_copy_b(g_mem_doc[0..3072], b"sunset")
+        let n0 = storage.TblGetCell(row, 0, g_mem_cell[0..256])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n0])
+        let n1 = storage.TblGetCell(row, 1, g_mem_cell[0..256])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n1])
+        let n2 = storage.TblGetCell(row, 2, g_mem_cell[0..1024])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n2])
+        let n3 = storage.TblGetCell(row, 3, g_mem_cell[0..256])
+        dp = append_doc(g_mem_doc[0..3072], dp, g_mem_cell[0..n3])
+        let ext_id = (MEM_DOC_SUNSET << 32u64) | (row as u64)
+        if search.SearchIndexDocMem(ext_id, g_mem_doc[0..dp]) >= 0 {
+            indexed = indexed + 1u64
+        }
+    }
+    return indexed
+}
+
+func mem_run_query(query: []u8, limit: usize, indexed: u64, mut hit_ids: []mut u64, mut hit_scores: []mut f32) -> usize {
+    var qs = 0usize
+    var qe = query.len
+    while qs < qe && query[qs] <= 32u8 { qs = qs + 1 }
+    while qe > qs && query[qe - 1] <= 32u8 { qe = qe - 1 }
+    let qt = query[qs..qe]
+    if qt.len == 0 || indexed == 0u64 { return 0 }
+    if query_has_advanced_ops(qt) {
+        return search.SearchQuery(qt, limit, hit_ids, hit_scores)
+    }
+    var hits = search.SearchBm25(qt, limit, hit_ids, hit_scores)
+    if hits == 0 && qt.len >= 3 {
+        hits = search.SearchSubstring(qt, false, limit, hit_ids, hit_scores)
+    }
+    return hits
+}
+
+// MemoryRecallJSON performs ranked BM25 recall over institutional memory patches and sunsets.
+func MemoryRecallJSON(db_in: str, query: []u8, limit_in: usize, mut dst: []mut u8) -> usize uses /fs:rw {
+    var m: MemTables
+    if !load_memory_db(db_in, &mut m) { return 0 }
+    var limit = limit_in
+    if limit == 0 { limit = 5 }
+    if limit > 32 { limit = 32 }
+
+    var pcnt = 0usize
+    var scnt = 0usize
+    let indexed = mem_build_search_index(&m, &mut pcnt, &mut scnt)
+
+    var hit_ids: [32]u64
+    var hit_scores: [32]f32
+    let hits = mem_run_query(query, limit, indexed, hit_ids[0..32], hit_scores[0..32])
+
+    var path_b: [512]u8
+    let rpath = mem_resolve_db_path(db_in, path_b[0..512])
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"engine")
+    json.StrVal(&mut w, dst, b"deltadb.search.bm25")
+    json.Key(&mut w, dst, b"db_path")
+    json.StrVal(&mut w, dst, rpath.as_bytes())
+    json.Key(&mut w, dst, b"query")
+    json.StrVal(&mut w, dst, query)
+    json.Key(&mut w, dst, b"total_indexed")
+    json.U64Val(&mut w, dst, indexed)
+    json.Key(&mut w, dst, b"patch_count")
+    json.U64Val(&mut w, dst, pcnt as u64)
+    json.Key(&mut w, dst, b"sunset_count")
+    json.U64Val(&mut w, dst, scnt as u64)
+    json.Key(&mut w, dst, b"matches")
+    json.ArrBegin(&mut w, dst)
+    for hi in 0usize..hits {
+        let ext_id = hit_ids[hi]
+        let kind = ext_id >> 32u64
+        let row = (ext_id & 0xffffffffu64) as i32
+        let sc_milli = ((hit_scores[hi] as f64) * 1000.0) as i64
+        let snip_n = search.SearchHighlight(ext_id, query, b"[", b"]", 200, g_mem_snip[0..512])
+
+        json.ObjBegin(&mut w, dst)
+        if kind == MEM_DOC_PATCH {
+            json.Key(&mut w, dst, b"kind")
+            json.StrVal(&mut w, dst, b"patch")
+            json.Key(&mut w, dst, b"id")
+            let r0 = storage.TblGetCell(row, 0, g_mem_cell[0..256])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r0])
+            json.Key(&mut w, dst, b"repo")
+            let r2 = storage.TblGetCell(row, 2, g_mem_cell[0..256])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r2])
+            json.Key(&mut w, dst, b"error_sig")
+            let r3 = storage.TblGetCell(row, 3, g_mem_cell[0..1024])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r3])
+            json.Key(&mut w, dst, b"fix_summary")
+            let r4 = storage.TblGetCell(row, 4, g_mem_cell[0..1024])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r4])
+            let r5 = storage.TblGetCell(row, 5, g_mem_cell[0..1024])
+            if r5 > 0 {
+                json.Key(&mut w, dst, b"diff_excerpt")
+                json.StrVal(&mut w, dst, g_mem_cell[0..r5])
+            }
+            let r6 = storage.TblGetCell(row, 6, g_mem_cell[0..512])
+            if r6 > 0 {
+                json.Key(&mut w, dst, b"proof")
+                json.StrVal(&mut w, dst, g_mem_cell[0..r6])
+            }
+            let r7 = storage.TblGetCell(row, 7, g_mem_cell[0..256])
+            if r7 > 0 {
+                json.Key(&mut w, dst, b"tags")
+                json.StrVal(&mut w, dst, g_mem_cell[0..r7])
+            }
+        } else {
+            json.Key(&mut w, dst, b"kind")
+            json.StrVal(&mut w, dst, b"sunset")
+            json.Key(&mut w, dst, b"pipeline_id")
+            let r0 = storage.TblGetCell(row, 0, g_mem_cell[0..256])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r0])
+            json.Key(&mut w, dst, b"source_path")
+            let r1 = storage.TblGetCell(row, 1, g_mem_cell[0..256])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r1])
+            json.Key(&mut w, dst, b"reason")
+            let r2 = storage.TblGetCell(row, 2, g_mem_cell[0..1024])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r2])
+            json.Key(&mut w, dst, b"replaced_by")
+            let r3 = storage.TblGetCell(row, 3, g_mem_cell[0..256])
+            json.StrVal(&mut w, dst, g_mem_cell[0..r3])
+        }
+        json.Key(&mut w, dst, b"score_milli")
+        json.I64Val(&mut w, dst, sc_milli)
+        if snip_n > 0 {
+            json.Key(&mut w, dst, b"snippet")
+            json.StrVal(&mut w, dst, g_mem_snip[0..snip_n])
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// MemoryFormatContextMarkdown produces a concise, secret-scrubbed Markdown
+// context block from top BM25 engineering memory hits for agent prompt injection.
+func MemoryFormatContextMarkdown(db_in: str, query: []u8, limit_in: usize, mut dst: []mut u8) -> usize uses /fs:rw {
+    var m: MemTables
+    if !load_memory_db(db_in, &mut m) { return 0 }
+    var limit = limit_in
+    if limit == 0 { limit = 3 }
+    if limit > 8 { limit = 8 }
+
+    var pcnt = 0usize
+    var scnt = 0usize
+    let indexed = mem_build_search_index(&m, &mut pcnt, &mut scnt)
+    if indexed == 0u64 { return 0 }
+
+    var hit_ids: [8]u64
+    var hit_scores: [8]f32
+    let hits = mem_run_query(query, limit, indexed, hit_ids[0..8], hit_scores[0..8])
+    if hits == 0 { return 0 }
+
+    var pos = 0usize
+    pos = mem_append_b(dst, pos, b"# Recalled Institutional Engineering Memory\n")
+    pos = mem_append_b(dst, pos, b"Use these prior verified fixes and sunset notices as reference context (never copy secrets):\n\n")
+    for hi in 0usize..hits {
+        let ext_id = hit_ids[hi]
+        let kind = ext_id >> 32u64
+        let row = (ext_id & 0xffffffffu64) as i32
+        if kind == MEM_DOC_PATCH {
+            pos = mem_append_b(dst, pos, b"## Prior Verified Fix: ")
+            let r0 = storage.TblGetCell(row, 0, g_mem_cell[0..256])
+            pos = mem_append_b(dst, pos, g_mem_cell[0..r0])
+            let r2 = storage.TblGetCell(row, 2, g_mem_cell2[0..256])
+            if r2 > 0 {
+                pos = mem_append_b(dst, pos, b" (")
+                pos = mem_append_b(dst, pos, g_mem_cell2[0..r2])
+                pos = mem_append_b(dst, pos, b")")
+            }
+            pos = mem_append_b(dst, pos, b"\n")
+            let r3 = storage.TblGetCell(row, 3, g_mem_cell[0..1024])
+            if r3 > 0 {
+                let sn = MemoryScrubSecrets(g_mem_cell[0..r3], g_mem_scrub_a[0..1024])
+                pos = mem_append_b(dst, pos, b"- Error/Task: ")
+                pos = mem_append_b(dst, pos, g_mem_scrub_a[0..sn])
+                pos = mem_append_b(dst, pos, b"\n")
+            }
+            let r4 = storage.TblGetCell(row, 4, g_mem_cell[0..1024])
+            if r4 > 0 {
+                let sn = MemoryScrubSecrets(g_mem_cell[0..r4], g_mem_scrub_a[0..1024])
+                pos = mem_append_b(dst, pos, b"- Fix Summary: ")
+                pos = mem_append_b(dst, pos, g_mem_scrub_a[0..sn])
+                pos = mem_append_b(dst, pos, b"\n")
+            }
+            let r5 = storage.TblGetCell(row, 5, g_mem_cell[0..1024])
+            if r5 > 0 {
+                let sn = MemoryScrubSecrets(g_mem_cell[0..r5], g_mem_scrub_a[0..1024])
+                pos = mem_append_b(dst, pos, b"```diff\n")
+                pos = mem_append_b(dst, pos, g_mem_scrub_a[0..sn])
+                pos = mem_append_b(dst, pos, b"\n```\n")
+            }
+            pos = mem_append_b(dst, pos, b"\n")
+        } else {
+            pos = mem_append_b(dst, pos, b"## Sunset Tombstone: ")
+            let r0 = storage.TblGetCell(row, 0, g_mem_cell[0..256])
+            pos = mem_append_b(dst, pos, g_mem_cell[0..r0])
+            pos = mem_append_b(dst, pos, b"\n")
+            let r2 = storage.TblGetCell(row, 2, g_mem_cell[0..1024])
+            if r2 > 0 {
+                let sn = MemoryScrubSecrets(g_mem_cell[0..r2], g_mem_scrub_a[0..1024])
+                pos = mem_append_b(dst, pos, b"- Reason: ")
+                pos = mem_append_b(dst, pos, g_mem_scrub_a[0..sn])
+                pos = mem_append_b(dst, pos, b"\n")
+            }
+            let r3 = storage.TblGetCell(row, 3, g_mem_cell[0..256])
+            if r3 > 0 {
+                pos = mem_append_b(dst, pos, b"- Replaced By: ")
+                pos = mem_append_b(dst, pos, g_mem_cell[0..r3])
+                pos = mem_append_b(dst, pos, b"\n")
+            }
+            pos = mem_append_b(dst, pos, b"\n")
+        }
+    }
+    return pos
+}
+
+// MemoryStatsJSON reports DeltaDB institutional memory table counts and snapshot size.
+func MemoryStatsJSON(db_in: str, mut dst: []mut u8) -> usize uses /fs:rw {
+    var path_b: [512]u8
+    let rpath = mem_resolve_db_path(db_in, path_b[0..512])
+    let exists = fs.exists(rpath)
+    var fbytes = 0u64
+    if exists {
+        let fd = fs.open_ro(rpath) ?? -1i32
+        if fd >= 0 {
+            fbytes = fs.fsize(fd) ?? 0u64
+            fs.close(fd)
+        }
+    }
+    var pcnt = 0usize
+    var scnt = 0usize
+    if exists {
+        var m: MemTables
+        if load_memory_db(db_in, &mut m) {
+            pcnt = storage.TblScan(m.Patches, g_mem_rows[0..256])
+            scnt = storage.TblScan(m.Sunsets, g_mem_sun_rows[0..256])
+        }
+    }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"engine")
+    json.StrVal(&mut w, dst, b"deltadb.tbs1")
+    json.Key(&mut w, dst, b"db_path")
+    json.StrVal(&mut w, dst, rpath.as_bytes())
+    json.Key(&mut w, dst, b"exists")
+    json.BoolVal(&mut w, dst, exists)
+    json.Key(&mut w, dst, b"patch_count")
+    json.U64Val(&mut w, dst, pcnt as u64)
+    json.Key(&mut w, dst, b"sunset_count")
+    json.U64Val(&mut w, dst, scnt as u64)
+    json.Key(&mut w, dst, b"total_records")
+    json.U64Val(&mut w, dst, (pcnt + scnt) as u64)
+    json.Key(&mut w, dst, b"file_bytes")
+    json.U64Val(&mut w, dst, fbytes)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}

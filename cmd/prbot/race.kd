@@ -42,6 +42,7 @@ struct RaceCand {
     DiffLen: usize,
     LogExcerpt: [1024]u8,
     LogLen: usize,
+    Proof: history.ProofSummary,
     Created: bool,
 }
 
@@ -90,6 +91,11 @@ var g_race_tst_len: [8]usize
 var g_race_tst_hash: [8][64]u8
 var g_race_tape: engine.ParsedTape
 var g_race_tape_json: [262144]u8
+var g_proof_opts: ProofGateOpts
+var g_proof_mem_ctx_len: usize = 0
+var g_proof_mem_file_len: usize = 0
+var g_proof_esc_name: [64]u8
+var g_proof_esc_name_len: usize = 0
 
 // Pure-Kuda unified diff scratch buffers (bounded, zero heap; supports up to 256 KiB / 8192 lines per file).
 const UDIFF_MAX_LINES: usize = 8192
@@ -135,6 +141,14 @@ func race_usage() uses /io/stderr:wo {
     eprintln("  --races-dir <dir>            persist race JSON for Shimu Control Center /races")
     eprintln("  --keep-winner                keep winning CoW ws alive for UI one-click promote")
     eprintln("  --record-tape <path>         write replayable signed eusocia.tape/v1 execution tape")
+    eprintln("  --egress-tape <path>         hash & link external egress tape sha256 into tape + provenance")
+    eprintln("  --diff-scope <glob>          restrict candidate diffs to matching paths (comma-separated globs)")
+    eprintln("  --max-cap-delta <mode>       capability delta policy: none|allow-ro|any")
+    eprintln("  --require-verify             enforce `kuda verify --json` and record PROVED block count")
+    eprintln("  --require-zero-alloc         enforce `kuda build --facts` allocates:false on all functions")
+    eprintln("  --derive-sandbox             derive least-privilege cells.policy/v1 from base caps")
+    eprintln("  --escalate-backend <spec>    tiered fallback backend/model/harness when primary fails")
+    eprintln("  --memory-db <path>           DeltaDB institutional memory (.tbs1) for recall + winner indexing")
     eprintln("  --provenance <path>          write signed eusocia.provenance/v1 receipt")
     eprintln("  --provenance-key <secret>    HMAC-SHA256 signing key (prefer --provenance-key-env)")
     eprintln("  --provenance-key-env <VAR>   env var for HMAC-SHA256 key (default EUSOCIA_PROVENANCE_KEY)")
@@ -937,6 +951,14 @@ func race_verify_branch(
     let branch_ws = str.from_bytes(g_race_cands[ci].BranchWs[0..g_race_cands[ci].BranchWsLen])
     var out_n = 0usize
 
+    // Initialize candidate ProofSummary.
+    g_race_cands[ci].Proof = history.EmptyProofSummary()
+    g_race_cands[ci].Proof.Present = true
+    g_race_cands[ci].Proof.CostMicros = g_race_cands[ci].CostMicros
+    if g_proof_opts.EgressTapeShaLen == 64 {
+        g_race_cands[ci].Proof.EgressTapeSha256Len = b_copy(g_race_cands[ci].Proof.EgressTapeSha256[0..64], g_proof_opts.EgressTapeSha[0..64])
+    }
+
     // Capture per-candidate CoW summary + unified diff hunks for UI side-by-side comparison.
     var raw_dn = 0usize
     g_race_cands[ci].DiffLen = race_build_unified_diff(
@@ -948,6 +970,23 @@ func race_verify_branch(
         &mut raw_dn,
         g_race_cands[ci].Diff[0..4096],
     )
+
+    // 0. Declarative `--diff-scope` path guardrail (rejects out-of-scope edits before compilation).
+    if g_proof_opts.DiffScope.len > 0 {
+        var bad_p: [256]u8
+        var bad_n = 0usize
+        if !proof_check_diff_scope(g_race_cand_raw_diff[0..raw_dn], g_proof_opts.DiffScope, bad_p[0..256], &mut bad_n) {
+            g_race_cands[ci].Proof.DiffScopeOK = false
+            race_set_status(&mut g_race_cands[ci], b"diff_scope_violated")
+            var msg_b: [320]u8
+            var mp = b_copy(msg_b[0..320], b"diff_scope rejected path: ")
+            mp = mp + b_copy(msg_b[mp..320], bad_p[0..bad_n])
+            g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], msg_b[0..mp])
+            let _ = history.Sha256Hex(msg_b[0..mp], g_race_cands[ci].OutHash[0..64])
+            return false
+        }
+        g_race_cands[ci].Proof.DiffScopeOK = true
+    }
 
     // 1. `kuda check --no-cache <pkg>`
     var chk_args: [3]str
@@ -967,13 +1006,35 @@ func race_verify_branch(
         return false
     }
 
-    // 2. Optional `kuda verify <verify_arg>`
+    // 1b. Capability-delta guardrail (`kuda explain --caps --json` vs baseline).
+    if g_proof_opts.MaxCapDelta.len > 0 || g_proof_opts.RequireVerify || g_proof_opts.RequireZeroAlloc || g_proof_opts.DeriveSandbox {
+        if !proof_eval_cap_delta(cells_bin, branch_ws, ws_opts, pkg_arg, g_proof_opts.MaxCapDelta, &mut g_race_cands[ci].Proof) {
+            race_set_status(&mut g_race_cands[ci], b"cap_delta_violated")
+            var msg_b: [256]u8
+            var mp = b_copy(msg_b[0..256], b"max_cap_delta rejected added caps: ")
+            mp = mp + b_copy(msg_b[mp..256], g_race_cands[ci].Proof.CapDelta[0..g_race_cands[ci].Proof.CapDeltaLen])
+            g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], msg_b[0..mp])
+            let _ = history.Sha256Hex(msg_b[0..mp], g_race_cands[ci].OutHash[0..64])
+            return false
+        }
+    }
+
+    // 2. Optional `kuda verify [--json] <verify_arg>`
     if verify_arg.len > 0 {
-        var ver_args: [2]str
-        ver_args[0] = "verify"
-        ver_args[1] = verify_arg
+        var ver_rc = 0i32
         out_n = 0
-        let ver_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", ver_args[0..2], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+        if g_proof_opts.RequireVerify {
+            var vargs: [3]str
+            vargs[0] = "verify"
+            vargs[1] = "--json"
+            vargs[2] = verify_arg
+            ver_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", vargs[0..3], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+        } else {
+            var vargs2: [2]str
+            vargs2[0] = "verify"
+            vargs2[1] = verify_arg
+            ver_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", vargs2[0..2], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+        }
         var safe_ver = out_n
         if safe_ver > 65536 { safe_ver = 65536 }
         g_race_cands[ci].VerifyRC = ver_rc
@@ -981,8 +1042,31 @@ func race_verify_branch(
         let _ = history.Sha256Hex(g_race_cmd_out[0..safe_ver], g_race_ver_hash[ci][0..64])
         let _ = b_copy(g_race_cands[ci].OutHash[0..64], g_race_ver_hash[ci][0..64])
         g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..safe_ver])
-        if ver_rc != 0 {
-            race_set_status(&mut g_race_cands[ci], b"verify_failed")
+        if g_proof_opts.RequireVerify {
+            var vok = false
+            var proved_n = 0i64
+            proof_parse_verify_json(g_race_cmd_out[0..safe_ver], &mut vok, &mut proved_n)
+            g_race_cands[ci].Proof.VerifyOK = ver_rc == 0 && vok
+            g_race_cands[ci].Proof.ProvedBlocks = proved_n
+            if ver_rc != 0 || !vok {
+                race_set_status(&mut g_race_cands[ci], b"verify_failed")
+                return false
+            }
+        } else {
+            g_race_cands[ci].Proof.VerifyOK = ver_rc == 0
+            if ver_rc != 0 {
+                race_set_status(&mut g_race_cands[ci], b"verify_failed")
+                return false
+            }
+        }
+    }
+
+    // 2b. Optional zero-allocation proof gate (`kuda build --facts`).
+    if g_proof_opts.RequireZeroAlloc {
+        if !proof_check_zero_alloc(cells_bin, branch_ws, ws_opts, pkg_arg, &mut g_race_cands[ci].Proof) {
+            race_set_status(&mut g_race_cands[ci], b"alloc_gate_failed")
+            g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], b"zero-alloc gate failed (kuda build --facts reported heap allocation)")
+            let _ = history.Sha256Hex(b"alloc_gate_failed", g_race_cands[ci].OutHash[0..64])
             return false
         }
     }
@@ -1116,10 +1200,22 @@ func race_write_tape(
     g_race_tape.PostTreeDigestLen = history.Sha256Hex(raw_ws_diff, g_race_tape.PostTreeDigest[0..64])
     g_race_tape.EgressTapeRefLen = 0
     g_race_tape.EgressTapeSha256Len = 0
+    if g_proof_opts.EgressTapePath.len > 0 && g_proof_opts.EgressTapeShaLen == 64 {
+        g_race_tape.EgressTapeRefLen = b_copy(g_race_tape.EgressTapeRef[0..256], g_proof_opts.EgressTapePath.as_bytes())
+        g_race_tape.EgressTapeSha256Len = b_copy(g_race_tape.EgressTapeSha256[0..64], g_proof_opts.EgressTapeSha[0..64])
+    }
+    g_race_tape.AgentTapeRefLen = 0
+    g_race_tape.AgentTapeSha256Len = 0
+    g_race_tape.ParentTapeSha256Len = 0
     g_race_tape.FactotumDigestLen = history.Sha256Hex(b"eusocia.factotum/v1\nnone\n", g_race_tape.FactotumDigest[0..64])
     g_race_tape.ForkedFromLen = 0
     g_race_tape.ForkStepLen = 0
     g_race_tape.TotalCostMicros = spent_micros
+    if winner_idx >= 0 {
+        g_race_tape.Proof = g_race_cands[winner_idx as usize].Proof
+    } else {
+        g_race_tape.Proof = history.EmptyProofSummary()
+    }
     g_race_tape.StepCount = 0
 
     if winner_idx >= 0 {
@@ -1187,6 +1283,13 @@ func race_write_ui_record(
     var ui_diff_n = diff_b.len
     if ui_diff_n > 8192 { ui_diff_n = 8192 }
     json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], diff_b[0..ui_diff_n])
+    for ci in 0usize..cand_cnt {
+        if winner_name.len > 0 && proof_bytes_eq(g_race_cands[ci].Name.as_bytes(), winner_name) && g_race_cands[ci].Proof.Present {
+            json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"proof_summary")
+            history.WriteProofSummaryObj(&g_race_cands[ci].Proof, &mut w, g_race_rec_json[0..g_race_rec_json.len])
+            break
+        }
+    }
     json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"candidates")
     json.ArrBegin(&mut w, g_race_rec_json[0..g_race_rec_json.len])
     for ci in 0usize..cand_cnt {
@@ -1209,6 +1312,10 @@ func race_write_ui_record(
         json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].Diff[0..g_race_cands[ci].DiffLen])
         json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"log_excerpt")
         json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].LogExcerpt[0..g_race_cands[ci].LogLen])
+        if g_race_cands[ci].Proof.Present {
+            json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"proof_summary")
+            history.WriteProofSummaryObj(&g_race_cands[ci].Proof, &mut w, g_race_rec_json[0..g_race_rec_json.len])
+        }
         json.ObjEnd(&mut w, g_race_rec_json[0..g_race_rec_json.len])
     }
     json.ArrEnd(&mut w, g_race_rec_json[0..g_race_rec_json.len])
@@ -1281,6 +1388,12 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     var state_dir_in = ""
     var format = "text"
     var cand_cnt = 0usize
+    g_proof_opts = proof_empty_opts()
+    g_proof_mem_ctx_len = 0
+    g_proof_mem_file_len = 0
+    var escalated = false
+    var memory_recalled = false
+    var memory_indexed = false
 
     var i = 2usize
     while i < argc {
@@ -1535,6 +1648,19 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         else if a == "--keep-winner" { keep_winner = true; i = i + 1; continue }
         else if a == "--record-tape" && i + 1 < argc { record_tape_path = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--record-tape=") { record_tape_path = str.slice(a, 14, a.len); i = i + 1; continue }
+        else if a == "--egress-tape" && i + 1 < argc { g_proof_opts.EgressTapePath = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--egress-tape=") { g_proof_opts.EgressTapePath = str.slice(a, 14, a.len); i = i + 1; continue }
+        else if a == "--diff-scope" && i + 1 < argc { g_proof_opts.DiffScope = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--diff-scope=") { g_proof_opts.DiffScope = str.slice(a, 13, a.len); i = i + 1; continue }
+        else if a == "--max-cap-delta" && i + 1 < argc { g_proof_opts.MaxCapDelta = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--max-cap-delta=") { g_proof_opts.MaxCapDelta = str.slice(a, 16, a.len); i = i + 1; continue }
+        else if a == "--require-verify" { g_proof_opts.RequireVerify = true; i = i + 1; continue }
+        else if a == "--require-zero-alloc" { g_proof_opts.RequireZeroAlloc = true; i = i + 1; continue }
+        else if a == "--derive-sandbox" { g_proof_opts.DeriveSandbox = true; i = i + 1; continue }
+        else if a == "--escalate-backend" && i + 1 < argc { g_proof_opts.EscalateSpec = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--escalate-backend=") { g_proof_opts.EscalateSpec = str.slice(a, 19, a.len); i = i + 1; continue }
+        else if a == "--memory-db" && i + 1 < argc { g_proof_opts.MemoryDB = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--memory-db=") { g_proof_opts.MemoryDB = str.slice(a, 12, a.len); i = i + 1; continue }
         else if a == "--provenance" && i + 1 < argc { prov_path = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--provenance=") { prov_path = str.slice(a, 13, a.len); i = i + 1; continue }
         else if a == "--provenance-key" && i + 1 < argc { prov_key = os.argv(i + 1); i = i + 2; continue }
@@ -1576,6 +1702,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 CostMicros: 0,
                 DiffLen: 0,
                 LogLen: 0,
+                Proof: history.EmptyProofSummary(),
                 Created: false,
             }
             g_race_chk_len[cand_cnt] = 0
@@ -1615,6 +1742,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 CostMicros: 0,
                 DiffLen: 0,
                 LogLen: 0,
+                Proof: history.EmptyProofSummary(),
                 Created: false,
             }
             g_race_chk_len[cand_cnt] = 0
@@ -1666,6 +1794,37 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         return 2
     }
     if test_arg.len == 0 { test_arg = pkg_arg }
+    if g_proof_opts.RequireVerify && verify_arg.len == 0 {
+        verify_arg = pkg_arg
+    }
+    if g_proof_opts.MaxCapDelta.len > 0 && g_proof_opts.MaxCapDelta != "none" && g_proof_opts.MaxCapDelta != "allow-ro" && g_proof_opts.MaxCapDelta != "any" {
+        eprintln("prbot race: invalid --max-cap-delta '{}' (expected none, allow-ro, or any)", g_proof_opts.MaxCapDelta)
+        return 2
+    }
+    if g_proof_opts.EscalateSpec.len > 0 && !proof_parse_escalate_spec(g_proof_opts.EscalateSpec) {
+        eprintln("prbot race: invalid --escalate-backend '{}' (expected backend[:model|path])", g_proof_opts.EscalateSpec)
+        return 2
+    }
+    if g_proof_opts.EgressTapePath.len > 0 {
+        let etb = g_proof_opts.EgressTapePath.as_bytes()
+        var rl: [16]u8
+        var ei = 0usize
+        if etb.len > 0 && etb[0] == 47u8 { ei = 1 }
+        while ei <= etb.len {
+            if ei == etb.len || etb[ei] == 47u8 {
+                if ei > 0 && fs.readlink(str.from_bytes(etb[0..ei]), rl[0..16]).err == 0 {
+                    eprintln("prbot race: --egress-tape symlink rejected: {}", g_proof_opts.EgressTapePath)
+                    return 2
+                }
+            }
+            ei = ei + 1
+        }
+        g_proof_opts.EgressTapeShaLen = history.FileSha256Hex(g_proof_opts.EgressTapePath, g_proof_opts.EgressTapeSha[0..64])
+        if g_proof_opts.EgressTapeShaLen != 64 {
+            eprintln("prbot race: --egress-tape unreadable or non-regular file: {}", g_proof_opts.EgressTapePath)
+            return 2
+        }
+    }
     if prov_key.len == 0 {
         prov_key = env.GetOr(prov_key_env, "")
     }
@@ -1807,6 +1966,44 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     var root_created = false
     var root_ws = ""
 
+    // Pre-flight proof-carrying hooks: capture base capabilities, derive sandbox policy, and recall institutional memory.
+    if g_proof_opts.MaxCapDelta.len > 0 || g_proof_opts.DeriveSandbox || g_proof_opts.RequireVerify || g_proof_opts.RequireZeroAlloc {
+        let _ = proof_capture_base_caps(abs_base, pkg_arg)
+    }
+    if g_proof_opts.DeriveSandbox {
+        let _ = proof_derive_sandbox_policy(cells_bin, state_dir, abs_base, pkg_arg, &mut g_proof_opts)
+        if agent_mode == "inu" {
+            g_proof_opts.CellsSupportsCapPolicy = proof_probe_cli_flag(inu_bin, b"--cap-policy")
+        }
+    }
+    if g_proof_opts.MemoryDB.len > 0 {
+        proof_probe_baseline_error(abs_base, pkg_arg, test_arg)
+        var q_buf: [2560]u8
+        var qp = 0usize
+        if g_proof_base_err_len > 0 {
+            qp = b_copy(q_buf[0..2560], g_proof_base_err[0..g_proof_base_err_len])
+        }
+        if cand_cnt > 0 && g_race_cands[0].OverlayDir.len > 0 {
+            if qp > 0 && qp < 2560 { q_buf[qp] = 32u8; qp = qp + 1 }
+            qp = qp + b_copy(q_buf[qp..2560], g_race_cands[0].OverlayDir.as_bytes())
+        }
+        if qp == 0 { qp = b_copy(q_buf[0..2560], pkg_arg.as_bytes()) }
+        g_proof_mem_ctx_len = history.MemoryFormatContextMarkdown(g_proof_opts.MemoryDB, q_buf[0..qp], 3usize, g_proof_mem_ctx[0..g_proof_mem_ctx.len])
+        if g_proof_mem_ctx_len > 0 {
+            memory_recalled = true
+            var mf_b: [600]u8
+            let mf_path = join_p(state_dir, b"memory-context.md", mf_b[0..600])
+            let mwr = stdfs.WriteFileAtomic(mf_path, g_proof_mem_ctx[0..g_proof_mem_ctx_len])
+            if mwr.err == 0 && mwr.val == g_proof_mem_ctx_len {
+                let _ = fs.chmod(mf_path, 384usize) // 0600
+                g_proof_mem_file_len = b_copy(g_proof_mem_file[0..600], mf_path.as_bytes())
+            }
+            if agent_mode == "inu" {
+                g_proof_opts.InuSupportsContextFile = proof_probe_cli_flag(inu_bin, b"--context-file")
+            }
+        }
+    }
+
     g_race_pre_ws_cnt = 0
     if !owned_state {
         race_snapshot_existing_ws(cells_bin, state_dir)
@@ -1858,7 +2055,23 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             wrap[wn] = state_env_str; wn = wn + 1
             wrap[wn] = inu_bin; wn = wn + 1
             wrap[wn] = "-p"; wn = wn + 1
-            wrap[wn] = g_race_cands[ci].OverlayDir; wn = wn + 1
+            if g_proof_mem_ctx_len > 0 && !g_proof_opts.InuSupportsContextFile {
+                var pp = b_copy(g_proof_prompt_buf[ci][0..24576], g_proof_mem_ctx[0..g_proof_mem_ctx_len])
+                pp = pp + b_copy(g_proof_prompt_buf[ci][pp..24576], b"\n# Task\n")
+                pp = pp + b_copy(g_proof_prompt_buf[ci][pp..24576], g_race_cands[ci].OverlayDir.as_bytes())
+                g_proof_prompt_lens[ci] = pp
+                wrap[wn] = str.from_bytes(g_proof_prompt_buf[ci][0..pp]); wn = wn + 1
+            } else {
+                wrap[wn] = g_race_cands[ci].OverlayDir; wn = wn + 1
+            }
+            if g_proof_mem_file_len > 0 && g_proof_opts.InuSupportsContextFile {
+                wrap[wn] = "--context-file"; wn = wn + 1
+                wrap[wn] = str.from_bytes(g_proof_mem_file[0..g_proof_mem_file_len]); wn = wn + 1
+            }
+            if g_proof_opts.DerivedPolicyPathLen > 0 && g_proof_opts.CellsSupportsCapPolicy {
+                wrap[wn] = "--cap-policy"; wn = wn + 1
+                wrap[wn] = str.from_bytes(g_proof_opts.DerivedPolicyPath[0..g_proof_opts.DerivedPolicyPathLen]); wn = wn + 1
+            }
             if use_model_adapter {
                 wrap[wn] = "--model"; wn = wn + 1
                 wrap[wn] = agent_model; wn = wn + 1
@@ -2106,6 +2319,165 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         }
     }
 
+    // Tiered escalation (`--escalate-backend <spec>`): when all primary candidates fail within
+    // remaining budget, escalate to the configured frontier backend/harness/overlay.
+    if winner_idx < 0 && !budget_hit && g_proof_opts.EscalateSpec.len > 0 && cand_cnt < MAX_RACE_CANDS {
+        if has_budget && spent_micros + cand_cost > budget_micros {
+            budget_hit = true
+        } else {
+            escalated = true
+            let ei = cand_cnt
+            cand_cnt = cand_cnt + 1
+            let esc_bk = str.from_bytes(g_proof_esc_backend[0..g_proof_esc_backend_len])
+            let esc_arg = str.from_bytes(g_proof_esc_arg[0..g_proof_esc_arg_len])
+            var enp = b_copy(g_proof_esc_name[0..64], b"escalate-")
+            enp = enp + b_copy(g_proof_esc_name[enp..64], g_proof_esc_backend[0..g_proof_esc_backend_len])
+            g_proof_esc_name_len = enp
+            g_race_cands[ei] = RaceCand.{
+                Name: str.from_bytes(g_proof_esc_name[0..enp]),
+                OverlayDir: esc_arg,
+                BranchWsLen: 0,
+                StatusLen: 0,
+                AgentRC: -1,
+                CheckRC: -1,
+                VerifyRC: -1,
+                TestRC: -1,
+                CostMicros: cand_cost,
+                DiffLen: 0,
+                LogLen: 0,
+                Proof: history.EmptyProofSummary(),
+                Created: false,
+            }
+            g_race_chk_len[ei] = 0
+            g_race_ver_len[ei] = 0
+            g_race_tst_len[ei] = 0
+            spent_micros = spent_micros + cand_cost
+
+            if esc_bk == "overlay" && esc_arg.len > 0 {
+                if !root_created {
+                    var rp = b_copy(g_race_root_ws[0..96], b"prbot-r-")
+                    rp = rp + b_copy(g_race_root_ws[rp..96], pid_s)
+                    g_race_root_ws[rp] = 45u8; rp = rp + 1
+                    rp = rp + b_copy(g_race_root_ws[rp..96], mono_s)
+                    root_ws = str.from_bytes(g_race_root_ws[0..rp])
+                    var cr_n = 0usize
+                    if engine.WsCreate(cells_bin, state_dir, root_ws, abs_base, g_race_cmd_out[0..4096], &mut cr_n) == 0 {
+                        root_created = true
+                    }
+                }
+                if root_created {
+                    var bp = b_copy(g_race_cands[ei].BranchWs[0..128], root_ws.as_bytes())
+                    bp = bp + b_copy(g_race_cands[ei].BranchWs[bp..128], b"-esc")
+                    g_race_cands[ei].BranchWsLen = bp
+                    let ews = str.from_bytes(g_race_cands[ei].BranchWs[0..bp])
+                    var br_n = 0usize
+                    if engine.WsBranch(cells_bin, state_dir, root_ws, ews, g_race_cmd_out[0..4096], &mut br_n) == 0 {
+                        g_race_cands[ei].Created = true
+                        var bdir_b: [640]u8
+                        var up_b: [704]u8
+                        let bdir = join_p(state_dir, ews.as_bytes(), bdir_b[0..640])
+                        let upper_dir = join_p(bdir, b"upper", up_b[0..704])
+                        if stage_overlay_dir(esc_arg, upper_dir, 0u32) {
+                            if race_verify_branch(cells_bin, state_dir, abs_base, &ws_opts, ei, pkg_arg, verify_arg, test_arg) {
+                                winner_idx = ei as i32
+                            }
+                        } else {
+                            race_set_status(&mut g_race_cands[ei], b"stage_failed")
+                        }
+                    } else {
+                        race_set_status(&mut g_race_cands[ei], b"branch_failed")
+                    }
+                }
+            } else {
+                var e_inu = inu_bin
+                if e_inu.len == 0 { e_inu = engine.FindInuBin(g_race_inu_bin[0..512]) }
+                if e_inu.len > 0 && fs.exists(e_inu) {
+                    var env_p = b_copy(g_race_inu_env_state[0..600], b"CELLS_STATE_DIR=")
+                    env_p = env_p + b_copy(g_race_inu_env_state[env_p..600], state_dir.as_bytes())
+                    let state_env_str = str.from_bytes(g_race_inu_env_state[0..env_p])
+                    var tb_b: [16]u8
+                    let ts_b = text.FormatI64(tier as i64, tb_b[0..16]) ?? b"1"
+                    var tfp = b_copy(g_race_inu_tier_flag[0..32], b"--tier=")
+                    tfp = tfp + b_copy(g_race_inu_tier_flag[tfp..32], ts_b)
+                    let tier_flag_str = str.from_bytes(g_race_inu_tier_flag[0..tfp])
+
+                    var wrap: [24]str
+                    var wn = 0usize
+                    wrap[wn] = state_env_str; wn = wn + 1
+                    wrap[wn] = e_inu; wn = wn + 1
+                    wrap[wn] = "-p"; wn = wn + 1
+                    var eprompt = g_race_cands[0].OverlayDir
+                    if g_proof_mem_ctx_len > 0 && !g_proof_opts.InuSupportsContextFile {
+                        var pp = b_copy(g_proof_prompt_buf[ei][0..24576], g_proof_mem_ctx[0..g_proof_mem_ctx_len])
+                        pp = pp + b_copy(g_proof_prompt_buf[ei][pp..24576], b"\n# Task\n")
+                        pp = pp + b_copy(g_proof_prompt_buf[ei][pp..24576], eprompt.as_bytes())
+                        eprompt = str.from_bytes(g_proof_prompt_buf[ei][0..pp])
+                    }
+                    wrap[wn] = eprompt; wn = wn + 1
+                    if esc_bk == "harness" {
+                        wrap[wn] = "--harness"; wn = wn + 1
+                        wrap[wn] = esc_arg; wn = wn + 1
+                    } else if esc_bk == "local" {
+                        wrap[wn] = "--local"; wn = wn + 1
+                        wrap[wn] = esc_arg; wn = wn + 1
+                    } else {
+                        let bflag = race_backend_flag(race_normalize_backend(esc_bk))
+                        if bflag.len > 0 {
+                            wrap[wn] = bflag; wn = wn + 1
+                            if esc_arg.len > 0 { wrap[wn] = esc_arg; wn = wn + 1 }
+                        }
+                    }
+                    wrap[wn] = tier_flag_str; wn = wn + 1
+                    wrap[wn] = "--kuda"; wn = wn + 1
+                    wrap[wn] = "--json"; wn = wn + 1
+
+                    var empty_env: [1]str
+                    var in_fd = -1i32
+                    var out_fd = -1i32
+                    let epid = proc.start_pipes("/usr/bin/env", wrap[0..wn], empty_env[0..0], abs_base, &mut in_fd, &mut out_fd) ?? -1i32
+                    if epid > 0 {
+                        fs.close(in_fd)
+                        var eout_len = 0usize
+                        while true {
+                            let got = fs.read_fd(out_fd, g_race_read_chunk[0..4096]) ?? 0usize
+                            if got == 0 { break }
+                            let add = b_copy(g_race_inu_out[ei][eout_len..32768], g_race_read_chunk[0..got])
+                            eout_len = eout_len + add
+                        }
+                        fs.close(out_fd)
+                        var ecode = 125i32
+                        let _ = proc.wait_nb(epid, &mut ecode)
+                        // Spin briefly with tiny sleep if still exiting after EOF on pipe.
+                        for _ in 0usize..200 {
+                            let wr = proc.wait_nb(epid, &mut ecode)
+                            if wr.err != 0 || wr.val { break }
+                            clock.sleep_ms(5)
+                        }
+                        g_race_cands[ei].AgentRC = ecode
+                        let eslice = g_race_inu_out[ei][0..eout_len]
+                        let ews_n = race_extract_inu_workspace(eslice, g_race_cands[ei].BranchWs[0..128])
+                        if ews_n > 0 {
+                            g_race_cands[ei].BranchWsLen = ews_n
+                            g_race_cands[ei].Created = true
+                        }
+                        if ecode == 0 && ews_n > 0 {
+                            if race_verify_branch(cells_bin, state_dir, abs_base, &ws_opts, ei, pkg_arg, verify_arg, test_arg) {
+                                winner_idx = ei as i32
+                            }
+                        } else {
+                            race_set_status(&mut g_race_cands[ei], b"agent_failed")
+                            g_race_cands[ei].LogLen = race_copy_tail(g_race_cands[ei].LogExcerpt[0..1024], eslice)
+                        }
+                    } else {
+                        race_set_status(&mut g_race_cands[ei], b"agent_spawn_failed")
+                    }
+                } else {
+                    race_set_status(&mut g_race_cands[ei], b"agent_spawn_failed")
+                }
+            }
+        }
+    }
+
     var raw_diff_n = 0usize
     var diff_n = 0usize
     var promoted = false
@@ -2145,6 +2517,27 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
 
     var rid_b: [64]u8
     let rid_n = journal.NewRunID(rid_b[0..64])
+
+    // Auto-index verified winning patch into DeltaDB institutional engineering memory (`--memory-db`).
+    if winner_idx >= 0 && g_proof_opts.MemoryDB.len > 0 && str.from_bytes(status_b) == "ok" {
+        let wi = winner_idx as usize
+        var pmeta: [512]u8
+        let pmeta_n = history.WriteProofSummaryJSON(&g_race_cands[wi].Proof, pmeta[0..512])
+        var err_sig: []u8 = g_proof_base_err[0..g_proof_base_err_len]
+        if err_sig.len == 0 { err_sig = g_race_cands[wi].OverlayDir.as_bytes() }
+        var diff_ex = g_race_diff[0..diff_n]
+        if diff_ex.len > 1024 { diff_ex = diff_ex[0..1024] }
+        memory_indexed = history.MemoryIndexPatch(
+            g_proof_opts.MemoryDB,
+            rid_b[0..rid_n],
+            abs_base.as_bytes(),
+            err_sig,
+            winner_name,
+            diff_ex,
+            pmeta[0..pmeta_n],
+            agent_mode.as_bytes(),
+        )
+    }
 
     var keep_idx: i32 = -1
     if keep_winner && winner_idx >= 0 && !promoted && abs_races_dir.len > 0 {
@@ -2244,7 +2637,11 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     }
     json.ArrEnd(&mut sw, g_race_steps[0..g_race_steps.len])
 
-    let prov_n = history.WriteProvenanceJSON(
+    var win_proof = history.EmptyProofSummary()
+    if winner_idx >= 0 {
+        win_proof = g_race_cands[winner_idx as usize].Proof
+    }
+    let prov_n = history.WriteProvenanceJSONWithProof(
         rid_b[0..rid_n],
         b"prbot-race",
         plan_hex[0..plan_n],
@@ -2253,6 +2650,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         b"",
         spent_micros,
         g_race_steps[0..sw.pos],
+        &win_proof,
         prov_key.as_bytes(),
         g_race_prov[0..g_race_prov.len],
     )
@@ -2301,6 +2699,30 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         json.StrVal(&mut w, g_race_json[0..g_race_json.len], prov_path.as_bytes())
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"provenance_signed")
         json.BoolVal(&mut w, g_race_json[0..g_race_json.len], prov_key.len > 0 && prov_n > 0)
+        json.Key(&mut w, g_race_json[0..g_race_json.len], b"escalated")
+        json.BoolVal(&mut w, g_race_json[0..g_race_json.len], escalated)
+        if g_proof_opts.EscalateSpec.len > 0 {
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"escalate_backend")
+            json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_proof_opts.EscalateSpec.as_bytes())
+        }
+        if g_proof_opts.DerivedPolicyShaLen == 64 {
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"derived_policy_sha256")
+            json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_proof_opts.DerivedPolicySha[0..64])
+        }
+        if g_proof_opts.EgressTapeShaLen == 64 {
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"egress_tape_sha256")
+            json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_proof_opts.EgressTapeSha[0..64])
+        }
+        if g_proof_opts.MemoryDB.len > 0 {
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"memory_recalled")
+            json.BoolVal(&mut w, g_race_json[0..g_race_json.len], memory_recalled)
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"memory_indexed")
+            json.BoolVal(&mut w, g_race_json[0..g_race_json.len], memory_indexed)
+        }
+        if win_proof.Present {
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"proof_summary")
+            history.WriteProofSummaryObj(&win_proof, &mut w, g_race_json[0..g_race_json.len])
+        }
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"candidates")
         json.ArrBegin(&mut w, g_race_json[0..g_race_json.len])
         for ci in 0usize..cand_cnt {
@@ -2321,6 +2743,10 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
             json.I64Val(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].CostMicros)
             json.Key(&mut w, g_race_json[0..g_race_json.len], b"log_excerpt")
             json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].LogExcerpt[0..g_race_cands[ci].LogLen])
+            if g_race_cands[ci].Proof.Present {
+                json.Key(&mut w, g_race_json[0..g_race_json.len], b"proof_summary")
+                history.WriteProofSummaryObj(&g_race_cands[ci].Proof, &mut w, g_race_json[0..g_race_json.len])
+            }
             json.ObjEnd(&mut w, g_race_json[0..g_race_json.len])
         }
         json.ArrEnd(&mut w, g_race_json[0..g_race_json.len])

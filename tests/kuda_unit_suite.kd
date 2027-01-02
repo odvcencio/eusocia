@@ -28,6 +28,11 @@ var g_ir: ir.Program
 var g_diags: diag.DiagSlab
 var g_dialects: dialect.Registry
 var g_explain: explain.Report
+var g_unit_mods: compile.ModuleTable
+var g_unit_tape: engine.ParsedTape
+var g_unit_tape2: engine.ParsedTape
+var g_unit_jbuf: [65536]u8
+var g_unit_html: [65536]u8
 var g_csv: dataset.Table
 var g_groups: [16]dataset.Group
 var g_big_webhook: [24576]u8
@@ -1006,6 +1011,155 @@ func test_v0131_prbot_tape_and_races_diff() -> i32 uses /fs:rw, /rand:ro {
     return 0
 }
 
+func test_v014_wave_a_five_frontiers() -> i32 uses /fs:rw, /rand:ro {
+    dialect.Reset(&mut g_dialects)
+    let opts = compile.CompileOptions.{ AllowSunset: false, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("") }
+
+    // 1. Frontier 4A: Pure workflow modules (template + fn + let + defaults), cycle EUS2101,
+    // missing EUS2102, duplicate symbol EUS2103, and lockfile roundtrip.
+    compile.ModTableReset(&mut g_unit_mods)
+    let common_src = b"let GREET = \"hello-mod\"\nfn tag(x: String) -> String = x\ndefaults { timeout = 30s }\ntemplate say(msg: String) {\n  core.shell \"run_msg\" { command = msg }\n}\n"
+    if !compile.ModTableAdd(&mut g_unit_mods, b"lib.common", b"lib/common.eus", common_src) { return 1501 }
+    let entry_ok = b"use core\nuse lib.common as c\npipeline \"mod_demo\" {\n  c.say(c.tag(c.GREET))\n}\n"
+    if !compile.CompileSourceWithModules("entry.eus", entry_ok, &mut g_ast, &mut g_ir, &g_dialects, opts, &g_unit_mods, &mut g_diags) {
+        return 1502
+    }
+    if g_ir.NodeCount != 1 { return 1503 }
+
+    // Missing module -> EUS2102.
+    compile.ModTableReset(&mut g_unit_mods)
+    let entry_miss = b"use core\nuse lib.missing\npipeline \"p\" { core.shell \"s\" { command = \"echo ok\" } }\n"
+    if compile.CompileSourceWithModules("miss.eus", entry_miss, &mut g_ast, &mut g_ir, &g_dialects, opts, &g_unit_mods, &mut g_diags) {
+        return 1504
+    }
+    var dtxt: [4096]u8
+    let dn = diag.FormatAllText(&g_diags, dtxt[0..4096])
+    if !cluster.BytesHasSub(dtxt[0..dn], b"EUS2102") { return 1505 }
+
+    // Cyclic module graph -> EUS2101.
+    compile.ModTableReset(&mut g_unit_mods)
+    let _ = compile.ModTableAdd(&mut g_unit_mods, b"mod_a", b"mod_a.eus", b"use mod_b\nlet A = \"1\"\n")
+    let _ = compile.ModTableAdd(&mut g_unit_mods, b"mod_b", b"mod_b.eus", b"use mod_a\nlet B = \"2\"\n")
+    let entry_cyc = b"use core\nuse mod_a\npipeline \"p\" { core.shell \"s\" { command = \"echo ok\" } }\n"
+    if compile.CompileSourceWithModules("cyc.eus", entry_cyc, &mut g_ast, &mut g_ir, &g_dialects, opts, &g_unit_mods, &mut g_diags) {
+        return 1506
+    }
+    let dn2 = diag.FormatAllText(&g_diags, dtxt[0..4096])
+    if !cluster.BytesHasSub(dtxt[0..dn2], b"EUS2101") { return 1507 }
+
+    // Duplicate symbol under same alias -> EUS2103.
+    compile.ModTableReset(&mut g_unit_mods)
+    let _ = compile.ModTableAdd(&mut g_unit_mods, b"m1", b"m1.eus", b"let X = \"1\"\n")
+    let _ = compile.ModTableAdd(&mut g_unit_mods, b"m2", b"m2.eus", b"let X = \"2\"\n")
+    let entry_dup = b"use core\nuse m1 as s\nuse m2 as s\npipeline \"p\" { core.shell \"a\" { command = s.X } }\n"
+    if compile.CompileSourceWithModules("dup.eus", entry_dup, &mut g_ast, &mut g_ir, &g_dialects, opts, &g_unit_mods, &mut g_diags) {
+        return 1508
+    }
+    let dn3 = diag.FormatAllText(&g_diags, dtxt[0..4096])
+    if !cluster.BytesHasSub(dtxt[0..dn3], b"EUS2103") { return 1509 }
+
+    // Lockfile write/parse roundtrip & traversal rejection.
+    if compile.ModValidateRelPath(b"../escape.eus") || compile.ModValidateRelPath(b"/abs/x.eus") { return 1510 }
+    let ljn = compile.ModWriteLockJSON(&g_unit_mods, g_unit_jbuf[0..g_unit_jbuf.len])
+    var lents: [8]compile.ModuleLockEntry
+    let lcnt = compile.ModParseLockBytes(g_unit_jbuf[0..ljn], lents[0..8])
+    if ljn == 0 || lcnt != 2 { return 1511 }
+
+    // 2. Frontier 1: Proof-carrying dialect (`kuda.proof_gate`, `agent.race`, `agent.escalate`) + provenance.
+    let proof_src = b"use core\nuse kuda\nuse agent\npipeline \"proof_ci\" {\n  kuda.proof_gate \"g\" {\n    package = \".\"\n    diff_scope = \"src/*.kd\"\n    max_capability_delta = \"none\"\n    require_verify = true\n    require_zero_alloc = true\n    derive_sandbox = true\n  }\n  agent.race \"r\" {\n    agent = \"inu\"\n    diff_scope = \"src/*.kd\"\n    max_capability_delta = \"allow-ro\"\n    memory_db = \".eusocia/memory.tbs1\"\n  }\n  agent.escalate \"e\" {\n    backend = \"openrouter\"\n    model = \"claude-opus-4\"\n    max_capability_delta = \"none\"\n  }\n}\n"
+    if !compile.CompileSource("proof.eus", proof_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 1512
+    }
+    let bad_cap_src = b"use kuda\npipeline \"bad\" { kuda.proof_gate \"g\" { max_capability_delta = \"bogus\" } }\n"
+    if compile.CompileSource("bad.eus", bad_cap_src, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 1513
+    }
+    let dn4 = diag.FormatAllText(&g_diags, dtxt[0..4096])
+    if !cluster.BytesHasSub(dtxt[0..dn4], b"EUS1104") { return 1514 }
+
+    var ps = history.EmptyProofSummary()
+    ps.Present = true
+    ps.VerifyOK = true
+    ps.ProvedBlocks = 3
+    let cdl = b"none"
+    for k in 0usize..cdl.len { ps.CapDelta[k] = cdl[k] }
+    ps.CapDeltaLen = cdl.len
+    ps.CapDeltaOK = true
+    ps.AllocsChecked = true
+    ps.AllocsZero = true
+    ps.DiffScopeOK = true
+    ps.CostMicros = 12345
+    let pn = history.WriteProvenanceJSONWithProof(b"run-p14", b"proof-ci", b"planhash", b"ok", b"envfp", b"", 12345, b"[]", &ps, b"unit-key", g_unit_jbuf[0..g_unit_jbuf.len])
+    if pn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..pn], b"\"proof_summary\":") || !cluster.BytesHasSub(g_unit_jbuf[0..pn], b"\"proved_blocks\":3") {
+        return 1515
+    }
+    var pmsg: [128]u8
+    if !history.VerifyProvenanceBytes(g_unit_jbuf[0..pn], b"unit-key", pmsg[0..128]) { return 1516 }
+    g_unit_jbuf[30] = g_unit_jbuf[30] ^ 1u8
+    if history.VerifyProvenanceBytes(g_unit_jbuf[0..pn], b"unit-key", pmsg[0..128]) { return 1517 }
+
+    // 3. Frontier 2: Unified tape/v1 + native inu.tape/v1 ingestion + /forks SSR.
+    let inu_tape = b"{\"format\":\"inu.tape/v1\",\"session\":\"sess-42\",\"mode\":\"cells\",\"base_dir\":\"/tmp/x\",\"base_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"backend\":\"cursor\",\"model\":\"gpt-5\",\"cost_micros\":4200,\"steps\":[{\"index\":0,\"kind\":\"argv\",\"argv\":[\"/bin/echo\",\"ok\"],\"exit_code\":0,\"output\":\"ok\\n\"}]}"
+    if !engine.IsInuTapeBytes(inu_tape) { return 1518 }
+    if !engine.ParseInuTapeBytes(inu_tape, &mut g_unit_tape) { return 1519 }
+    if g_unit_tape.StepCount != 1 || g_unit_tape.TotalCostMicros != 4200 || g_unit_tape.AgentTapeSha256Len != 64 { return 1520 }
+    if str.from_bytes(g_unit_tape.Steps[0].Backend[0..g_unit_tape.Steps[0].BackendLen]) != "cursor" { return 1521 }
+
+    // Roundtrip extended eusocia.tape/v1 with parent_tape_sha256 + proof_summary.
+    g_unit_tape.Proof = ps
+    let _ = history.Sha256Hex(b"parent-tape", g_unit_tape.ParentTapeSha256[0..64])
+    g_unit_tape.ParentTapeSha256Len = 64
+    let tjn = engine.WriteTapeJSON(&g_unit_tape, b"tk", g_unit_jbuf[0..g_unit_jbuf.len])
+    var tvmsg: [128]u8
+    if tjn == 0 || !engine.VerifyTapeBytes(g_unit_jbuf[0..tjn], b"tk", tvmsg[0..128]) { return 1522 }
+    if !engine.ParseTapeBytes(g_unit_jbuf[0..tjn], &mut g_unit_tape2) { return 1523 }
+    if !g_unit_tape2.Proof.Present || g_unit_tape2.Proof.ProvedBlocks != 3 || g_unit_tape2.ParentTapeSha256Len != 64 { return 1524 }
+
+    var ct: cluster.Tables
+    var hdr: [1024]u8
+    var hlen = 0usize
+    let fn_full = ui.RenderControlCenterPage(b"GET /forks HTTP/1.1\r\nHost: x\r\n\r\n", 21usize, "/forks", &g_ir, b"h14", ".eusocia/runs", 1u64, false, 3i32, &ct, g_unit_html[0..g_unit_html.len], hdr[0..1024], &mut hlen)
+    if fn_full == 0 || !cluster.BytesHasSub(g_unit_html[0..fn_full], b"Mid-Run Model Forks") || !cluster.BytesHasSub(g_unit_html[0..fn_full], b"/forks") { return 1525 }
+    let fn_part = ui.RenderControlCenterPage(b"GET /forks HTTP/1.1\r\nHost: x\r\nX-Shimu-Nav: 1\r\n\r\n", 21usize, "/forks", &g_ir, b"h14", ".eusocia/runs", 1u64, false, 3i32, &ct, g_unit_html[0..g_unit_html.len], hdr[0..1024], &mut hlen)
+    if fn_part == 0 || !cluster.BytesHasSub(g_unit_html[0..fn_part], b"<title>Eusocia Mid-Run Model Forks</title><main id='main'") { return 1526 }
+
+    // 4. Frontier 5: DeltaDB institutional engineering memory + secret scrubbing.
+    var scrub_out: [512]u8
+    let raw_sec = b"err sk-live1234567890abcd and AKIAIOSFODNN7EXAMPLE and ghp_abcdefghij123456 and Bearer eyJhbGciOiJIUzI1NiJ9.payload\nAuthorization: Basic dXNlcjpwYXNz\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----\nok"
+    let scn = history.MemoryScrubSecrets(raw_sec, scrub_out[0..512])
+    if cluster.BytesHasSub(scrub_out[0..scn], b"sk-live1234567890") ||
+       cluster.BytesHasSub(scrub_out[0..scn], b"AKIAIOSFODNN7EXAMPLE") ||
+       cluster.BytesHasSub(scrub_out[0..scn], b"ghp_abcdefghij") ||
+       cluster.BytesHasSub(scrub_out[0..scn], b"eyJhbGciOi") ||
+       cluster.BytesHasSub(scrub_out[0..scn], b"dXNlcjpwYXNz") ||
+       cluster.BytesHasSub(scrub_out[0..scn], b"MIIEvQIBADAN") {
+        return 1527
+    }
+
+    let mdb = "/tmp/eusocia-unit-v14-mem/memory.tbs1"
+    let _ = stdfs.RemoveAll("/tmp/eusocia-unit-v14-mem")
+    defer { let _ = stdfs.RemoveAll("/tmp/eusocia-unit-v14-mem") }
+    if !history.MemoryIndexPatch(mdb, b"p-1", b"eusocia", b"slice bounds overflow in parser token sk-secret1234567890", b"guard index before slice", b"+if idx < buf.len", b"{\"proved_blocks\":2}", b"kuda") {
+        return 1528
+    }
+    if !history.MemoryIndexSunset(mdb, b"legacy_etl", b"etl.eus", b"replaced by streaming v2 pipeline", b"stream_v2", b"abc123") {
+        return 1529
+    }
+    let mrn = history.MemoryRecallJSON(mdb, b"bounds overflow", 5usize, g_unit_jbuf[0..g_unit_jbuf.len])
+    if mrn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"\"id\":\"p-1\"") || cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"sk-secret1234567890") {
+        return 1530
+    }
+    let mdn = history.MemoryFormatContextMarkdown(mdb, b"bounds overflow", 3usize, g_unit_jbuf[0..g_unit_jbuf.len])
+    if mdn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..mdn], b"Prior Verified Fix: p-1") || cluster.BytesHasSub(g_unit_jbuf[0..mdn], b"sk-secret1234567890") {
+        return 1531
+    }
+    let msn = history.MemoryStatsJSON(mdb, g_unit_jbuf[0..g_unit_jbuf.len])
+    if msn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..msn], b"\"patch_count\":1") || !cluster.BytesHasSub(g_unit_jbuf[0..msn], b"\"sunset_count\":1") {
+        return 1532
+    }
+    return 0
+}
+
 func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var rc = test_units()
     if rc != 0 { eprintln("FAIL test_units code={}", rc); return rc }
@@ -1041,6 +1195,8 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
     if rc != 0 { eprintln("FAIL test_v013_ui_races_and_path_safety code={}", rc); return rc }
     rc = test_v0131_prbot_tape_and_races_diff()
     if rc != 0 { eprintln("FAIL test_v0131_prbot_tape_and_races_diff code={}", rc); return rc }
+    rc = test_v014_wave_a_five_frontiers()
+    if rc != 0 { eprintln("FAIL test_v014_wave_a_five_frontiers code={}", rc); return rc }
     println("ALL KUDA UNIT & KERNEL TESTS PASSED")
     return 0
 }

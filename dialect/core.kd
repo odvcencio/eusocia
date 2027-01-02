@@ -201,13 +201,14 @@ func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
     return true
 }
 
-// First-class built-in kuda@1 dialect (kuda.check, kuda.fmt, kuda.build, kuda.build_sealed, kuda.test, kuda.run).
+// First-class built-in kuda@1 dialect (kuda.check, kuda.fmt, kuda.build, kuda.build_sealed, kuda.test, kuda.run, kuda.proof_gate).
 func IsKudaKind(name: str) -> bool {
-    return name == "check" || name == "fmt" || name == "build" || name == "build_sealed" || name == "test" || name == "run"
+    return name == "check" || name == "fmt" || name == "build" || name == "build_sealed" ||
+        name == "test" || name == "run" || name == "proof_gate"
 }
 
 func KudaDefaultEffects(name: str) -> []u8 {
-    if name == "check" || name == "fmt" {
+    if name == "check" || name == "fmt" || name == "proof_gate" {
         return b"pure"
     }
     if name == "build" || name == "build_sealed" {
@@ -216,10 +217,41 @@ func KudaDefaultEffects(name: str) -> []u8 {
     return b"execute"
 }
 
+func IsValidCapDeltaMode(mode: str) -> bool {
+    return mode == "none" || mode == "allow-ro" || mode == "any"
+}
+
+func is_proof_guardrail_attr(attr: str) -> bool {
+    return attr == "diff_scope" || attr == "max_capability_delta" ||
+        attr == "require_verify" || attr == "require_zero_alloc" ||
+        attr == "derive_sandbox" || attr == "egress_tape" || attr == "memory_db"
+}
+
 func IsAllowedKudaAttr(kind: str, attr: str) -> bool {
     let _ = kind
-    return is_common_exec_attr(attr) ||
+    return is_common_exec_attr(attr) || is_proof_guardrail_attr(attr) ||
         attr == "package" || attr == "pkg" || attr == "src" || attr == "file" || attr == "target" || attr == "platform" ||
         attr == "output" || attr == "out" || attr == "no_cache" || attr == "log_level" ||
-        attr == "seal" || attr == "args" || attr == "flags" || attr == "command" || attr == "argv"
+        attr == "seal" || attr == "args" || attr == "flags" || attr == "command" || attr == "argv" ||
+        attr == "verify" || attr == "test" || attr == "base"
+}
+
+// First-class built-in agent@1 dialect (agent.race, agent.escalate) with declarative proof-carrying guardrails.
+func IsAgentKind(name: str) -> bool {
+    return name == "race" || name == "escalate"
+}
+
+func AgentDefaultEffects(name: str) -> []u8 {
+    let _ = name
+    return b"execute"
+}
+
+func IsAllowedAgentAttr(kind: str, attr: str) -> bool {
+    let _ = kind
+    return is_common_exec_attr(attr) || is_proof_guardrail_attr(attr) ||
+        attr == "description" || attr == "base" || attr == "target" || attr == "pkg" || attr == "package" ||
+        attr == "verify" || attr == "test" || attr == "prompt" || attr == "candidates" ||
+        attr == "backend" || attr == "model" || attr == "agent" || attr == "primary_backend" || attr == "escalate_backend" ||
+        attr == "effort" || attr == "warm" || attr == "promote" || attr == "races_dir" ||
+        attr == "record_tape" || attr == "provenance" || attr == "candidate_cost"
 }

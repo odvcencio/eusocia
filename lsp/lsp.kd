@@ -1,0 +1,778 @@
+// Embedded Pure-Kuda Language Server Protocol (`eusocia lsp`).
+// Speaks JSON-RPC 2.0 over stdio with standard `Content-Length` framing.
+// Wires open `.eus` documents directly into the pure `compile` package
+// (using a confined /fs:ro sibling loader for `use` modules).
+pkg lsp
+
+import (
+    eusocia.compile
+    eusocia.diag
+    eusocia.dialect
+    eusocia.ir
+    eusocia.syntax
+    eusocia.target
+    std.json
+    std.text
+)
+
+const (
+    LSP_MAX_DOCS: usize = 8
+    LSP_DOC_CAP: usize = 65536
+    LSP_RX_CAP: usize = 524288
+    LSP_OUT_CAP: usize = 131072
+)
+
+struct LspDoc {
+    Active: bool,
+    Uri: [512]u8,
+    UriLen: usize,
+    Path: [512]u8,
+    PathLen: usize,
+    Text: [65536]u8,
+    TextLen: usize,
+    Version: i64,
+}
+
+var g_lsp_docs: [8]LspDoc
+var g_lsp_rx: [524288]u8
+var g_lsp_rx_len: usize = 0
+var g_lsp_chunk: [16384]u8
+var g_lsp_out: [131072]u8
+var g_lsp_body: [131072]u8
+var g_lsp_unesc: [65536]u8
+var g_lsp_ast: syntax.AstSlab
+var g_lsp_mod_ast: syntax.AstSlab
+var g_lsp_ir: ir.Program
+var g_lsp_diags: diag.DiagSlab
+var g_lsp_mod_diags: diag.DiagSlab
+var g_lsp_mods: compile.ModuleTable
+var g_lsp_fbuf: [65536]u8
+
+func lsp_copy_b(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func lsp_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func lsp_starts_with_ci(s: []u8, pfx: []u8) -> bool {
+    if s.len < pfx.len { return false }
+    for i in 0usize..pfx.len {
+        var a = s[i]
+        var b = pfx[i]
+        if a >= 65u8 && a <= 90u8 { a = a + 32u8 }
+        if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+        if a != b { return false }
+    }
+    return true
+}
+
+func lsp_send_frame(body: []u8) uses /io/stdout:wo {
+    print("Content-Length: {}\r\n\r\n{}", body.len, str.from_bytes(body))
+}
+
+func lsp_json_unesc(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return 0 }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len < 2 || raw[0] != 34u8 { return 0 }
+    let r = json.UnescapeString(raw, dst)
+    if r.err != 0 { return 0 }
+    return r.val.len
+}
+
+func lsp_json_raw(obj: []u8, key: []u8) -> []u8 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return b"" }
+    return obj[f.val.start..f.val.end]
+}
+
+func lsp_json_i64(obj: []u8, key: []u8) -> i64 {
+    let raw = lsp_json_raw(obj, key)
+    if raw.len == 0 { return 0i64 }
+    return text.ParseInt(raw) ?? 0i64
+}
+
+func lsp_hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8) as i32 }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8) as i32 }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8) as i32 }
+    return -1
+}
+
+// Convert file:///abs/path%20x.eus -> /abs/path x.eus; non-file URIs return empty.
+func lsp_uri_to_path(uri: []u8, mut dst: []mut u8) -> usize {
+    if uri.len < 7 || !lsp_starts_with_ci(uri, b"file://") { return 0 }
+    var i = 7usize
+    if i + 9 <= uri.len && lsp_starts_with_ci(uri[i..uri.len], b"localhost") {
+        i = i + 9
+    }
+    var out = 0usize
+    while i < uri.len && out < dst.len {
+        if uri[i] == 37u8 && i + 2 < uri.len {
+            let hi = lsp_hex_val(uri[i + 1])
+            let lo = lsp_hex_val(uri[i + 2])
+            if hi >= 0 && lo >= 0 {
+                dst[out] = ((hi << 4) | lo) as u8
+                out = out + 1
+                i = i + 3
+                continue
+            }
+        }
+        dst[out] = uri[i]
+        out = out + 1
+        i = i + 1
+    }
+    return out
+}
+
+func lsp_dir_of(path: []u8, mut dst: []mut u8) -> usize {
+    var slash = -1i64
+    for i in 0usize..path.len {
+        if path[i] == 47u8 { slash = i as i64 }
+    }
+    if slash < 0 { return lsp_copy_b(dst, b".") }
+    if slash == 0 { return lsp_copy_b(dst, b"/") }
+    return lsp_copy_b(dst, path[0..slash as usize])
+}
+
+func lsp_find_doc(uri: []u8) -> i32 {
+    for i in 0usize..LSP_MAX_DOCS {
+        if g_lsp_docs[i].Active && lsp_eq(g_lsp_docs[i].Uri[0..g_lsp_docs[i].UriLen], uri) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func lsp_upsert_doc(uri: []u8, text_b: []u8, ver: i64) -> i32 {
+    var idx = lsp_find_doc(uri)
+    if idx < 0 {
+        for i in 0usize..LSP_MAX_DOCS {
+            if !g_lsp_docs[i].Active {
+                idx = i as i32
+                break
+            }
+        }
+    }
+    if idx < 0 { idx = 0 }
+    let u = idx as usize
+    g_lsp_docs[u].Active = true
+    g_lsp_docs[u].UriLen = lsp_copy_b(g_lsp_docs[u].Uri[0..512], uri)
+    g_lsp_docs[u].PathLen = lsp_uri_to_path(uri, g_lsp_docs[u].Path[0..512])
+    g_lsp_docs[u].TextLen = lsp_copy_b(g_lsp_docs[u].Text[0..LSP_DOC_CAP], text_b)
+    g_lsp_docs[u].Version = ver
+    return idx
+}
+
+func lsp_read_confined_mod(base_dir: []u8, rel: []u8, mut dst: []mut u8) -> i64 uses /fs:ro {
+    if base_dir.len == 0 || !compile.ModValidateRelPath(rel) { return -1 }
+    var full: [768]u8
+    var bp = lsp_copy_b(full[0..768], base_dir)
+    if bp > 0 && full[bp - 1] != 47u8 && bp < 768 { full[bp] = 47u8; bp = bp + 1 }
+    var rl: [16]u8
+    var i = 0usize
+    while i < rel.len {
+        while i < rel.len && rel[i] != 47u8 { i = i + 1 }
+        let added = lsp_copy_b(full[bp..768], rel[0..i])
+        if fs.readlink(str.from_bytes(full[0..bp + added]), rl[0..16]).err == 0 { return -2 }
+        if i < rel.len { i = i + 1 }
+    }
+    let added = lsp_copy_b(full[bp..768], rel)
+    let fpath = str.from_bytes(full[0..bp + added])
+    let md = fs.mode(fpath)
+    if md.err != 0 || (md.val & 61440usize) != 32768usize { return -1 }
+    let fd = fs.open_ro(fpath) ?? -1i32
+    if fd < 0 { return -1 }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz > (dst.len as u64) { fs.close(fd); return -1 }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, dst[off..n]) ?? 0usize
+        if got == 0 { break }
+        off = off + got
+    }
+    fs.close(fd)
+    if off != n { return -1 }
+    return n as i64
+}
+
+func lsp_load_sibling_modules(doc_idx: usize, reg: &dialect.Registry) uses /fs:ro {
+    compile.ModTableReset(&mut g_lsp_mods)
+    if g_lsp_docs[doc_idx].PathLen == 0 { return }
+    var base_b: [512]u8
+    let base_n = lsp_dir_of(g_lsp_docs[doc_idx].Path[0..g_lsp_docs[doc_idx].PathLen], base_b[0..512])
+    diag.Reset(&mut g_lsp_mod_diags)
+    if !syntax.ParseAndDecode(
+        str.from_bytes(g_lsp_docs[doc_idx].Path[0..g_lsp_docs[doc_idx].PathLen]),
+        g_lsp_docs[doc_idx].Text[0..g_lsp_docs[doc_idx].TextLen],
+        &mut g_lsp_mod_ast,
+        &mut g_lsp_mod_diags,
+    ) {
+        return
+    }
+    for i in 0u32..g_lsp_mod_ast.RootCount {
+        let it = g_lsp_mod_ast.Items[g_lsp_mod_ast.ItemRefs[(g_lsp_mod_ast.RootStart + i) as usize] as usize]
+        if it.Kind == syntax.ItemKind.Use {
+            let ub = syntax.AstGetBytes(&g_lsp_mod_ast, it.Name)
+            if compile.ModIsBuiltinOrDialect(reg, ub) { continue }
+            var rel_b: [256]u8
+            let rel_n = compile.ModNameToRelPath(ub, rel_b[0..256])
+            if rel_n == 0 { continue }
+            if compile.ModTableFind(&g_lsp_mods, ub) >= 0 { continue }
+            let rn = lsp_read_confined_mod(base_b[0..base_n], rel_b[0..rel_n], g_lsp_fbuf[0..g_lsp_fbuf.len])
+            if rn >= 0 {
+                let _ = compile.ModTableAdd(&mut g_lsp_mods, ub, rel_b[0..rel_n], g_lsp_fbuf[0..rn as usize])
+            }
+        }
+    }
+}
+
+func lsp_publish_diagnostics(doc_idx: usize, reg: &dialect.Registry) uses /fs:ro, /io/stdout:wo {
+    lsp_load_sibling_modules(doc_idx, reg)
+    var fname = str.from_bytes(g_lsp_docs[doc_idx].Uri[0..g_lsp_docs[doc_idx].UriLen])
+    if g_lsp_docs[doc_idx].PathLen > 0 {
+        fname = str.from_bytes(g_lsp_docs[doc_idx].Path[0..g_lsp_docs[doc_idx].PathLen])
+    }
+    let opts = compile.CompileOptions.{
+        AllowSunset: false,
+        TargetName: "",
+        HasTarget: false,
+        Caps: target.CapabilitiesFor(""),
+    }
+    let _ = compile.CompileSourceWithModules(
+        fname,
+        g_lsp_docs[doc_idx].Text[0..g_lsp_docs[doc_idx].TextLen],
+        &mut g_lsp_ast,
+        &mut g_lsp_ir,
+        reg,
+        opts,
+        &g_lsp_mods,
+        &mut g_lsp_diags,
+    )
+
+    var w = json.JsonInit(LSP_OUT_CAP)
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"jsonrpc")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"2.0")
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"method")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"textDocument/publishDiagnostics")
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"params")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"uri")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], g_lsp_docs[doc_idx].Uri[0..g_lsp_docs[doc_idx].UriLen])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"diagnostics")
+    json.ArrBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    for i in 0usize..g_lsp_diags.Count {
+        let d = g_lsp_diags.Items[i]
+        var sl = 0u64
+        var sc = 0u64
+        var el = 0u64
+        var ec = 1u64
+        if d.Primary.StartLine > 0u32 { sl = (d.Primary.StartLine - 1u32) as u64 }
+        if d.Primary.StartCol > 0u32 { sc = (d.Primary.StartCol - 1u32) as u64 }
+        if d.Primary.EndLine > 0u32 { el = (d.Primary.EndLine - 1u32) as u64 } else { el = sl }
+        if d.Primary.EndCol > 0u32 { ec = (d.Primary.EndCol - 1u32) as u64 } else { ec = sc + 1u64 }
+        var sev = 1i64 // LSP Error
+        if d.Severity == diag.Severity.Warning { sev = 2i64 }
+        else if d.Severity == diag.Severity.Info { sev = 3i64 }
+
+        json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"range")
+        json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"start")
+        json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"line")
+        json.U64Val(&mut w, g_lsp_out[0..LSP_OUT_CAP], sl)
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"character")
+        json.U64Val(&mut w, g_lsp_out[0..LSP_OUT_CAP], sc)
+        json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"end")
+        json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"line")
+        json.U64Val(&mut w, g_lsp_out[0..LSP_OUT_CAP], el)
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"character")
+        json.U64Val(&mut w, g_lsp_out[0..LSP_OUT_CAP], ec)
+        json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+        json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"severity")
+        json.I64Val(&mut w, g_lsp_out[0..LSP_OUT_CAP], sev)
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"code")
+        json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], diag.GetBytes(&g_lsp_diags, d.Code))
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"source")
+        json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"eusocia")
+        json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"message")
+        json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], diag.GetBytes(&g_lsp_diags, d.Message))
+        json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    }
+    json.ArrEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    if !w.overflow {
+        lsp_send_frame(g_lsp_out[0..w.pos])
+    }
+}
+
+func lsp_publish_empty_diags(uri: []u8) uses /io/stdout:wo {
+    var w = json.JsonInit(LSP_OUT_CAP)
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"jsonrpc")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"2.0")
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"method")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"textDocument/publishDiagnostics")
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"params")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"uri")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], uri)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"diagnostics")
+    json.ArrBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ArrEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    if !w.overflow {
+        lsp_send_frame(g_lsp_out[0..w.pos])
+    }
+}
+
+func lsp_is_word_ch(c: u8) -> bool {
+    if c >= 48u8 && c <= 57u8 { return true }
+    if c >= 65u8 && c <= 90u8 { return true }
+    if c >= 97u8 && c <= 122u8 { return true }
+    return c == 95u8 || c == 46u8
+}
+
+func lsp_word_at(src: []u8, line_target: i64, col_target: i64, mut dst: []mut u8) -> usize {
+    if line_target < 0 || col_target < 0 { return 0 }
+    var cur_line = 0i64
+    var pos = 0usize
+    while pos < src.len && cur_line < line_target {
+        if src[pos] == 10u8 { cur_line = cur_line + 1 }
+        pos = pos + 1
+    }
+    if cur_line != line_target { return 0 }
+    var col = 0i64
+    while pos < src.len && src[pos] != 10u8 && col < col_target {
+        pos = pos + 1
+        col = col + 1
+    }
+    if pos >= src.len || !lsp_is_word_ch(src[pos]) {
+        if pos > 0 && lsp_is_word_ch(src[pos - 1]) {
+            pos = pos - 1
+        } else {
+            return 0
+        }
+    }
+    var s = pos
+    while s > 0 && lsp_is_word_ch(src[s - 1]) { s = s - 1 }
+    var e = pos
+    while e < src.len && lsp_is_word_ch(src[e]) { e = e + 1 }
+    return lsp_copy_b(dst, src[s..e])
+}
+
+func lsp_hover_doc(word: []u8) -> str {
+    let w = str.from_bytes(word)
+    if w == "core.shell" { return "**core.shell** — Execute a shell or argv command step. Default effects: `process.exec, fs.write`. Supports `cmd`, `argv`, `isolation`, `volume`, `diff_scope`, `max_capability_delta`." }
+    if w == "core.http" { return "**core.http** — HTTP step. Default effects: `net.write`." }
+    if w == "core.approval" { return "**core.approval** — Human approval gate (`eusocia approve` / Shimu Control Center). Default effects: `pure`." }
+    if w == "core.subpipeline" { return "**core.subpipeline** — Invoke a child `.eus` workflow. Default effects: `process.exec`." }
+    if w == "kuda.check" { return "**kuda.check** — Run pure-Kuda compiler type & capability check. Default effects: `fs.read, pure`." }
+    if w == "kuda.fmt" { return "**kuda.fmt** — Check or apply `kuda fmt`. Default effects: `fs.read, fs.write`." }
+    if w == "kuda.build" { return "**kuda.build** — Build a Kuda package or binary. Default effects: `fs.read, fs.write, process.exec`." }
+    if w == "kuda.build_sealed" { return "**kuda.build_sealed** — Build a sealed Kuda binary with capability manifest. Default effects: `fs.read, fs.write, process.exec`." }
+    if w == "kuda.test" { return "**kuda.test** — Run Kuda unit/E2E test suite. Default effects: `fs.read, process.exec`." }
+    if w == "kuda.run" { return "**kuda.run** — Execute a Kuda script/target. Default effects: `fs.read, process.exec`." }
+    if w == "kuda.proof_gate" { return "**kuda.proof_gate** — Declarative proof-carrying verification gate (`kuda verify --json`, `kuda explain --caps --json`, `kuda build --facts` zero-alloc, `diff_scope`). Default effects: `fs.read, process.exec`." }
+    if w == "agent.race" { return "**agent.race** — Speculative CoW agent race with proof gates, micro-USD budget ceiling, and automatic loser cancellation. Default effects: `fs.read, fs.write, process.exec, net.egress`." }
+    if w == "agent.escalate" { return "**agent.escalate** — Tiered agent escalation (local/cheap primary -> frontier backend on failure within budget). Default effects: `fs.read, fs.write, process.exec, net.egress`." }
+    if w == "diff_scope" { return "**diff_scope** — Glob allowlist restricting candidate patch file edits (e.g. `src/*.kd`). Violating candidates are rejected before promotion." }
+    if w == "max_capability_delta" { return "**max_capability_delta** — Allowed new Kuda `uses` capabilities vs baseline: `none` (zero new caps), `allow-ro` (read-only caps only), or `any`." }
+    if w == "require_verify" { return "**require_verify** — Require `kuda verify --json` (`ok: true`) with SMT-proved verify blocks before promoting a candidate." }
+    if w == "require_zero_alloc" { return "**require_zero_alloc** — Require `kuda build --facts` to prove every function has `allocates: false`." }
+    if w == "derive_sandbox" { return "**derive_sandbox** — Automatically derive a least-privilege `cells.policy/v1` sandbox policy from `kuda explain --caps --json`." }
+    if w == "egress_tape" { return "**egress_tape** — Link an external egress/network tape digest (`egress_tape_sha256`) into `eusocia.tape/v1` and `eusocia.provenance/v1`." }
+    if w == "memory_db" { return "**memory_db** — Path to DeltaDB institutional engineering memory (`.tbs1`) for BM25 recall and verified-winner indexing." }
+    if w == "use" { return "**use** — Import a built-in dialect (`core`, `kuda`, `agent`), adapter dialect, or locked pure workflow module (`use lib.common as c`) exporting `template`, `fn`, `let`, and `defaults`." }
+    if w == "template" { return "**template** — Reusable parameterized step/block template that can be exported from pure `.eus` workflow modules." }
+    if w == "budget" { return "**budget** — Exact micro-USD spending ceiling (type `Money`, e.g. `0.50 USD`). Enforced fail-closed with `EUS5101`." }
+    if w == "isolation" { return "**isolation** — Sandbox isolation tier: `local`, `oci`, `cell`/`cells`, `vm`/`tier2`, `gvisor`, or `sealed`." }
+    if w == "secret" { return "**secret(name)** — Typed `Secret<T>` handle. Automatically scrubbed from tapes, logs, and sibling steps; bypasses local step cache (`EUS1505`)." }
+    if w == "race" { return "**race** — Concurrent speculative region; first winning branch succeeds and immediately cancels losing branches." }
+    return ""
+}
+
+func lsp_write_id(w: &mut json.JsonBuf, mut dst: []mut u8, id_raw: []u8) {
+    json.Key(w, dst, b"id")
+    if id_raw.len == 0 {
+        json.NullVal(w, dst)
+    } else if id_raw[0] == 34u8 {
+        var dec: [128]u8
+        let r = json.UnescapeString(id_raw, dec[0..128])
+        if r.err == 0 { json.StrVal(w, dst, r.val) } else { json.StrVal(w, dst, b"") }
+    } else {
+        let iv = text.ParseInt(id_raw) ?? 0i64
+        json.I64Val(w, dst, iv)
+    }
+}
+
+func lsp_add_completion(w: &mut json.JsonBuf, mut dst: []mut u8, label: []u8, kind: i64, detail: []u8) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"label")
+    json.StrVal(w, dst, label)
+    json.Key(w, dst, b"kind")
+    json.I64Val(w, dst, kind)
+    json.Key(w, dst, b"detail")
+    json.StrVal(w, dst, detail)
+    json.ObjEnd(w, dst)
+}
+
+func lsp_handle_initialize(id_raw: []u8) uses /io/stdout:wo {
+    var w = json.JsonInit(LSP_OUT_CAP)
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"jsonrpc")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"2.0")
+    lsp_write_id(&mut w, g_lsp_out[0..LSP_OUT_CAP], id_raw)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"result")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"capabilities")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"textDocumentSync")
+    json.I64Val(&mut w, g_lsp_out[0..LSP_OUT_CAP], 1i64)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"hoverProvider")
+    json.BoolVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], true)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"completionProvider")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"triggerCharacters")
+    json.ArrBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b".")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"@")
+    json.ArrEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"serverInfo")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"name")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"eusocia-lsp")
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"version")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"0.14.0")
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    if !w.overflow { lsp_send_frame(g_lsp_out[0..w.pos]) }
+}
+
+func lsp_handle_null_result(id_raw: []u8) uses /io/stdout:wo {
+    var w = json.JsonInit(LSP_OUT_CAP)
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"jsonrpc")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"2.0")
+    lsp_write_id(&mut w, g_lsp_out[0..LSP_OUT_CAP], id_raw)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"result")
+    json.NullVal(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    if !w.overflow { lsp_send_frame(g_lsp_out[0..w.pos]) }
+}
+
+func lsp_handle_method_not_found(id_raw: []u8) uses /io/stdout:wo {
+    var w = json.JsonInit(LSP_OUT_CAP)
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"jsonrpc")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"2.0")
+    lsp_write_id(&mut w, g_lsp_out[0..LSP_OUT_CAP], id_raw)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"error")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"code")
+    json.I64Val(&mut w, g_lsp_out[0..LSP_OUT_CAP], -32601i64)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"message")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"method not found")
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    if !w.overflow { lsp_send_frame(g_lsp_out[0..w.pos]) }
+}
+
+func lsp_handle_hover(id_raw: []u8, params: []u8) uses /io/stdout:wo {
+    let td = lsp_json_raw(params, b"textDocument")
+    let pos_obj = lsp_json_raw(params, b"position")
+    var uri_b: [512]u8
+    let uri_n = lsp_json_unesc(td, b"uri", uri_b[0..512])
+    let line = lsp_json_i64(pos_obj, b"line")
+    let col = lsp_json_i64(pos_obj, b"character")
+    let idx = lsp_find_doc(uri_b[0..uri_n])
+    if idx < 0 {
+        lsp_handle_null_result(id_raw)
+        return
+    }
+    var word_b: [128]u8
+    let word_n = lsp_word_at(g_lsp_docs[idx as usize].Text[0..g_lsp_docs[idx as usize].TextLen], line, col, word_b[0..128])
+    let doc_s = lsp_hover_doc(word_b[0..word_n])
+    if doc_s.len == 0 {
+        lsp_handle_null_result(id_raw)
+        return
+    }
+    var w = json.JsonInit(LSP_OUT_CAP)
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"jsonrpc")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"2.0")
+    lsp_write_id(&mut w, g_lsp_out[0..LSP_OUT_CAP], id_raw)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"result")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"contents")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kind")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"markdown")
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"value")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], doc_s.as_bytes())
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    if !w.overflow { lsp_send_frame(g_lsp_out[0..w.pos]) }
+}
+
+func lsp_handle_completion(id_raw: []u8, params: []u8, reg: &dialect.Registry) uses /fs:ro, /io/stdout:wo {
+    let td = lsp_json_raw(params, b"textDocument")
+    var uri_b: [512]u8
+    let uri_n = lsp_json_unesc(td, b"uri", uri_b[0..512])
+    let idx = lsp_find_doc(uri_b[0..uri_n])
+
+    var w = json.JsonInit(LSP_OUT_CAP)
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"jsonrpc")
+    json.StrVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"2.0")
+    lsp_write_id(&mut w, g_lsp_out[0..LSP_OUT_CAP], id_raw)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"result")
+    json.ObjBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"isIncomplete")
+    json.BoolVal(&mut w, g_lsp_out[0..LSP_OUT_CAP], false)
+    json.Key(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"items")
+    json.ArrBegin(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+
+    // Built-in core, kuda, and agent step kinds.
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"core.shell", 3, b"shell/argv command step")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"core.http", 3, b"HTTP request step")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"core.approval", 3, b"human approval gate")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"core.subpipeline", 3, b"sub-workflow invocation")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kuda.check", 3, b"kuda type & capability check")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kuda.fmt", 3, b"kuda formatter check")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kuda.build", 3, b"kuda package build")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kuda.build_sealed", 3, b"sealed capability-manifest build")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kuda.test", 3, b"kuda test execution")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kuda.run", 3, b"kuda script execution")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"kuda.proof_gate", 3, b"SMT verify + cap-delta + zero-alloc proof gate")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"agent.race", 3, b"speculative CoW multi-candidate agent race")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"agent.escalate", 3, b"tiered local-to-frontier agent escalation")
+
+    // Proof guardrails & workflow attributes.
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"diff_scope", 10, b"allowed patch path glob")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"max_capability_delta", 10, b"none | allow-ro | any")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"require_verify", 10, b"require kuda verify --json PROVED")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"require_zero_alloc", 10, b"require kuda build --facts allocates:false")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"derive_sandbox", 10, b"derive cells.policy/v1 from kuda explain --caps")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"egress_tape", 10, b"link external egress tape sha256")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"memory_db", 10, b"DeltaDB institutional memory .tbs1 path")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"isolation", 10, b"local | oci | cells | vm | sealed")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"budget", 14, b"exact micro-USD Money ceiling")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"timeout", 14, b"step/region timeout duration")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"use", 14, b"import dialect or pure workflow module")
+    lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], b"template", 14, b"reusable parameterized step template")
+
+    // Dynamic completions from open document & imported modules.
+    if idx >= 0 {
+        let u = idx as usize
+        lsp_load_sibling_modules(u, reg)
+        for mi in 0usize..g_lsp_mods.Count {
+            let msrc = compile.ModTableGetSource(&g_lsp_mods, mi)
+            let mname = g_lsp_mods.Mods[mi].Name[0..g_lsp_mods.Mods[mi].NameLen]
+            diag.Reset(&mut g_lsp_mod_diags)
+            if syntax.ParseAndDecode(str.from_bytes(mname), msrc, &mut g_lsp_mod_ast, &mut g_lsp_mod_diags) {
+                for r in 0u32..g_lsp_mod_ast.RootCount {
+                    let it = g_lsp_mod_ast.Items[g_lsp_mod_ast.ItemRefs[(g_lsp_mod_ast.RootStart + r) as usize] as usize]
+                    if it.Kind == syntax.ItemKind.Template || it.Kind == syntax.ItemKind.Fn || it.Kind == syntax.ItemKind.Let {
+                        let sn = syntax.AstGetBytes(&g_lsp_mod_ast, it.Name)
+                        if sn.len > 0 {
+                            lsp_add_completion(&mut w, g_lsp_out[0..LSP_OUT_CAP], sn, 3, mname)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    json.ArrEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    json.ObjEnd(&mut w, g_lsp_out[0..LSP_OUT_CAP])
+    if !w.overflow { lsp_send_frame(g_lsp_out[0..w.pos]) }
+}
+
+func lsp_extract_first_change_text(params: []u8, mut dst: []mut u8, mut found: &mut bool) -> usize {
+    *found = false
+    let cc = lsp_json_raw(params, b"contentChanges")
+    if cc.len < 2 || cc[0] != 91u8 { return 0 }
+    var p = 1usize
+    while p < cc.len && cc[p] <= 32u8 { p = p + 1 }
+    if p >= cc.len || cc[p] != 123u8 { return 0 }
+    *found = true
+    return lsp_json_unesc(cc[p..cc.len], b"text", dst)
+}
+
+func lsp_dispatch_message(msg: []u8, reg: &dialect.Registry, shutdown_req: &mut bool, should_exit: &mut bool) uses /fs:ro, /io/stdout:wo {
+    var meth_b: [128]u8
+    let meth_n = lsp_json_unesc(msg, b"method", meth_b[0..128])
+    let meth = meth_b[0..meth_n]
+    let id_raw = lsp_json_raw(msg, b"id")
+    let params = lsp_json_raw(msg, b"params")
+
+    if lsp_eq(meth, b"initialize") {
+        lsp_handle_initialize(id_raw)
+        return
+    }
+    if lsp_eq(meth, b"initialized") {
+        return
+    }
+    if lsp_eq(meth, b"shutdown") {
+        *shutdown_req = true
+        lsp_handle_null_result(id_raw)
+        return
+    }
+    if lsp_eq(meth, b"exit") {
+        *should_exit = true
+        return
+    }
+    if lsp_eq(meth, b"textDocument/didOpen") {
+        let td = lsp_json_raw(params, b"textDocument")
+        var uri_b: [512]u8
+        let uri_n = lsp_json_unesc(td, b"uri", uri_b[0..512])
+        let txt_n = lsp_json_unesc(td, b"text", g_lsp_unesc[0..LSP_DOC_CAP])
+        let ver = lsp_json_i64(td, b"version")
+        if uri_n > 0 {
+            let idx = lsp_upsert_doc(uri_b[0..uri_n], g_lsp_unesc[0..txt_n], ver)
+            lsp_publish_diagnostics(idx as usize, reg)
+        }
+        return
+    }
+    if lsp_eq(meth, b"textDocument/didChange") {
+        let td = lsp_json_raw(params, b"textDocument")
+        var uri_b: [512]u8
+        let uri_n = lsp_json_unesc(td, b"uri", uri_b[0..512])
+        var has_chg = false
+        let txt_n = lsp_extract_first_change_text(params, g_lsp_unesc[0..LSP_DOC_CAP], &mut has_chg)
+        let ver = lsp_json_i64(td, b"version")
+        if uri_n > 0 && has_chg {
+            let idx = lsp_upsert_doc(uri_b[0..uri_n], g_lsp_unesc[0..txt_n], ver)
+            lsp_publish_diagnostics(idx as usize, reg)
+        }
+        return
+    }
+    if lsp_eq(meth, b"textDocument/didClose") {
+        let td = lsp_json_raw(params, b"textDocument")
+        var uri_b: [512]u8
+        let uri_n = lsp_json_unesc(td, b"uri", uri_b[0..512])
+        let idx = lsp_find_doc(uri_b[0..uri_n])
+        if idx >= 0 {
+            g_lsp_docs[idx as usize].Active = false
+        }
+        if uri_n > 0 {
+            lsp_publish_empty_diags(uri_b[0..uri_n])
+        }
+        return
+    }
+    if lsp_eq(meth, b"textDocument/hover") {
+        lsp_handle_hover(id_raw, params)
+        return
+    }
+    if lsp_eq(meth, b"textDocument/completion") {
+        lsp_handle_completion(id_raw, params, reg)
+        return
+    }
+    if id_raw.len > 0 {
+        lsp_handle_method_not_found(id_raw)
+    }
+}
+
+func lsp_find_header_end(buf: []u8) -> i64 {
+    if buf.len < 4 { return -1 }
+    for i in 0usize..(buf.len - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return (i + 4) as i64
+        }
+    }
+    return -1
+}
+
+func lsp_parse_content_length(hdr: []u8) -> i64 {
+    var i = 0usize
+    while i < hdr.len {
+        let line_s = i
+        while i < hdr.len && hdr[i] != 10u8 { i = i + 1 }
+        var line_e = i
+        if line_e > line_s && hdr[line_e - 1] == 13u8 { line_e = line_e - 1 }
+        let line = hdr[line_s..line_e]
+        if lsp_starts_with_ci(line, b"content-length:") {
+            var p = 15usize
+            while p < line.len && (line[p] == 32u8 || line[p] == 9u8) { p = p + 1 }
+            return text.ParseInt(line[p..line.len]) ?? -1i64
+        }
+        if i < hdr.len { i = i + 1 }
+    }
+    return -1i64
+}
+
+func lsp_consume_rx(n: usize) {
+    if n >= g_lsp_rx_len {
+        g_lsp_rx_len = 0
+        return
+    }
+    let rem = g_lsp_rx_len - n
+    for i in 0usize..rem {
+        g_lsp_rx[i] = g_lsp_rx[n + i]
+    }
+    g_lsp_rx_len = rem
+}
+
+// ServeStdio runs the pure-Kuda LSP server over stdin/stdout until `exit` or EOF.
+func ServeStdio(reg: &dialect.Registry) -> i32 uses /fs:ro, /io/stdin:ro, /io/stdout:wo {
+    for i in 0usize..LSP_MAX_DOCS { g_lsp_docs[i].Active = false }
+    g_lsp_rx_len = 0
+    var shutdown_req = false
+    var should_exit = false
+
+    while !should_exit {
+        // Process any complete framed messages already buffered.
+        while !should_exit {
+            let hend = lsp_find_header_end(g_lsp_rx[0..g_lsp_rx_len])
+            if hend < 0 { break }
+            let clen = lsp_parse_content_length(g_lsp_rx[0..hend as usize])
+            if clen < 0 || (clen as usize) > LSP_OUT_CAP {
+                lsp_consume_rx(hend as usize)
+                continue
+            }
+            let total = (hend as usize) + (clen as usize)
+            if g_lsp_rx_len < total { break }
+            let blen = lsp_copy_b(g_lsp_body[0..LSP_OUT_CAP], g_lsp_rx[hend as usize..total])
+            lsp_consume_rx(total)
+            lsp_dispatch_message(g_lsp_body[0..blen], reg, &mut shutdown_req, &mut should_exit)
+        }
+        if should_exit { break }
+
+        let got = io.read_stdin_some(g_lsp_chunk[0..g_lsp_chunk.len]) ?? 0usize
+        if got == 0 { break }
+        if g_lsp_rx_len + got > LSP_RX_CAP {
+            // Reset overflowed stream safely.
+            g_lsp_rx_len = 0
+        }
+        for i in 0usize..got {
+            g_lsp_rx[g_lsp_rx_len + i] = g_lsp_chunk[i]
+        }
+        g_lsp_rx_len = g_lsp_rx_len + got
+    }
+
+    if shutdown_req { return 0 }
+    return 0
+}

@@ -1,0 +1,380 @@
+// Pure in-memory workflow module table, lockfile parser/writer, and symbol resolution
+// for locked pure `.eus` workflow modules (zero /fs, /proc, /net, /env capabilities).
+pkg compile
+
+import (
+    eusocia.diag
+    eusocia.dialect
+    eusocia.ir
+    eusocia.syntax
+    std.json
+)
+
+const (
+    MOD_LOCK_SCHEMA: str = "eusocia.modules.lock/v1"
+    MAX_MODULES: usize = 32
+    MOD_POOL_SIZE: usize = 1048576
+    MAX_MOD_LETS: usize = 128
+    MAX_MOD_FNS: usize = 64
+    MAX_MOD_DEFAULTS: usize = 128
+    MAX_MOD_TEMPLATES: usize = 64
+    MAX_TPL_PARAMS: usize = 8
+)
+
+struct ModuleSource {
+    Name: [128]u8,
+    NameLen: usize,
+    RelPath: [256]u8,
+    RelPathLen: usize,
+    SrcOff: usize,
+    SrcLen: usize,
+    Sha256: [64]u8,
+    Sha256Len: usize,
+}
+
+struct ModuleTable {
+    Pool: [1048576]u8,
+    PoolUsed: usize,
+    Mods: [32]ModuleSource,
+    Count: usize,
+    Locked: bool,
+    HasError: bool,
+    ErrCode: [16]u8,
+    ErrCodeLen: usize,
+    ErrMsg: [256]u8,
+    ErrMsgLen: usize,
+}
+
+struct ModuleLockEntry {
+    Name: [128]u8,
+    NameLen: usize,
+    RelPath: [256]u8,
+    RelPathLen: usize,
+    Sha256: [64]u8,
+    Sha256Len: usize,
+}
+
+struct ModLetSym {
+    ModAlias: ir.StrId,
+    Name: ir.StrId,
+    ExprIdx: u32, // already lowered into ir.Program
+}
+
+struct ModFnSym {
+    ModAlias: ir.StrId,
+    Name: ir.StrId,
+    ModIdx: i32, // -1 for entry file, >=0 for ModuleTable index
+    ParamCount: usize,
+    ParamNames: [8]ir.StrId,
+    BodyExprIdx: u32, // lowered into ir.Program (with Ident params)
+}
+
+struct ModDefaultAttr {
+    KindName: ir.StrId,
+    AttrName: ir.StrId,
+    ExprIdx: u32, // lowered into ir.Program
+}
+
+struct ModTemplateSym {
+    ModAlias: ir.StrId,
+    Name: ir.StrId,
+    ModIdx: i32, // -1 for entry file, >=0 for ModuleTable index
+    ItemIdx: u32, // index in that file's AstSlab.Items
+    ParamCount: usize,
+    ParamNames: [8]ir.StrId,
+}
+
+struct ParamBind {
+    Name: ir.StrId,
+    ExprIdx: u32, // already lowered into ir.Program
+}
+
+var g_empty_mod_table: ModuleTable
+var g_mod_ast: syntax.AstSlab
+var g_mod_tpl_ast: syntax.AstSlab
+
+func mod_copy_b(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func mod_bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func mod_bytes_cmp(a: []u8, b: []u8) -> i32 {
+    var m = a.len
+    if b.len < m { m = b.len }
+    for i in 0usize..m {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+func ModTableReset(mt: &mut ModuleTable) {
+    mt.PoolUsed = 0
+    mt.Count = 0
+    mt.Locked = false
+    mt.HasError = false
+    mt.ErrCodeLen = 0
+    mt.ErrMsgLen = 0
+}
+
+func ModTableSetError(mt: &mut ModuleTable, code: str, msg: str) {
+    if mt.HasError { return }
+    mt.HasError = true
+    mt.ErrCodeLen = mod_copy_b(mt.ErrCode[0..16], code.as_bytes())
+    mt.ErrMsgLen = mod_copy_b(mt.ErrMsg[0..256], msg.as_bytes())
+}
+
+func ModTableFind(mt: &ModuleTable, name: []u8) -> i32 {
+    for i in 0usize..mt.Count {
+        if mod_bytes_eq(mt.Mods[i].Name[0..mt.Mods[i].NameLen], name) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func ModTableAdd(mt: &mut ModuleTable, name: []u8, rel_path: []u8, src: []u8) -> bool {
+    if name.len == 0 || name.len > 128 || rel_path.len == 0 || rel_path.len > 256 {
+        return false
+    }
+    let existing = ModTableFind(mt, name)
+    if existing >= 0 {
+        return true
+    }
+    if mt.Count >= MAX_MODULES || mt.PoolUsed + src.len > MOD_POOL_SIZE {
+        return false
+    }
+    let off = mt.PoolUsed
+    for i in 0usize..src.len {
+        mt.Pool[off + i] = src[i]
+    }
+    mt.PoolUsed = off + src.len
+    let idx = mt.Count
+    mt.Mods[idx].NameLen = mod_copy_b(mt.Mods[idx].Name[0..128], name)
+    mt.Mods[idx].RelPathLen = mod_copy_b(mt.Mods[idx].RelPath[0..256], rel_path)
+    mt.Mods[idx].SrcOff = off
+    mt.Mods[idx].SrcLen = src.len
+    mt.Mods[idx].Sha256Len = ir.Sha256Hex(src, mt.Mods[idx].Sha256[0..64])
+    mt.Count = idx + 1
+    return true
+}
+
+func ModTableGetSource(mt: &ModuleTable, idx: usize) -> []u8 {
+    if idx >= mt.Count { return b"" }
+    let m = mt.Mods[idx]
+    if m.SrcOff + m.SrcLen > mt.PoolUsed { return b"" }
+    return mt.Pool[m.SrcOff..m.SrcOff + m.SrcLen]
+}
+
+// ModValidateRelPath purely enforces relative path confinement (no leading '/', no '..', no backslashes/control chars).
+func ModValidateRelPath(rel: []u8) -> bool {
+    if rel.len == 0 || rel.len > 240 || rel[0] == 47u8 { return false }
+    var i = 0usize
+    while i < rel.len {
+        let s = i
+        while i < rel.len && rel[i] != 47u8 {
+            let c = rel[i]
+            if c < 33u8 || c > 126u8 || c == 92u8 { return false }
+            i = i + 1
+        }
+        let seg = rel[s..i]
+        if seg.len == 0 || (seg.len == 1 && seg[0] == 46u8) || (seg.len == 2 && seg[0] == 46u8 && seg[1] == 46u8) {
+            return false
+        }
+        if i < rel.len { i = i + 1 }
+    }
+    return true
+}
+
+// ModNameToRelPath maps a qualified Eusocia module name (e.g. `lib.common`) to `lib/common.eus`.
+func ModNameToRelPath(name: []u8, mut dst: []mut u8) -> usize {
+    if name.len == 0 || name.len > 120 || dst.len < name.len + 4 { return 0 }
+    var pos = 0usize
+    var seg_len = 0usize
+    for i in 0usize..name.len {
+        let c = name[i]
+        if c == 46u8 {
+            if seg_len == 0 { return 0 }
+            dst[pos] = 47u8
+            pos = pos + 1
+            seg_len = 0
+        } else {
+            let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+                (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+            if !ok { return 0 }
+            dst[pos] = c
+            pos = pos + 1
+            seg_len = seg_len + 1
+        }
+    }
+    if seg_len == 0 { return 0 }
+    let ext = b".eus"
+    if pos + ext.len > dst.len { return 0 }
+    for k in 0usize..ext.len { dst[pos + k] = ext[k] }
+    pos = pos + ext.len
+    if !ModValidateRelPath(dst[0..pos]) { return 0 }
+    return pos
+}
+
+func ModIsBuiltinOrDialect(reg: &dialect.Registry, name: []u8) -> bool {
+    return dialect.HasDialect(reg, name)
+}
+
+func mod_json_str(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return 0 }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len < 2 || raw[0] != 34u8 { return 0 }
+    let ur = json.UnescapeString(raw, dst)
+    if ur.err != 0 { return 0 }
+    return ur.val.len
+}
+
+// ModParseLockBytes parses `eusocia.modules.lock` (schema `eusocia.modules.lock/v1`) purely.
+func ModParseLockBytes(raw: []u8, mut out: []mut ModuleLockEntry) -> i32 {
+    var sch: [64]u8
+    let sn = mod_json_str(raw, b"schema", sch[0..64])
+    if sn == 0 || !mod_bytes_eq(sch[0..sn], MOD_LOCK_SCHEMA.as_bytes()) {
+        return -1
+    }
+    let mf = json.Field(raw, b"modules")
+    if mf.err != 0 || mf.val.end <= mf.val.start || raw[mf.val.start] != 91u8 {
+        return -1
+    }
+    var cnt = 0usize
+    var pos = json.SkipWs(raw, mf.val.start + 1)
+    while pos < mf.val.end && raw[pos] != 93u8 {
+        if raw[pos] == 44u8 { pos = json.SkipWs(raw, pos + 1); continue }
+        if raw[pos] != 123u8 { return -1 }
+        let end = json.SkipValue(raw, pos)
+        if end <= pos { return -1 }
+        let obj = raw[pos..end]
+        if cnt < out.len {
+            let nn = mod_json_str(obj, b"name", out[cnt].Name[0..128])
+            let pn = mod_json_str(obj, b"path", out[cnt].RelPath[0..256])
+            let hn = mod_json_str(obj, b"sha256", out[cnt].Sha256[0..64])
+            if nn == 0 || pn == 0 || hn != 64 || !ModValidateRelPath(out[cnt].RelPath[0..pn]) {
+                return -1
+            }
+            out[cnt].NameLen = nn
+            out[cnt].RelPathLen = pn
+            out[cnt].Sha256Len = hn
+            cnt = cnt + 1
+        }
+        pos = json.SkipWs(raw, end)
+    }
+    return cnt as i32
+}
+
+// ModWriteLockJSON serializes ModuleTable into a deterministic sorted `eusocia.modules.lock/v1` JSON document.
+func ModWriteLockJSON(mt: &ModuleTable, mut dst: []mut u8) -> usize {
+    var order: [32]usize
+    for i in 0usize..mt.Count { order[i] = i }
+    var si = 1usize
+    while si < mt.Count {
+        let cur = order[si]
+        let cn = mt.Mods[cur].Name[0..mt.Mods[cur].NameLen]
+        var sj = si
+        while sj > 0 && mod_bytes_cmp(mt.Mods[order[sj - 1]].Name[0..mt.Mods[order[sj - 1]].NameLen], cn) > 0 {
+            order[sj] = order[sj - 1]
+            sj = sj - 1
+        }
+        order[sj] = cur
+        si = si + 1
+    }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"schema")
+    json.StrVal(&mut w, dst, MOD_LOCK_SCHEMA.as_bytes())
+    json.Key(&mut w, dst, b"modules")
+    json.ArrBegin(&mut w, dst)
+    for k in 0usize..mt.Count {
+        let m = mt.Mods[order[k]]
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, m.Name[0..m.NameLen])
+        json.Key(&mut w, dst, b"path")
+        json.StrVal(&mut w, dst, m.RelPath[0..m.RelPathLen])
+        json.Key(&mut w, dst, b"sha256")
+        json.StrVal(&mut w, dst, m.Sha256[0..m.Sha256Len])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// ModCheckGraphCycles verifies module imports in ModuleTable have no circular imports (EUS2101)
+// and no missing transitive modules (EUS2102), purely over in-memory sources.
+func mod_dfs_check(mt: &ModuleTable, reg: &dialect.Registry, idx: usize, mut state: []mut u8, ds: &mut diag.DiagSlab) -> bool {
+    state[idx] = 1u8 // visiting
+    let src = ModTableGetSource(mt, idx)
+    let path_s = str.from_bytes(mt.Mods[idx].RelPath[0..mt.Mods[idx].RelPathLen])
+    var sub_uses: [16][128]u8
+    var sub_lens: [16]usize
+    var sub_cnt = 0usize
+
+    if !syntax.ParseAndDecode(path_s, src, &mut g_mod_ast, ds) {
+        state[idx] = 2u8
+        return false
+    }
+    for i in 0u32..g_mod_ast.RootCount {
+        let it = g_mod_ast.Items[g_mod_ast.ItemRefs[(g_mod_ast.RootStart + i) as usize] as usize]
+        if it.Kind == syntax.ItemKind.Use {
+            let ub = syntax.AstGetBytes(&g_mod_ast, it.Name)
+            if !ModIsBuiltinOrDialect(reg, ub) && sub_cnt < 16 {
+                sub_lens[sub_cnt] = mod_copy_b(sub_uses[sub_cnt][0..128], ub)
+                sub_cnt = sub_cnt + 1
+            }
+        }
+    }
+    for k in 0usize..sub_cnt {
+        let dep_idx = ModTableFind(mt, sub_uses[k][0..sub_lens[k]])
+        if dep_idx < 0 {
+            diag.AddError(ds, "EUS2102", "missing workflow module referenced by use declaration")
+            state[idx] = 2u8
+            return false
+        }
+        let du = dep_idx as usize
+        if state[du] == 1u8 {
+            diag.AddError(ds, "EUS2101", "circular workflow module import detected")
+            state[idx] = 2u8
+            return false
+        }
+        if state[du] == 0u8 {
+            if !mod_dfs_check(mt, reg, du, state, ds) {
+                state[idx] = 2u8
+                return false
+            }
+        }
+    }
+    state[idx] = 2u8
+    return true
+}
+
+func ModValidateGraph(mt: &ModuleTable, reg: &dialect.Registry, ds: &mut diag.DiagSlab) -> bool {
+    var state: [32]u8
+    for i in 0usize..32 { state[i] = 0u8 }
+    for i in 0usize..mt.Count {
+        if state[i] == 0u8 {
+            if !mod_dfs_check(mt, reg, i, state[0..32], ds) {
+                return false
+            }
+        }
+    }
+    return true
+}

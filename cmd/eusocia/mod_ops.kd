@@ -1,0 +1,373 @@
+// Host-side confined loader and lockfile CLI for pure `.eus` workflow modules:
+//   eusocia mod lock <file.eus> [-o eusocia.modules.lock]
+//   eusocia mod verify <file.eus> [--lockfile PATH]
+// Reads sibling/library `.eus` files strictly confined under the entry directory
+// (rejecting '..', symlinks, and non-regular files) into an immutable compile.ModuleTable
+// so `compile/` stays 100% pure (zero /fs, /proc, /net, /env capabilities).
+pkg main
+
+import (
+    eusocia.compile
+    eusocia.diag
+    eusocia.dialect
+    eusocia.history
+    eusocia.syntax
+    eusocia.target
+    std.fs as stdfs
+)
+
+var g_mod_table: compile.ModuleTable
+var g_mod_scan_ast: syntax.AstSlab
+var g_mod_scan_diags: diag.DiagSlab
+var g_mod_file_buf: [262144]u8
+var g_mod_lock_buf: [65536]u8
+var g_mod_lock_entries: [32]compile.ModuleLockEntry
+var g_mod_active_stack: [32][128]u8
+var g_mod_active_lens: [32]usize
+var g_mod_active_cnt: usize = 0
+
+func mod_cli_copy(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func mod_cli_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func mod_dir_of(path: str, mut dst: []mut u8) -> str {
+    let pb = path.as_bytes()
+    var slash = -1i64
+    for i in 0usize..pb.len {
+        if pb[i] == 47u8 { slash = i as i64 }
+    }
+    if slash < 0 {
+        let _ = mod_cli_copy(dst, b".")
+        return "."
+    }
+    if slash == 0 {
+        let _ = mod_cli_copy(dst, b"/")
+        return "/"
+    }
+    let n = mod_cli_copy(dst, pb[0..slash as usize])
+    return str.from_bytes(dst[0..n])
+}
+
+func mod_join_rel(dir: str, rel: []u8, mut dst: []mut u8) -> str {
+    var p = mod_cli_copy(dst, dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len {
+        dst[p] = 47u8
+        p = p + 1
+    }
+    p = p + mod_cli_copy(dst[p..dst.len], rel)
+    return str.from_bytes(dst[0..p])
+}
+
+func mod_has_symlink_under(base_dir: str, rel: []u8) -> bool uses /fs:ro {
+    var rl: [16]u8
+    var pbuf: [768]u8
+    var bp = mod_cli_copy(pbuf[0..768], base_dir.as_bytes())
+    if bp > 0 && pbuf[bp - 1] != 47u8 && bp < 768 {
+        pbuf[bp] = 47u8
+        bp = bp + 1
+    }
+    var i = 0usize
+    while i < rel.len {
+        while i < rel.len && rel[i] != 47u8 { i = i + 1 }
+        let added = mod_cli_copy(pbuf[bp..768], rel[0..i])
+        if fs.readlink(str.from_bytes(pbuf[0..bp + added]), rl[0..16]).err == 0 {
+            return true
+        }
+        if i < rel.len { i = i + 1 }
+    }
+    return false
+}
+
+func mod_read_confined_file(base_dir: str, rel: []u8, mut dst: []mut u8) -> i64 uses /fs:ro {
+    if !compile.ModValidateRelPath(rel) { return -1 }
+    if mod_has_symlink_under(base_dir, rel) { return -2 }
+    var full_b: [768]u8
+    let full = mod_join_rel(base_dir, rel, full_b[0..768])
+    let md = fs.mode(full)
+    if md.err != 0 || (md.val & 61440usize) != 32768usize { return -1 } // require S_IFREG
+    return read_file_into(full, dst)
+}
+
+func mod_in_active_stack(name: []u8) -> bool {
+    for i in 0usize..g_mod_active_cnt {
+        if mod_cli_eq(g_mod_active_stack[i][0..g_mod_active_lens[i]], name) {
+            return true
+        }
+    }
+    return false
+}
+
+func mod_collect_uses_recursive(base_dir: str, file_path: str, entry_src: []u8, mod_idx: i32, reg: &dialect.Registry, mt: &mut compile.ModuleTable, depth: u32) -> bool uses /fs:ro {
+    if depth > 16u32 {
+        compile.ModTableSetError(mt, "EUS2101", "module import nesting exceeded maximum depth (possible cycle)")
+        return false
+    }
+    diag.Reset(&mut g_mod_scan_diags)
+    var parse_ok = false
+    if mod_idx < 0 {
+        parse_ok = syntax.ParseAndDecode(file_path, entry_src, &mut g_mod_scan_ast, &mut g_mod_scan_diags)
+    } else {
+        parse_ok = syntax.ParseAndDecode(file_path, compile.ModTableGetSource(mt, mod_idx as usize), &mut g_mod_scan_ast, &mut g_mod_scan_diags)
+    }
+    if !parse_ok {
+        // Syntax error will be reported by the main compiler pass cleanly.
+        return true
+    }
+    var uses_names: [16][128]u8
+    var uses_lens: [16]usize
+    var uses_cnt = 0usize
+    for i in 0u32..g_mod_scan_ast.RootCount {
+        let it = g_mod_scan_ast.Items[g_mod_scan_ast.ItemRefs[(g_mod_scan_ast.RootStart + i) as usize] as usize]
+        if it.Kind == syntax.ItemKind.Use {
+            let ub = syntax.AstGetBytes(&g_mod_scan_ast, it.Name)
+            if !compile.ModIsBuiltinOrDialect(reg, ub) && uses_cnt < 16 {
+                uses_lens[uses_cnt] = mod_cli_copy(uses_names[uses_cnt][0..128], ub)
+                uses_cnt = uses_cnt + 1
+            }
+        }
+    }
+
+    for k in 0usize..uses_cnt {
+        let mname = uses_names[k][0..uses_lens[k]]
+        if mod_in_active_stack(mname) {
+            compile.ModTableSetError(mt, "EUS2101", "circular workflow module import detected")
+            return false
+        }
+        var rel_b: [256]u8
+        let rel_n = compile.ModNameToRelPath(mname, rel_b[0..256])
+        if rel_n == 0 {
+            compile.ModTableSetError(mt, "EUS2102", "invalid workflow module name")
+            return false
+        }
+        let existing = compile.ModTableFind(mt, mname)
+        if existing >= 0 {
+            continue
+        }
+        let rn = mod_read_confined_file(base_dir, rel_b[0..rel_n], g_mod_file_buf[0..g_mod_file_buf.len])
+        if rn == -2 {
+            compile.ModTableSetError(mt, "EUS2102", "workflow module path rejected (symlink escape)")
+            return false
+        }
+        if rn < 0 {
+            // Leave missing module absent so compile reports EUS2102 with exact source span.
+            continue
+        }
+        if !compile.ModTableAdd(mt, mname, rel_b[0..rel_n], g_mod_file_buf[0..rn as usize]) {
+            compile.ModTableSetError(mt, "EUS2102", "workflow module table capacity exceeded")
+            return false
+        }
+        let added_idx = compile.ModTableFind(mt, mname)
+        if added_idx >= 0 && g_mod_active_cnt < 32 {
+            g_mod_active_lens[g_mod_active_cnt] = mod_cli_copy(g_mod_active_stack[g_mod_active_cnt][0..128], mname)
+            g_mod_active_cnt = g_mod_active_cnt + 1
+            let ok_sub = mod_collect_uses_recursive(base_dir, str.from_bytes(rel_b[0..rel_n]), entry_src, added_idx, reg, mt, depth + 1u32)
+            g_mod_active_cnt = g_mod_active_cnt - 1
+            if !ok_sub { return false }
+        }
+    }
+    return true
+}
+
+func mod_discover_lockfile(base_dir: str, override_path: str, mut dst: []mut u8) -> str uses /fs:ro {
+    if override_path.len > 0 { return override_path }
+    let cand = mod_join_rel(base_dir, b"eusocia.modules.lock", dst)
+    if fs.exists(cand) { return cand }
+    return ""
+}
+
+func mod_path_has_symlink(path: str) -> bool uses /fs:ro {
+    let pb = path.as_bytes()
+    if pb.len == 0 { return false }
+    var rl: [16]u8
+    var i = 0usize
+    if pb[0] == 47u8 { i = 1 }
+    while i <= pb.len {
+        if i == pb.len || pb[i] == 47u8 {
+            if i > 0 && fs.readlink(str.from_bytes(pb[0..i]), rl[0..16]).err == 0 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func mod_verify_table_against_lock(mt: &mut compile.ModuleTable, lock_path: str) -> bool uses /fs:ro {
+    if !fs.exists(lock_path) {
+        compile.ModTableSetError(mt, "EUS2104", "eusocia.modules.lock not found (--locked requires lockfile)")
+        return false
+    }
+    if mod_path_has_symlink(lock_path) {
+        compile.ModTableSetError(mt, "EUS2104", "eusocia.modules.lock symlink rejected")
+        return false
+    }
+    let lmd = fs.mode(lock_path)
+    if lmd.err != 0 || (lmd.val & 61440usize) != 32768usize {
+        compile.ModTableSetError(mt, "EUS2104", "eusocia.modules.lock must be a regular file")
+        return false
+    }
+    let ln = read_file_into(lock_path, g_mod_lock_buf[0..g_mod_lock_buf.len])
+    if ln <= 0 {
+        compile.ModTableSetError(mt, "EUS2104", "failed to read eusocia.modules.lock")
+        return false
+    }
+    let ecnt = compile.ModParseLockBytes(g_mod_lock_buf[0..ln as usize], g_mod_lock_entries[0..32])
+    if ecnt < 0 {
+        compile.ModTableSetError(mt, "EUS2104", "malformed eusocia.modules.lock")
+        return false
+    }
+    for i in 0usize..mt.Count {
+        let m = mt.Mods[i]
+        var found = false
+        for j in 0usize..(ecnt as usize) {
+            let e = g_mod_lock_entries[j]
+            if mod_cli_eq(m.Name[0..m.NameLen], e.Name[0..e.NameLen]) {
+                found = true
+                if !mod_cli_eq(m.RelPath[0..m.RelPathLen], e.RelPath[0..e.RelPathLen]) ||
+                   m.Sha256Len != 64 || e.Sha256Len != 64 ||
+                   !history.ConstTimeHexEq(m.Sha256[0..64], e.Sha256[0..64]) {
+                    compile.ModTableSetError(mt, "EUS2104", "module lockfile digest mismatch (run `eusocia mod lock`)")
+                    return false
+                }
+                break
+            }
+        }
+        if !found {
+            compile.ModTableSetError(mt, "EUS2104", "unpinned workflow module missing from eusocia.modules.lock")
+            return false
+        }
+    }
+    return true
+}
+
+func load_modules_for_source(entry_path: str, src: []u8, reg: &dialect.Registry, locked: bool, lock_override: str, mt: &mut compile.ModuleTable) uses /fs:ro {
+    compile.ModTableReset(mt)
+    mt.Locked = locked
+    g_mod_active_cnt = 0
+    var dir_b: [512]u8
+    let base_dir = mod_dir_of(entry_path, dir_b[0..512])
+    if !mod_collect_uses_recursive(base_dir, entry_path, src, -1i32, reg, mt, 0u32) {
+        return
+    }
+    if mt.Count > 0 || locked {
+        var lf_b: [600]u8
+        let lpath = mod_discover_lockfile(base_dir, lock_override, lf_b[0..600])
+        if locked || lpath.len > 0 {
+            let _ = mod_verify_table_against_lock(mt, lpath)
+        }
+    }
+}
+
+func cmd_mod(start_i: usize, argc: usize) -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia mod <lock|verify> <file.eus> [-o eusocia.modules.lock] [--lockfile PATH]")
+        return 2
+    }
+    let sub = os.argv(start_i)
+    if sub == "-h" || sub == "--help" {
+        println("usage: eusocia mod <lock|verify> <file.eus> [-o eusocia.modules.lock] [--lockfile PATH]")
+        return 0
+    }
+    if sub != "lock" && sub != "verify" {
+        eprintln("eusocia mod: unknown subcommand '{}' (expected lock or verify)", sub)
+        return 2
+    }
+    var path = ""
+    var out_path = ""
+    var lock_override = ""
+    var i = start_i + 1
+    while i < argc {
+        let a = os.argv(i)
+        if a == "-h" || a == "--help" {
+            println("usage: eusocia mod {} <file.eus> [-o eusocia.modules.lock] [--lockfile PATH]", sub)
+            return 0
+        } else if (a == "-o" || a == "--output") && i + 1 < argc {
+            out_path = os.argv(i + 1); i = i + 2; continue
+        } else if str.starts_with(a, "--output=") {
+            out_path = str.slice(a, 9, a.len); i = i + 1; continue
+        } else if a == "--lockfile" && i + 1 < argc {
+            lock_override = os.argv(i + 1); i = i + 2; continue
+        } else if str.starts_with(a, "--lockfile=") {
+            lock_override = str.slice(a, 11, a.len); i = i + 1; continue
+        } else if str.starts_with(a, "-") || path.len > 0 {
+            eprintln("eusocia mod {}: unexpected argument {}", sub, a)
+            return 2
+        } else {
+            path = a; i = i + 1; continue
+        }
+    }
+    if path.len == 0 {
+        eprintln("usage: eusocia mod {} <file.eus> [-o eusocia.modules.lock] [--lockfile PATH]", sub)
+        return 2
+    }
+
+    let n = read_file_into(path, g_src[0..MAX_SOURCE])
+    if n < 0 {
+        eprintln("eusocia mod {}: cannot read {}", sub, path)
+        return 1
+    }
+    var dir_b: [512]u8
+    let base_dir = mod_dir_of(path, dir_b[0..512])
+
+    dialect.Reset(&mut g_dialects)
+    compile.ModTableReset(&mut g_mod_table)
+    g_mod_active_cnt = 0
+    if !mod_collect_uses_recursive(base_dir, path, g_src[0..n as usize], -1i32, &g_dialects, &mut g_mod_table, 0u32) {
+        eprintln("eusocia mod {}: {} {}", sub, str.from_bytes(g_mod_table.ErrCode[0..g_mod_table.ErrCodeLen]), str.from_bytes(g_mod_table.ErrMsg[0..g_mod_table.ErrMsgLen]))
+        return 1
+    }
+    var opts = compile.CompileOptions.{ AllowSunset: true, TargetName: "", HasTarget: false, Caps: target.CapabilitiesFor("") }
+    if !compile.CompileSourceWithModules(path, g_src[0..n as usize], &mut g_ast, &mut g_ir, &g_dialects, opts, &g_mod_table, &mut g_diags) {
+        let dn = diag.FormatAllText(&g_diags, g_out[0..g_out.len])
+        if dn > 0 { eprintln("{}", str.from_bytes(g_out[0..dn])) }
+        return 1
+    }
+
+    if sub == "lock" {
+        var dst_b: [600]u8
+        var dst = out_path
+        if dst.len == 0 {
+            dst = mod_join_rel(base_dir, b"eusocia.modules.lock", dst_b[0..600])
+        }
+        if mod_path_has_symlink(dst) {
+            eprintln("eusocia mod lock: symlink path rejected: {}", dst)
+            return 1
+        }
+        let jn = compile.ModWriteLockJSON(&g_mod_table, g_mod_lock_buf[0..g_mod_lock_buf.len])
+        if jn == 0 {
+            eprintln("eusocia mod lock: failed to serialize lockfile")
+            return 1
+        }
+        let wr = stdfs.WriteFileAtomic(dst, g_mod_lock_buf[0..jn])
+        if wr.err != 0 || wr.val != jn {
+            eprintln("eusocia mod lock: failed to write {}", dst)
+            return 1
+        }
+        println("locked {} module(s) -> {}", g_mod_table.Count, dst)
+        return 0
+    }
+
+    // `eusocia mod verify`
+    var lf_b: [600]u8
+    var lpath = lock_override
+    if lpath.len == 0 {
+        lpath = mod_join_rel(base_dir, b"eusocia.modules.lock", lf_b[0..600])
+    }
+    if !mod_verify_table_against_lock(&mut g_mod_table, lpath) {
+        eprintln("FAIL: {} {}", str.from_bytes(g_mod_table.ErrCode[0..g_mod_table.ErrCodeLen]), str.from_bytes(g_mod_table.ErrMsg[0..g_mod_table.ErrMsgLen]))
+        return 1
+    }
+    println("ok: verified {} module(s) against {}", g_mod_table.Count, lpath)
+    return 0
+}
