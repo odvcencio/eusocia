@@ -16,12 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Kuda v0.25.0 compiler
+      - name: Install Kuda v0.26.0 compiler
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin" /tmp/kuda-dl
-          curl -fsSL --retry 3 https://github.com/odvcencio/kuda/releases/download/v0.25.0/kuda-selfhost-linux-amd64.tar.gz -o /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz
-          curl -fsSL --retry 3 https://github.com/odvcencio/kuda/releases/download/v0.25.0/kuda-selfhost-linux-amd64.tar.gz.sha256 -o /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz.sha256
+          curl -fsSL --retry 3 https://github.com/odvcencio/kuda/releases/download/v0.26.0/kuda-selfhost-linux-amd64.tar.gz -o /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz
+          curl -fsSL --retry 3 https://github.com/odvcencio/kuda/releases/download/v0.26.0/kuda-selfhost-linux-amd64.tar.gz.sha256 -o /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz.sha256
           expected="$(awk '{print $1}' /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz.sha256)"
           echo "$expected  /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz" | sha256sum -c -
           tar -xzf /tmp/kuda-dl/kuda-selfhost-linux-amd64.tar.gz -C /tmp/kuda-dl
@@ -30,23 +30,23 @@ jobs:
           install -m 0755 "$KUDA_BIN" "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build and install Cells v0.10.1 dataplane
+      - name: Build and install Cells v0.11.0 dataplane
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          git clone --depth 1 --branch v0.10.1 https://github.com/odvcencio/cells.git /tmp/cells-src
+          git clone --depth 1 --branch v0.11.0 https://github.com/odvcencio/cells.git /tmp/cells-src
           (cd /tmp/cells-src && KUDA_BIN="$HOME/.local/bin/kuda" "$HOME/.local/bin/kuda" run build.kd -- build)
           for bin in cells cells-shim cells-zygote cells-guest-init cells-cellmount cells-vm-zygote; do
             install -m 0755 "/tmp/cells-src/dist/$bin" "$HOME/.local/bin/$bin"
           done
 
-      - name: Fetch Kuda dependencies and build Kudanetes v0.25.1
+      - name: Fetch Kuda dependencies and build Kudanetes v0.26.0
         run: |
           set -euo pipefail
           kuda get github.com/odvcencio/deltadb@v0.9.0 --git
-          kuda get github.com/odvcencio/kudanetes@v0.25.1 --git
+          kuda get github.com/odvcencio/kudanetes@v0.26.0 --git
           kuda get github.com/odvcencio/shimu@v0.11.0 --git
-          git clone --depth 1 --branch v0.25.1 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
+          git clone --depth 1 --branch v0.26.0 https://github.com/odvcencio/kudanetes.git /tmp/kudanetes
           (cd /tmp/kudanetes && kuda run build.kd -- build)
 
       - name: Verify lockfile, build, test, e2e, and zero Go/sh/py

@@ -404,7 +404,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /net:rw, /clock:ro, /rand:ro, /proc:exe
         return 0
     }
     if sub == "-v" || sub == "--version" || sub == "version" {
-        println("prbot v0.13.1")
+        println("prbot v0.14.0")
         return 0
     }
     if sub == "demo" {

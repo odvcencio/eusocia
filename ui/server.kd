@@ -1099,6 +1099,27 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
             json.ArrEnd(&mut w, resp_buf[0..resp_buf.len])
             json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
             let _ = http.WriteJSON(conn, 200, resp_buf[0..w.pos])
+        } else if ps == "/api/forks" {
+            let rcnt = ListRaceIDs(races_dir, g_ui_ev_ids[0..32], g_ui_ev_lens[0..32])
+            var w = json.JsonInit(resp_buf.len)
+            json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"forks")
+            json.ArrBegin(&mut w, resp_buf[0..resp_buf.len])
+            var emitted = 0usize
+            for ci in 0usize..rcnt {
+                let rcid = str.from_bytes(g_ui_ev_ids[ci][0..g_ui_ev_lens[ci]])
+                if !LoadRace(races_dir, rcid, &mut g_ui_ev_rc) { continue }
+                if !bytes_eq(g_ui_ev_rc.Kind[0..g_ui_ev_rc.KindLen], b"fork") { continue }
+                let rn = WriteRaceJSON(&g_ui_ev_rc, g_ui_ev_buf[0..g_ui_ev_buf.len])
+                if rn > 0 {
+                    if emitted > 0 && w.pos < resp_buf.len { resp_buf[w.pos] = 44u8; w.pos = w.pos + 1 }
+                    w.pos = w.pos + u_copy(resp_buf[w.pos..resp_buf.len], g_ui_ev_buf[0..rn])
+                    emitted = emitted + 1
+                }
+            }
+            json.ArrEnd(&mut w, resp_buf[0..resp_buf.len])
+            json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+            let _ = http.WriteJSON(conn, 200, resp_buf[0..w.pos])
         } else if ps == "/events" {
             let ev_pre = b"event: snapshot\ndata: "
             var ep = u_copy(resp_buf[0..resp_buf.len], ev_pre)

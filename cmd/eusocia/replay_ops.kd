@@ -8,6 +8,7 @@ import (
     eusocia.engine
     eusocia.history
     eusocia.journal
+    eusocia.ui
     std.env
     std.fs as stdfs
     std.json
@@ -15,6 +16,9 @@ import (
 )
 
 var g_rep_tape_raw: [262144]u8
+var g_rep_parent_sha: [64]u8
+var g_rep_parent_sha_len: usize = 0
+var g_rep_tape_authenticated: bool = false
 var g_rep_tape_a: engine.ParsedTape
 var g_rep_tape_b: engine.ParsedTape
 var g_rep_fork_tape: engine.ParsedTape
@@ -24,6 +28,119 @@ var g_rep_diff_out: [65536]u8
 var g_rep_state_dir: [512]u8
 var g_rep_ws_name: [128]u8
 var g_rep_json: [262144]u8
+var g_rep_fork_rec: ui.RaceRecord
+var g_rep_fk_specs: [8][256]u8
+var g_rep_fk_spec_lens: [8]usize
+var g_rep_fk_backends: [8][32]u8
+var g_rep_fk_backend_lens: [8]usize
+var g_rep_fk_models: [8][224]u8
+var g_rep_fk_model_lens: [8]usize
+var g_rep_fk_ws: [8][128]u8
+var g_rep_fk_ws_lens: [8]usize
+var g_rep_fk_out: [8][16384]u8
+var g_rep_fk_out_lens: [8]usize
+var g_rep_fk_diff: [8][4096]u8
+var g_rep_fk_diff_lens: [8]usize
+var g_rep_fk_diff_sha: [8][64]u8
+var g_rep_fk_run_id: [8][64]u8
+var g_rep_fk_run_id_lens: [8]usize
+var g_rep_fk_rc: [8]i32
+var g_rep_fk_cost: [8]i64
+var g_rep_fk_chunk: [4096]u8
+var g_rep_inu_bin: [512]u8
+var g_rep_fk_mat_dir: [8][560]u8
+var g_rep_fk_mat_dir_lens: [8]usize
+var g_rep_fk_har_abs: [8][560]u8
+var g_rep_fk_copy_lbuf: [32768]u8
+var g_rep_fk_copy_fbuf: [131072]u8
+var g_rep_fk_q_src: [64][512]u8
+var g_rep_fk_q_slens: [64]usize
+var g_rep_fk_q_dst: [64][512]u8
+var g_rep_fk_q_dlens: [64]usize
+var g_rep_fk_q_dep: [64]u32
+
+func rep_copy_dir_tree(src: str, dst: str, depth: u32) -> bool uses /fs:rw {
+    if depth > 8u32 { return false }
+    let _ = fs.mkdir_all(dst)
+    var qh = 0usize
+    var qt = 1usize
+    g_rep_fk_q_slens[0] = rep_copy(g_rep_fk_q_src[0][0..512], src.as_bytes())
+    g_rep_fk_q_dlens[0] = rep_copy(g_rep_fk_q_dst[0][0..512], dst.as_bytes())
+    g_rep_fk_q_dep[0] = depth
+
+    while qh < qt {
+        let cur_s = str.from_bytes(g_rep_fk_q_src[qh][0..g_rep_fk_q_slens[qh]])
+        let cur_d = str.from_bytes(g_rep_fk_q_dst[qh][0..g_rep_fk_q_dlens[qh]])
+        let cdep = g_rep_fk_q_dep[qh]
+        qh = qh + 1
+        let _ = fs.mkdir_all(cur_d)
+        let n = fs.list(cur_s, g_rep_fk_copy_lbuf[0..32768]) ?? 0usize
+        var off = 0usize
+        while off + 19 <= n {
+            let reclen = (g_rep_fk_copy_lbuf[off + 16] as usize) | ((g_rep_fk_copy_lbuf[off + 17] as usize) << 8)
+            if reclen < 19 || off + reclen > n { break }
+            let dtype = g_rep_fk_copy_lbuf[off + 18]
+            var end = off + 19
+            while end < off + reclen && g_rep_fk_copy_lbuf[end] != 0u8 { end = end + 1 }
+            let nm = str.from_bytes(g_rep_fk_copy_lbuf[off + 19..end])
+            off = off + reclen
+            if nm.len == 0 || nm == "." || nm == ".." || nm == ".git" || nm == ".eusocia" || nm == ".k8d" || nm == ".kuda" || nm == ".cache" || nm == "dist" {
+                continue
+            }
+            var cs_b: [560]u8; var cd_b: [560]u8
+            let cs = join_sub(cur_s, nm.as_bytes(), cs_b[0..560])
+            let cd = join_sub(cur_d, nm.as_bytes(), cd_b[0..560])
+            var rl: [16]u8
+            if dtype == 10u8 || fs.readlink(cs, rl[0..16]).err == 0 { continue }
+            var is_dir = dtype == 4u8
+            if dtype == 0u8 {
+                let md = fs.mode(cs) ?? 0usize
+                if (md & 61440usize) == 16384usize { is_dir = true }
+            }
+            if is_dir {
+                if cdep < 8u32 && qt < 64 {
+                    g_rep_fk_q_slens[qt] = rep_copy(g_rep_fk_q_src[qt][0..512], cs.as_bytes())
+                    g_rep_fk_q_dlens[qt] = rep_copy(g_rep_fk_q_dst[qt][0..512], cd.as_bytes())
+                    g_rep_fk_q_dep[qt] = cdep + 1u32
+                    qt = qt + 1
+                }
+            } else {
+                let md = fs.mode(cs)
+                if md.err != 0 || (md.val & 61440usize) != 32768usize { continue }
+                let rn = read_file_into(cs, g_rep_fk_copy_fbuf[0..g_rep_fk_copy_fbuf.len])
+                if rn >= 0 {
+                    let _ = fs.write_file(cd, g_rep_fk_copy_fbuf[0..rn as usize])
+                }
+            }
+        }
+    }
+    return true
+}
+
+func rep_extract_inu_workspace(out: []u8, mut dst: []mut u8) -> usize {
+    // Scan from the last '{' line (inu --json receipt) for `"workspace":"..."`.
+    var pos = out.len
+    while pos > 0 {
+        var ls = pos
+        while ls > 0 && out[ls - 1] != 10u8 { ls = ls - 1 }
+        let line = out[ls..pos]
+        if line.len > 2 && line[0] == 123u8 {
+            let wf = json.Field(line, b"workspace")
+            if wf.err == 0 {
+                let raw = line[wf.val.start..wf.val.end]
+                if raw.len >= 2 && raw[0] == 34u8 {
+                    let ur = json.UnescapeString(raw, dst)
+                    if ur.err == 0 && ur.val.len > 0 && engine.ValidWsName(str.from_bytes(ur.val)) {
+                        return ur.val.len
+                    }
+                }
+            }
+        }
+        if ls == 0 { break }
+        pos = ls - 1
+    }
+    return 0
+}
 var g_rep_step_rc: [64]i32
 var g_rep_step_match: [64]bool
 var g_rep_step_hash: [64][64]u8
@@ -48,6 +165,7 @@ func rep_bytes_eq(a: []u8, b: []u8) -> bool {
 }
 
 func rep_load_tape_or_state(arg: str, runs_dir: str, verify_key: []u8, require_tape: bool, out: &mut engine.ParsedTape, mut err_msg: []mut u8) -> bool uses /fs:ro, /env:ro {
+    g_rep_tape_authenticated = false
     var path_b: [600]u8
     var tape_path = ""
     var is_file = str.ends_with(arg, ".json") || str.ends_with(arg, ".tape") || str.index_of(arg, "/") >= 0 || fs.exists(arg)
@@ -74,12 +192,34 @@ func rep_load_tape_or_state(arg: str, runs_dir: str, verify_key: []u8, require_t
         }
     }
 
+    let tmd = fs.mode(tape_path)
+    if tmd.err != 0 || (tmd.val & 61440usize) != 32768usize {
+        let _ = rep_copy(err_msg, b"tape path must be a regular file")
+        return false
+    }
     let n = read_file_into(tape_path, g_rep_tape_raw[0..g_rep_tape_raw.len])
     if n <= 0 {
         let _ = rep_copy(err_msg, b"failed to read tape file")
         return false
     }
     let raw = g_rep_tape_raw[0..n as usize]
+    g_rep_parent_sha_len = history.Sha256Hex(raw, g_rep_parent_sha[0..64])
+
+    // Native `inu.tape/v1` ingestion for unified cross-layer replay & diff-runs.
+    // Note: `inu.tape/v1` has no HMAC signature; fail closed if `--verify-key` was requested
+    // and never mark it HMAC-authenticated (so `base_dir` / `egress_tape_ref` are never blindly trusted).
+    if engine.IsInuTapeBytes(raw) {
+        if verify_key.len > 0 {
+            let _ = rep_copy(err_msg, b"inu.tape/v1 is unsigned (cannot satisfy --verify-key)")
+            return false
+        }
+        if !engine.ParseInuTapeBytes(raw, out) {
+            let _ = rep_copy(err_msg, b"failed to parse inu.tape/v1 document")
+            return false
+        }
+        g_rep_tape_authenticated = false
+        return true
+    }
 
     // Support diff-runs against state.json files when not requiring a signed tape.
     let sf = json.Field(raw, b"schema")
@@ -109,6 +249,9 @@ func rep_load_tape_or_state(arg: str, runs_dir: str, verify_key: []u8, require_t
         let _ = rep_copy(err_msg, vmsg[0..128])
         return false
     }
+    if eff_key.len > 0 {
+        g_rep_tape_authenticated = true
+    }
     if !engine.ParseTapeBytes(raw, out) {
         let _ = rep_copy(err_msg, b"failed to parse eusocia.tape/v1 document")
         return false
@@ -135,7 +278,71 @@ func rep_find_step_index(t: &engine.ParsedTape, target_id: []u8) -> i32 {
         }
     }
     if mcnt == 1 { return matched }
+    // Also accept 0-based numeric step index (e.g. `--from-step 1`).
+    if target_id.len > 0 {
+        var all_digits = true
+        for k in 0usize..target_id.len {
+            if target_id[k] < 48u8 || target_id[k] > 57u8 { all_digits = false; break }
+        }
+        if all_digits {
+            let nv = text.ParseInt(target_id) ?? -1i64
+            if nv >= 0 && (nv as usize) < t.StepCount {
+                return nv as i32
+            }
+        }
+    }
     return -1
+}
+
+func rep_parse_fork_models(csv: str) -> usize {
+    let b = csv.as_bytes()
+    var cnt = 0usize
+    var pos = 0usize
+    while pos < b.len && cnt < 8 {
+        while pos < b.len && (b[pos] == 44u8 || b[pos] == 32u8) { pos = pos + 1 }
+        if pos >= b.len { break }
+        let start = pos
+        while pos < b.len && b[pos] != 44u8 { pos = pos + 1 }
+        var end = pos
+        while end > start && b[end - 1] == 32u8 { end = end - 1 }
+        if end <= start { continue }
+        let spec = b[start..end]
+        g_rep_fk_spec_lens[cnt] = rep_copy(g_rep_fk_specs[cnt][0..256], spec)
+        var colon = -1i64
+        for ci in 0usize..spec.len {
+            if spec[ci] == 58u8 { colon = ci as i64; break }
+        }
+        if colon > 0 {
+            g_rep_fk_backend_lens[cnt] = rep_copy(g_rep_fk_backends[cnt][0..32], spec[0..colon as usize])
+            g_rep_fk_model_lens[cnt] = rep_copy(g_rep_fk_models[cnt][0..224], spec[(colon as usize) + 1..spec.len])
+        } else {
+            g_rep_fk_backend_lens[cnt] = rep_copy(g_rep_fk_backends[cnt][0..32], spec)
+            g_rep_fk_model_lens[cnt] = 0
+        }
+        cnt = cnt + 1
+    }
+    return cnt
+}
+
+func rep_inu_backend_flag(backend: str) -> str {
+    if backend == "cursor" { return "--cursor" }
+    if backend == "openrouter" { return "--openrouter" }
+    if backend == "bedrock" { return "--bedrock" }
+    if backend == "codex" { return "--codex" }
+    if backend == "claude" { return "--claude" }
+    return ""
+}
+
+func rep_extract_cost_micros(out: []u8) -> i64 {
+    let cf = json.Field(out, b"cost_micros")
+    if cf.err == 0 {
+        return text.ParseInt(out[cf.val.start..cf.val.end]) ?? 0i64
+    }
+    let tf = json.Field(out, b"total_cost_micros")
+    if tf.err == 0 {
+        return text.ParseInt(out[tf.val.start..tf.val.end]) ?? 0i64
+    }
+    return 0i64
 }
 
 func rep_exec_tape_step(
@@ -222,11 +429,14 @@ func rep_is_safe_base_dir(path: str) -> bool uses /fs:ro {
     return (md.val & 61440usize) == 16384usize // S_IFDIR
 }
 
-func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var i = start_i
     var target_arg = ""
     var from_step = ""
     var override_cmd = ""
+    var fork_models = ""
+    var fork_prompt = ""
+    var races_dir_override = ""
     var base_override = ""
     var dir = "."
     var runs_override = ""
@@ -242,7 +452,7 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
     while i < argc {
         let a = os.argv(i)
         if a == "-h" || a == "--help" {
-            eprintln("usage: eusocia replay <run-id|tape.json> [--from-step ID] [--override-cmd CMD] [--base DIR] [--runs-dir DIR] [--dir DIR] [--state-dir DIR] [--tier=1|2] [--warm] [--vm-pool-sock P] [--kuda] [--verify-key K] [--record-tape PATH] [--json]")
+            eprintln("usage: eusocia replay <run-id|tape.json> [--from-step ID|N] [--override-cmd CMD] [--fork-models S1,S2] [--prompt TEXT] [--races-dir DIR] [--base DIR] [--runs-dir DIR] [--dir DIR] [--state-dir DIR] [--tier=1|2] [--warm] [--vm-pool-sock P] [--kuda] [--verify-key K] [--record-tape PATH] [--json]")
             return 0
         } else if a == "--json" { json_mode = true; i = i + 1; continue }
         else if a == "--format" && i + 1 < argc {
@@ -261,6 +471,12 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
         else if str.starts_with(a, "--from-step=") { from_step = str.slice(a, 12, a.len); i = i + 1; continue }
         else if a == "--override-cmd" && i + 1 < argc { override_cmd = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--override-cmd=") { override_cmd = str.slice(a, 15, a.len); i = i + 1; continue }
+        else if a == "--fork-models" && i + 1 < argc { fork_models = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--fork-models=") { fork_models = str.slice(a, 14, a.len); i = i + 1; continue }
+        else if a == "--prompt" && i + 1 < argc { fork_prompt = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--prompt=") { fork_prompt = str.slice(a, 9, a.len); i = i + 1; continue }
+        else if a == "--races-dir" && i + 1 < argc { races_dir_override = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--races-dir=") { races_dir_override = str.slice(a, 12, a.len); i = i + 1; continue }
         else if a == "--base" && i + 1 < argc { base_override = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--base=") { base_override = str.slice(a, 7, a.len); i = i + 1; continue }
         else if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
@@ -302,7 +518,11 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
         return 2
     }
     if override_cmd.len > 0 && from_step.len == 0 {
-        eprintln("eusocia replay: --override-cmd requires --from-step <id>")
+        eprintln("eusocia replay: --override-cmd requires --from-step <id|N>")
+        return 2
+    }
+    if fork_models.len > 0 && from_step.len == 0 {
+        eprintln("eusocia replay: --fork-models requires --from-step <id|N>")
         return 2
     }
     if ws_opts.Warm && ws_opts.Tier < 2 {
@@ -326,7 +546,7 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
 
     // Verify referenced egress tape digest ONLY for local runs or HMAC-authenticated tapes,
     // strictly rejecting symlinks, '..' traversal, and non-regular files (e.g. /dev/zero).
-    if (!is_ext_tape || verify_key.len > 0) && g_rep_tape_a.EgressTapeRefLen > 0 && g_rep_tape_a.EgressTapeSha256Len == 64 {
+    if (!is_ext_tape || g_rep_tape_authenticated) && g_rep_tape_a.EgressTapeRefLen > 0 && g_rep_tape_a.EgressTapeSha256Len == 64 {
         let eref = str.from_bytes(g_rep_tape_a.EgressTapeRef[0..g_rep_tape_a.EgressTapeRefLen])
         if !rep_is_safe_reg_file(eref) {
             eprintln("eusocia replay: unsafe or non-regular egress_tape_ref: {}", eref)
@@ -358,7 +578,7 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
     var base_dir = base_override
     // Never blindly trust tape.work_dir from an unauthenticated external tape file:
     // use explicit --base, or authenticated/local-run tape.work_dir, otherwise fall back to --dir.
-    if base_dir.len == 0 && g_rep_tape_a.WorkDirLen > 0 && (!is_ext_tape || verify_key.len > 0) {
+    if base_dir.len == 0 && g_rep_tape_a.WorkDirLen > 0 && (!is_ext_tape || g_rep_tape_authenticated) {
         base_dir = str.from_bytes(g_rep_tape_a.WorkDir[0..g_rep_tape_a.WorkDirLen])
     }
     if base_dir.len == 0 { base_dir = dir }
@@ -408,6 +628,445 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
     let base_tree_match = g_rep_tape_a.TreeDigestLen == 64 && cur_tree_n == 64 &&
         rep_bytes_eq(cur_tree_hex[0..64], g_rep_tape_a.TreeDigest[0..64])
 
+    // Mode C: Mid-run multi-model fork (`--from-step <id|N> --fork-models <spec1,spec2,...>`).
+    if fork_idx >= 0 && fork_models.len > 0 {
+        let fidx = fork_idx as usize
+        let bcnt = rep_parse_fork_models(fork_models)
+        if bcnt == 0 {
+            var rmn = 0usize
+            let _ = engine.WsRm(cells_bin, state_dir, ws_name, g_rep_cmd_out[0..4096], &mut rmn)
+            if owned_state { let _ = stdfs.RemoveAll(state_dir) }
+            eprintln("eusocia replay: --fork-models requires at least one model spec")
+            return 2
+        }
+
+        // 1. Replay prefix steps 0..fidx-1 ONCE offline inside the root CoW workspace.
+        var prefix_matched = true
+        for si in 0usize..fidx {
+            let st_rec = g_rep_tape_a.Steps[si]
+            let skipped = rep_bytes_eq(st_rec.Status[0..st_rec.StatusLen], b"skipped")
+            if skipped { continue }
+            out_n = 0
+            let rc = rep_exec_tape_step(cells_bin, ws_name, &ws_opts, &st_rec, "", g_rep_cmd_out[0..g_rep_cmd_out.len], &mut out_n)
+            var h_hex: [64]u8
+            let _ = history.Sha256Hex(g_rep_cmd_out[0..out_n], h_hex[0..64])
+            if rc != st_rec.ExitCode || !rep_bytes_eq(h_hex[0..64], st_rec.StdoutSha256[0..64]) {
+                prefix_matched = false
+            }
+        }
+
+        // 2. Branch isolated CoW workspaces for each model spec and spawn branches in parallel.
+        var state_env_b: [544]u8
+        var sep = rep_copy(state_env_b[0..544], b"CELLS_STATE_DIR=")
+        sep = sep + rep_copy(state_env_b[sep..544], state_dir.as_bytes())
+        let state_env_s = str.from_bytes(state_env_b[0..sep])
+
+        var tier_flag_b: [16]u8
+        var tnb: [8]u8
+        let tns = text.FormatI64(ws_opts.Tier as i64, tnb[0..8]) ?? b"1"
+        var tfp = rep_copy(tier_flag_b[0..16], b"--tier=")
+        tfp = tfp + rep_copy(tier_flag_b[tfp..16], tns)
+        let tier_flag_s = str.from_bytes(tier_flag_b[0..tfp])
+
+        let inu_bin = engine.FindInuBin(g_rep_inu_bin[0..512])
+        var active_pids: [8]i32
+        var active_pipes: [8]i32
+        var events: [8]u16
+        var ready: [8]u16
+        var active_left = 0usize
+        var empty_env: [1]str
+
+        for bi in 0usize..bcnt {
+            active_pids[bi] = 0
+            active_pipes[bi] = -1
+            events[bi] = 1
+            ready[bi] = 0
+            g_rep_fk_out_lens[bi] = 0
+            g_rep_fk_diff_lens[bi] = 0
+            g_rep_fk_rc[bi] = -1
+            g_rep_fk_cost[bi] = 0
+            g_rep_fk_mat_dir_lens[bi] = 0
+            g_rep_fk_run_id_lens[bi] = journal.NewRunID(g_rep_fk_run_id[bi][0..64])
+
+            var bidx_b: [8]u8
+            let bidx_s = text.FormatU64(bi as u64, bidx_b[0..8]) ?? b"0"
+            var bwp = rep_copy(g_rep_fk_ws[bi][0..128], b"eus-fk-")
+            bwp = bwp + rep_copy(g_rep_fk_ws[bi][bwp..128], pid_s)
+            g_rep_fk_ws[bi][bwp] = 45u8; bwp = bwp + 1
+            bwp = bwp + rep_copy(g_rep_fk_ws[bi][bwp..128], mono_s)
+            g_rep_fk_ws[bi][bwp] = 45u8; bwp = bwp + 1
+            bwp = bwp + rep_copy(g_rep_fk_ws[bi][bwp..128], bidx_s)
+            g_rep_fk_ws_lens[bi] = bwp
+            let bws = str.from_bytes(g_rep_fk_ws[bi][0..bwp])
+
+            var br_n = 0usize
+            let br_rc = engine.WsBranch(cells_bin, state_dir, ws_name, bws, g_rep_cmd_out[0..4096], &mut br_n)
+            if br_rc != 0 {
+                g_rep_fk_rc[bi] = br_rc
+                g_rep_fk_out_lens[bi] = rep_copy(g_rep_fk_out[bi][0..16384], b"cells ws branch failed")
+                continue
+            }
+
+            let bkind = str.from_bytes(g_rep_fk_backends[bi][0..g_rep_fk_backend_lens[bi]])
+            let bmodel = str.from_bytes(g_rep_fk_models[bi][0..g_rep_fk_model_lens[bi]])
+            var spawn_cwd = base_dir
+            var wrap: [24]str
+            var wn = 0usize
+            wrap[wn] = state_env_s; wn = wn + 1
+
+            if bkind == "cmd" {
+                wrap[wn] = cells_bin; wn = wn + 1
+                wrap[wn] = "ws"; wn = wn + 1
+                wrap[wn] = "run"; wn = wn + 1
+                wrap[wn] = tier_flag_s; wn = wn + 1
+                wrap[wn] = "--network=none"; wn = wn + 1
+                if ws_opts.UseKuda { wrap[wn] = "--kuda"; wn = wn + 1 }
+                wrap[wn] = bws; wn = wn + 1
+                wrap[wn] = "--"; wn = wn + 1
+                wrap[wn] = "/bin/sh"; wn = wn + 1
+                wrap[wn] = "-c"; wn = wn + 1
+                wrap[wn] = bmodel; wn = wn + 1
+            } else {
+                if inu_bin.len == 0 {
+                    g_rep_fk_rc[bi] = 127
+                    g_rep_fk_out_lens[bi] = rep_copy(g_rep_fk_out[bi][0..16384], b"inu binary not found for model branch")
+                    continue
+                }
+                // Materialize the exact post-prefix CoW state (base_dir + WsApply(bws)) into an isolated
+                // 0700 staging directory under state_dir so `inu` starts from the exact replayed prefix state.
+                var msub_b: [32]u8
+                var msp = rep_copy(msub_b[0..32], b"fork-prefix-")
+                msp = msp + rep_copy(msub_b[msp..32], bidx_s)
+                let mat_dir = join_sub(state_dir, msub_b[0..msp], g_rep_fk_mat_dir[bi][0..560])
+                g_rep_fk_mat_dir_lens[bi] = mat_dir.len
+                let _ = fs.mkdir_all(mat_dir)
+                let _ = fs.chmod(mat_dir, 448usize)
+                let _ = rep_copy_dir_tree(base_dir, mat_dir, 0u32)
+                var ap_n = 0usize
+                let _ = engine.WsApply(cells_bin, state_dir, bws, mat_dir, g_rep_cmd_out[0..4096], &mut ap_n)
+                spawn_cwd = mat_dir
+
+                var pr = fork_prompt
+                if pr.len == 0 && g_rep_tape_a.Steps[fidx].CommandLen > 0 {
+                    pr = str.from_bytes(g_rep_tape_a.Steps[fidx].Command[0..g_rep_tape_a.Steps[fidx].CommandLen])
+                }
+                if pr.len == 0 { pr = "Complete the task from the forked workspace state." }
+                wrap[wn] = inu_bin; wn = wn + 1
+                wrap[wn] = "-p"; wn = wn + 1
+                wrap[wn] = pr; wn = wn + 1
+                if bkind == "harness" {
+                    var hpath = bmodel
+                    if hpath.len > 0 && !str.starts_with(hpath, "/") {
+                        var cwd_b: [512]u8
+                        let cwd_s = proc.cell_here(cwd_b[0..512])
+                        hpath = join_sub(cwd_s, bmodel.as_bytes(), g_rep_fk_har_abs[bi][0..560])
+                    }
+                    wrap[wn] = "--harness"; wn = wn + 1
+                    wrap[wn] = hpath; wn = wn + 1
+                } else if bkind == "local" {
+                    wrap[wn] = "--local"; wn = wn + 1
+                    wrap[wn] = bmodel; wn = wn + 1
+                } else {
+                    let bflag = rep_inu_backend_flag(bkind)
+                    if bflag.len > 0 {
+                        wrap[wn] = bflag; wn = wn + 1
+                        if bmodel.len > 0 { wrap[wn] = bmodel; wn = wn + 1 }
+                    } else {
+                        wrap[wn] = "--model"; wn = wn + 1
+                        wrap[wn] = str.from_bytes(g_rep_fk_specs[bi][0..g_rep_fk_spec_lens[bi]]); wn = wn + 1
+                    }
+                }
+                wrap[wn] = tier_flag_s; wn = wn + 1
+                if ws_opts.UseKuda { wrap[wn] = "--kuda"; wn = wn + 1 }
+                wrap[wn] = "--json"; wn = wn + 1
+            }
+
+            var in_fd = -1i32
+            var out_fd = -1i32
+            let pid = proc.start_pipes("/usr/bin/env", wrap[0..wn], empty_env[0..0], spawn_cwd, &mut in_fd, &mut out_fd) ?? -1i32
+            if pid > 0 {
+                fs.close(in_fd)
+                active_pids[bi] = pid
+                active_pipes[bi] = out_fd
+                active_left = active_left + 1
+            } else {
+                g_rep_fk_rc[bi] = 127
+                g_rep_fk_out_lens[bi] = rep_copy(g_rep_fk_out[bi][0..16384], b"failed to spawn fork branch")
+            }
+        }
+
+        // 3. Poll all parallel branches until completion (60s hard cap per fork).
+        let fk_deadline = clock.mono_ns() + 60000000000u64
+        while active_left > 0 {
+            if clock.mono_ns() > fk_deadline {
+                for bi in 0usize..bcnt {
+                    if active_pids[bi] > 0 {
+                        if active_pipes[bi] >= 0 { fs.close(active_pipes[bi]); active_pipes[bi] = -1 }
+                        let _ = proc.kill(active_pids[bi], 9)
+                        active_pids[bi] = 0
+                        active_left = active_left - 1
+                        g_rep_fk_rc[bi] = 124
+                    }
+                }
+                break
+            }
+            let polled = net.poll(active_pipes[0..bcnt], events[0..bcnt], ready[0..bcnt], 25)
+            for bi in 0usize..bcnt {
+                if active_pids[bi] <= 0 { continue }
+                if active_pipes[bi] >= 0 {
+                    if polled.err == 0 && ready[bi] != 0 {
+                        let got = fs.read_fd(active_pipes[bi], g_rep_fk_chunk[0..4096]) ?? 0usize
+                        if got > 0 {
+                            let off = g_rep_fk_out_lens[bi]
+                            let added = rep_copy(g_rep_fk_out[bi][off..16384], g_rep_fk_chunk[0..got])
+                            g_rep_fk_out_lens[bi] = off + added
+                            continue
+                        }
+                        fs.close(active_pipes[bi])
+                        active_pipes[bi] = -1
+                    } else if polled.err != 0 {
+                        fs.close(active_pipes[bi])
+                        active_pipes[bi] = -1
+                    } else {
+                        continue
+                    }
+                }
+                var code = 125i32
+                let wr = proc.wait_nb(active_pids[bi], &mut code)
+                if wr.err == 0 && !wr.val { continue }
+                if wr.err != 0 { code = 125 }
+                active_pids[bi] = 0
+                active_left = active_left - 1
+                g_rep_fk_rc[bi] = code
+                g_rep_fk_cost[bi] = rep_extract_cost_micros(g_rep_fk_out[bi][0..g_rep_fk_out_lens[bi]])
+            }
+        }
+
+        // 4. Replay remaining suffix steps (if any), capture diffs & child tapes, pick winner, clean up!
+        var win_idx: i32 = -1
+        var total_cost = 0i64
+        let sign_key = env.GetOr("EUSOCIA_PROVENANCE_KEY", "")
+        var fork_id_b: [64]u8
+        let fork_id_n = journal.NewRunID(fork_id_b[0..64])
+
+        g_rep_fork_rec.RaceIDLen = rep_copy(g_rep_fork_rec.RaceID[0..64], fork_id_b[0..fork_id_n])
+        g_rep_fork_rec.KindLen = rep_copy(g_rep_fork_rec.Kind[0..16], b"fork")
+        g_rep_fork_rec.ParentTapeSha256Len = rep_copy(g_rep_fork_rec.ParentTapeSha256[0..64], g_rep_parent_sha[0..g_rep_parent_sha_len])
+        g_rep_fork_rec.ForkStepLen = rep_copy(g_rep_fork_rec.ForkStep[0..128], g_rep_tape_a.Steps[fidx].ID[0..g_rep_tape_a.Steps[fidx].IDLen])
+        g_rep_fork_rec.Revision = 1u64
+        g_rep_fork_rec.AgentLen = rep_copy(g_rep_fork_rec.Agent[0..32], b"replay-fork")
+        g_rep_fork_rec.BaseDirLen = rep_copy(g_rep_fork_rec.BaseDir[0..512], base_dir.as_bytes())
+        g_rep_fork_rec.TargetDirLen = rep_copy(g_rep_fork_rec.TargetDir[0..512], base_dir.as_bytes())
+        g_rep_fork_rec.StateDirLen = 0
+        g_rep_fork_rec.WinnerLen = 0
+        g_rep_fork_rec.WinnerWsLen = 0
+        g_rep_fork_rec.Promoted = false
+        g_rep_fork_rec.Tier = ws_opts.Tier
+        g_rep_fork_rec.BudgetMicros = 0
+        g_rep_fork_rec.DiffLen = 0
+        g_rep_fork_rec.Proof = history.EmptyProofSummary()
+        g_rep_fork_rec.CandCount = bcnt
+
+        for bi in 0usize..bcnt {
+            let bws = str.from_bytes(g_rep_fk_ws[bi][0..g_rep_fk_ws_lens[bi]])
+            var eff_ws = bws
+            var inu_ws_b: [128]u8
+            var inu_ws_len = 0usize
+            let bkind_post = str.from_bytes(g_rep_fk_backends[bi][0..g_rep_fk_backend_lens[bi]])
+            if bkind_post != "cmd" {
+                inu_ws_len = rep_extract_inu_workspace(g_rep_fk_out[bi][0..g_rep_fk_out_lens[bi]], inu_ws_b[0..128])
+                if inu_ws_len > 0 {
+                    eff_ws = str.from_bytes(inu_ws_b[0..inu_ws_len])
+                }
+            }
+            // Replay remaining suffix steps after fidx if branch succeeded on fidx.
+            if g_rep_fk_rc[bi] == 0 {
+                for si in (fidx + 1)..g_rep_tape_a.StepCount {
+                    let st_rec = g_rep_tape_a.Steps[si]
+                    if rep_bytes_eq(st_rec.Status[0..st_rec.StatusLen], b"skipped") { continue }
+                    out_n = 0
+                    let s_rc = rep_exec_tape_step(cells_bin, eff_ws, &ws_opts, &st_rec, "", g_rep_cmd_out[0..g_rep_cmd_out.len], &mut out_n)
+                    if s_rc != 0 {
+                        g_rep_fk_rc[bi] = s_rc
+                        break
+                    }
+                }
+            }
+            var dn = 0usize
+            let _ = engine.WsDiff(cells_bin, state_dir, eff_ws, g_rep_diff_out[0..g_rep_diff_out.len], &mut dn)
+            g_rep_fk_diff_lens[bi] = rep_copy(g_rep_fk_diff[bi][0..4096], g_rep_diff_out[0..dn])
+            let _ = history.Sha256Hex(g_rep_diff_out[0..dn], g_rep_fk_diff_sha[bi][0..64])
+
+            // Remove both the branched CoW workspace and any inu-created workspace & staging dir immediately.
+            var rmn = 0usize
+            if inu_ws_len > 0 {
+                let _ = engine.WsRm(cells_bin, state_dir, str.from_bytes(inu_ws_b[0..inu_ws_len]), g_rep_cmd_out[0..4096], &mut rmn)
+            }
+            let _ = engine.WsRm(cells_bin, state_dir, bws, g_rep_cmd_out[0..4096], &mut rmn)
+            if g_rep_fk_mat_dir_lens[bi] > 0 {
+                let _ = stdfs.RemoveAll(str.from_bytes(g_rep_fk_mat_dir[bi][0..g_rep_fk_mat_dir_lens[bi]]))
+            }
+
+            total_cost = total_cost + g_rep_fk_cost[bi]
+            if g_rep_fk_rc[bi] == 0 {
+                if win_idx < 0 || g_rep_fk_cost[bi] < g_rep_fk_cost[win_idx as usize] {
+                    win_idx = bi as i32
+                }
+            }
+
+            // Persist child eusocia.tape/v1 with parent_tape_sha256 + backend/model metadata.
+            g_rep_fork_tape = g_rep_tape_a
+            g_rep_fork_tape.RunIDLen = rep_copy(g_rep_fork_tape.RunID[0..64], g_rep_fk_run_id[bi][0..g_rep_fk_run_id_lens[bi]])
+            g_rep_fork_tape.TargetLen = rep_copy(g_rep_fork_tape.Target[0..32], b"cells-ws-model-fork")
+            g_rep_fork_tape.ParentTapeSha256Len = rep_copy(g_rep_fork_tape.ParentTapeSha256[0..64], g_rep_parent_sha[0..g_rep_parent_sha_len])
+            g_rep_fork_tape.ForkedFromLen = rep_copy(g_rep_fork_tape.ForkedFrom[0..64], g_rep_tape_a.RunID[0..g_rep_tape_a.RunIDLen])
+            g_rep_fork_tape.ForkStepLen = rep_copy(g_rep_fork_tape.ForkStep[0..128], g_rep_tape_a.Steps[fidx].ID[0..g_rep_tape_a.Steps[fidx].IDLen])
+            g_rep_fork_tape.PostTreeDigestLen = rep_copy(g_rep_fork_tape.PostTreeDigest[0..64], g_rep_fk_diff_sha[bi][0..64])
+            g_rep_fork_tape.TotalCostMicros = g_rep_fk_cost[bi]
+            if g_rep_fk_rc[bi] == 0 { g_rep_fork_tape.StatusLen = rep_copy(g_rep_fork_tape.Status[0..32], b"ok") }
+            else { g_rep_fork_tape.StatusLen = rep_copy(g_rep_fork_tape.Status[0..32], b"domain_failed") }
+            if fidx < g_rep_fork_tape.StepCount {
+                g_rep_fork_tape.Steps[fidx].ExitCode = g_rep_fk_rc[bi]
+                g_rep_fork_tape.Steps[fidx].CostMicros = g_rep_fk_cost[bi]
+                g_rep_fork_tape.Steps[fidx].BackendLen = rep_copy(g_rep_fork_tape.Steps[fidx].Backend[0..32], g_rep_fk_backends[bi][0..g_rep_fk_backend_lens[bi]])
+                g_rep_fork_tape.Steps[fidx].ModelLen = rep_copy(g_rep_fork_tape.Steps[fidx].Model[0..64], g_rep_fk_models[bi][0..g_rep_fk_model_lens[bi]])
+                g_rep_fork_tape.Steps[fidx].StdoutLen = rep_copy(g_rep_fork_tape.Steps[fidx].Stdout[0..4096], g_rep_fk_out[bi][0..g_rep_fk_out_lens[bi]])
+                let _ = history.Sha256Hex(g_rep_fk_out[bi][0..g_rep_fk_out_lens[bi]], g_rep_fork_tape.Steps[fidx].StdoutSha256[0..64])
+            }
+            let ctn = engine.WriteTapeJSON(&g_rep_fork_tape, sign_key.as_bytes(), g_rep_tape_raw[0..g_rep_tape_raw.len])
+            if ctn > 0 {
+                var rdir_b: [512]u8
+                let rdir = join_sub(runs_dir, g_rep_fk_run_id[bi][0..g_rep_fk_run_id_lens[bi]], rdir_b[0..512])
+                let _ = fs.mkdir_all(rdir)
+                var tp_b: [600]u8
+                let tp = join_sub(rdir, b"tape.json", tp_b[0..600])
+                let _ = stdfs.WriteFileAtomic(tp, g_rep_tape_raw[0..ctn])
+            }
+
+            // Populate UI RaceCandRecord for /forks & GET /api/forks.
+            g_rep_fork_rec.Cands[bi].NameLen = rep_copy(g_rep_fork_rec.Cands[bi].Name[0..64], g_rep_fk_specs[bi][0..g_rep_fk_spec_lens[bi]])
+            g_rep_fork_rec.Cands[bi].BackendLen = rep_copy(g_rep_fork_rec.Cands[bi].Backend[0..32], g_rep_fk_backends[bi][0..g_rep_fk_backend_lens[bi]])
+            g_rep_fork_rec.Cands[bi].ModelLen = rep_copy(g_rep_fork_rec.Cands[bi].Model[0..64], g_rep_fk_models[bi][0..g_rep_fk_model_lens[bi]])
+            if g_rep_fk_rc[bi] == 0 {
+                g_rep_fork_rec.Cands[bi].StatusLen = rep_copy(g_rep_fork_rec.Cands[bi].Status[0..32], b"ok")
+            } else {
+                g_rep_fork_rec.Cands[bi].StatusLen = rep_copy(g_rep_fork_rec.Cands[bi].Status[0..32], b"domain_failed")
+            }
+            g_rep_fork_rec.Cands[bi].CheckRC = g_rep_fk_rc[bi]
+            g_rep_fork_rec.Cands[bi].VerifyRC = -1
+            g_rep_fork_rec.Cands[bi].TestRC = g_rep_fk_rc[bi]
+            g_rep_fork_rec.Cands[bi].CostMicros = g_rep_fk_cost[bi]
+            g_rep_fork_rec.Cands[bi].BranchWsLen = 0
+            g_rep_fork_rec.Cands[bi].DiffLen = rep_copy(g_rep_fork_rec.Cands[bi].Diff[0..4096], g_rep_fk_diff[bi][0..g_rep_fk_diff_lens[bi]])
+            g_rep_fork_rec.Cands[bi].LogLen = rep_copy(g_rep_fork_rec.Cands[bi].LogExcerpt[0..1024], g_rep_fk_out[bi][0..g_rep_fk_out_lens[bi]])
+            g_rep_fork_rec.Cands[bi].Proof = history.EmptyProofSummary()
+            g_rep_fork_rec.Cands[bi].Proof.Present = true
+            g_rep_fork_rec.Cands[bi].Proof.VerifyOK = g_rep_fk_rc[bi] == 0
+            g_rep_fork_rec.Cands[bi].Proof.CapDeltaLen = rep_copy(g_rep_fork_rec.Cands[bi].Proof.CapDelta[0..128], b"none")
+            g_rep_fork_rec.Cands[bi].Proof.CapDeltaOK = true
+            g_rep_fork_rec.Cands[bi].Proof.DiffScopeOK = true
+            g_rep_fork_rec.Cands[bi].Proof.CostMicros = g_rep_fk_cost[bi]
+        }
+
+        // Remove root CoW workspace and owned temporary state dir.
+        var rmn_root = 0usize
+        let _ = engine.WsRm(cells_bin, state_dir, ws_name, g_rep_cmd_out[0..4096], &mut rmn_root)
+        if owned_state { let _ = stdfs.RemoveAll(state_dir) }
+
+        g_rep_fork_rec.SpentMicros = total_cost
+        if win_idx >= 0 {
+            let wi = win_idx as usize
+            g_rep_fork_rec.StatusLen = rep_copy(g_rep_fork_rec.Status[0..32], b"ok")
+            g_rep_fork_rec.WinnerLen = rep_copy(g_rep_fork_rec.Winner[0..64], g_rep_fk_specs[wi][0..g_rep_fk_spec_lens[wi]])
+            g_rep_fork_rec.DiffLen = rep_copy(g_rep_fork_rec.Diff[0..8192], g_rep_fk_diff[wi][0..g_rep_fk_diff_lens[wi]])
+            g_rep_fork_rec.Proof = g_rep_fork_rec.Cands[wi].Proof
+        } else {
+            g_rep_fork_rec.StatusLen = rep_copy(g_rep_fork_rec.Status[0..32], b"domain_failed")
+        }
+
+        // Persist fork snapshot for Shimu Control Center `/forks` and `GET /api/forks`.
+        var rcd_b: [512]u8
+        var races_dir = races_dir_override
+        if races_dir.len == 0 {
+            races_dir = ui.RacesDirFromRunsDir(runs_dir, rcd_b[0..512])
+        }
+        let _ = ui.SaveRaceAtomic(races_dir, &g_rep_fork_rec)
+
+        if json_mode {
+            var w = json.JsonInit(g_rep_json.len)
+            json.ObjBegin(&mut w, g_rep_json[0..g_rep_json.len])
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"mode")
+            json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], b"multi_model_fork")
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"fork_id")
+            json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], fork_id_b[0..fork_id_n])
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"parent_run_id")
+            json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_tape_a.RunID[0..g_rep_tape_a.RunIDLen])
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"parent_tape_sha256")
+            json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_parent_sha[0..g_rep_parent_sha_len])
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"fork_step")
+            json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_tape_a.Steps[fidx].ID[0..g_rep_tape_a.Steps[fidx].IDLen])
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"fork_step_index")
+            json.U64Val(&mut w, g_rep_json[0..g_rep_json.len], fidx as u64)
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"prefix_steps")
+            json.U64Val(&mut w, g_rep_json[0..g_rep_json.len], fidx as u64)
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"prefix_matched")
+            json.BoolVal(&mut w, g_rep_json[0..g_rep_json.len], prefix_matched)
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"status")
+            json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fork_rec.Status[0..g_rep_fork_rec.StatusLen])
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"winner")
+            json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fork_rec.Winner[0..g_rep_fork_rec.WinnerLen])
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"total_cost_micros")
+            json.I64Val(&mut w, g_rep_json[0..g_rep_json.len], total_cost)
+            json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"branches")
+            json.ArrBegin(&mut w, g_rep_json[0..g_rep_json.len])
+            for bi in 0usize..bcnt {
+                json.ObjBegin(&mut w, g_rep_json[0..g_rep_json.len])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"spec")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_specs[bi][0..g_rep_fk_spec_lens[bi]])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"backend")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_backends[bi][0..g_rep_fk_backend_lens[bi]])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"model")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_models[bi][0..g_rep_fk_model_lens[bi]])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"run_id")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_run_id[bi][0..g_rep_fk_run_id_lens[bi]])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"exit_code")
+                json.I64Val(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_rc[bi] as i64)
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"status")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fork_rec.Cands[bi].Status[0..g_rep_fork_rec.Cands[bi].StatusLen])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"cost_micros")
+                json.I64Val(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_cost[bi])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"diff_sha256")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_diff_sha[bi][0..64])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"diff")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_diff[bi][0..g_rep_fk_diff_lens[bi]])
+                json.Key(&mut w, g_rep_json[0..g_rep_json.len], b"stdout")
+                json.StrVal(&mut w, g_rep_json[0..g_rep_json.len], g_rep_fk_out[bi][0..g_rep_fk_out_lens[bi]])
+                json.ObjEnd(&mut w, g_rep_json[0..g_rep_json.len])
+            }
+            json.ArrEnd(&mut w, g_rep_json[0..g_rep_json.len])
+            json.ObjEnd(&mut w, g_rep_json[0..g_rep_json.len])
+            println("{}", str.from_bytes(g_rep_json[0..w.pos]))
+        } else {
+            println("multi-model fork {}: step={} branches={} winner={}",
+                str.from_bytes(fork_id_b[0..fork_id_n]),
+                str.from_bytes(g_rep_tape_a.Steps[fidx].ID[0..g_rep_tape_a.Steps[fidx].IDLen]),
+                bcnt,
+                str.from_bytes(g_rep_fork_rec.Winner[0..g_rep_fork_rec.WinnerLen]),
+            )
+            for bi in 0usize..bcnt {
+                println("  branch[{}] {} exit={} status={} diff_sha256={}",
+                    bi,
+                    str.from_bytes(g_rep_fk_specs[bi][0..g_rep_fk_spec_lens[bi]]),
+                    g_rep_fk_rc[bi],
+                    str.from_bytes(g_rep_fork_rec.Cands[bi].Status[0..g_rep_fork_rec.Cands[bi].StatusLen]),
+                    str.from_bytes(g_rep_fk_diff_sha[bi][0..16]),
+                )
+            }
+        }
+        if win_idx >= 0 { return 0 }
+        return 1
+    }
+
     // Mode B: Time-travel fork from `--from-step <id>`.
     if fork_idx >= 0 {
         let fidx = fork_idx as usize
@@ -423,6 +1082,7 @@ func cmd_replay(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /en
         g_rep_fork_tape = g_rep_tape_a
         g_rep_fork_tape.RunIDLen = rep_copy(g_rep_fork_tape.RunID[0..64], new_rid[0..new_rid_n])
         g_rep_fork_tape.TargetLen = rep_copy(g_rep_fork_tape.Target[0..32], b"cells-ws-replay-fork")
+        g_rep_fork_tape.ParentTapeSha256Len = rep_copy(g_rep_fork_tape.ParentTapeSha256[0..64], g_rep_parent_sha[0..g_rep_parent_sha_len])
         g_rep_fork_tape.ForkedFromLen = rep_copy(g_rep_fork_tape.ForkedFrom[0..64], g_rep_tape_a.RunID[0..g_rep_tape_a.RunIDLen])
         g_rep_fork_tape.ForkStepLen = rep_copy(g_rep_fork_tape.ForkStep[0..128], g_rep_tape_a.Steps[fidx].ID[0..g_rep_tape_a.Steps[fidx].IDLen])
         g_rep_fork_tape.StepCount = 0

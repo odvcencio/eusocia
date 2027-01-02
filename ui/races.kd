@@ -3,6 +3,7 @@
 pkg ui
 
 import (
+    eusocia.history
     std.fs as stdfs
     std.json
     std.text
@@ -17,6 +18,10 @@ const (
 struct RaceCandRecord {
     Name: [64]u8,
     NameLen: usize,
+    Backend: [32]u8,
+    BackendLen: usize,
+    Model: [64]u8,
+    ModelLen: usize,
     Status: [32]u8,
     StatusLen: usize,
     CheckRC: i32,
@@ -29,11 +34,18 @@ struct RaceCandRecord {
     DiffLen: usize,
     LogExcerpt: [1024]u8,
     LogLen: usize,
+    Proof: history.ProofSummary,
 }
 
 struct RaceRecord {
     RaceID: [64]u8,
     RaceIDLen: usize,
+    Kind: [16]u8,
+    KindLen: usize,
+    ParentTapeSha256: [64]u8,
+    ParentTapeSha256Len: usize,
+    ForkStep: [128]u8,
+    ForkStepLen: usize,
     Status: [32]u8,
     StatusLen: usize,
     Revision: u64,
@@ -55,6 +67,7 @@ struct RaceRecord {
     SpentMicros: i64,
     Diff: [8192]u8,
     DiffLen: usize,
+    Proof: history.ProofSummary,
     CandCount: usize,
     Cands: [8]RaceCandRecord,
 }
@@ -227,12 +240,37 @@ func r_json_bool(obj: []u8, key: []u8) -> bool {
     return bytes_eq(obj[f.val.start..f.val.end], b"true")
 }
 
+func r_parse_proof_summary(obj: []u8, out: &mut history.ProofSummary) {
+    *out = history.EmptyProofSummary()
+    let pf = json.Field(obj, b"proof_summary")
+    if pf.err != 0 { return }
+    let sub = obj[pf.val.start..pf.val.end]
+    if sub.len < 2 || sub[0] != 123u8 { return }
+    out.Present = true
+    out.VerifyOK = r_json_bool(sub, b"verify_ok")
+    out.ProvedBlocks = r_json_i64(sub, b"proved_blocks", 0i64)
+    out.CapDeltaLen = r_json_unesc(sub, b"cap_delta", out.CapDelta[0..128])
+    let cf = json.Field(sub, b"cap_delta_ok")
+    if cf.err == 0 { out.CapDeltaOK = bytes_eq(sub[cf.val.start..cf.val.end], b"true") }
+    out.AllocsZero = r_json_bool(sub, b"allocs_zero")
+    out.AllocsChecked = r_json_bool(sub, b"allocs_checked")
+    let sf = json.Field(sub, b"diff_scope_ok")
+    if sf.err == 0 { out.DiffScopeOK = bytes_eq(sub[sf.val.start..sf.val.end], b"true") }
+    out.CostMicros = r_json_i64(sub, b"cost_micros", 0i64)
+    out.EgressTapeSha256Len = r_json_unesc(sub, b"egress_tape_sha256", out.EgressTapeSha256[0..64])
+    out.AgentTapeSha256Len = r_json_unesc(sub, b"agent_tape_sha256", out.AgentTapeSha256[0..64])
+}
+
 func ParseRaceJSON(data: []u8, out: &mut RaceRecord) -> bool {
     out.RaceIDLen = r_json_unesc(data, b"race_id", out.RaceID[0..64])
     if out.RaceIDLen == 0 {
         out.RaceIDLen = r_json_unesc(data, b"run_id", out.RaceID[0..64])
     }
     if out.RaceIDLen == 0 { return false }
+    out.KindLen = r_json_unesc(data, b"kind", out.Kind[0..16])
+    if out.KindLen == 0 { out.KindLen = u_copy(out.Kind[0..16], b"race") }
+    out.ParentTapeSha256Len = r_json_unesc(data, b"parent_tape_sha256", out.ParentTapeSha256[0..64])
+    out.ForkStepLen = r_json_unesc(data, b"fork_step", out.ForkStep[0..128])
     out.StatusLen = r_json_unesc(data, b"status", out.Status[0..32])
     var rev = r_json_i64(data, b"revision", 1i64)
     if rev < 1 { rev = 1 }
@@ -249,6 +287,7 @@ func ParseRaceJSON(data: []u8, out: &mut RaceRecord) -> bool {
     out.BudgetMicros = r_json_i64(data, b"budget_micros", 0i64)
     out.SpentMicros = r_json_i64(data, b"spent_micros", 0i64)
     out.DiffLen = r_json_unesc(data, b"diff", out.Diff[0..8192])
+    r_parse_proof_summary(data, &mut out.Proof)
     out.CandCount = 0
 
     let cf = json.Field(data, b"candidates")
@@ -287,6 +326,8 @@ func ParseRaceJSON(data: []u8, out: &mut RaceRecord) -> bool {
         let obj = arr[start..pos]
         let idx = out.CandCount
         out.Cands[idx].NameLen = r_json_unesc(obj, b"name", out.Cands[idx].Name[0..64])
+        out.Cands[idx].BackendLen = r_json_unesc(obj, b"backend", out.Cands[idx].Backend[0..32])
+        out.Cands[idx].ModelLen = r_json_unesc(obj, b"model", out.Cands[idx].Model[0..64])
         out.Cands[idx].StatusLen = r_json_unesc(obj, b"status", out.Cands[idx].Status[0..32])
         out.Cands[idx].CheckRC = r_json_i64(obj, b"check_rc", -1i64) as i32
         out.Cands[idx].VerifyRC = r_json_i64(obj, b"verify_rc", -1i64) as i32
@@ -295,6 +336,7 @@ func ParseRaceJSON(data: []u8, out: &mut RaceRecord) -> bool {
         out.Cands[idx].BranchWsLen = r_json_unesc(obj, b"branch_ws", out.Cands[idx].BranchWs[0..128])
         out.Cands[idx].DiffLen = r_json_unesc(obj, b"diff", out.Cands[idx].Diff[0..4096])
         out.Cands[idx].LogLen = r_json_unesc(obj, b"log_excerpt", out.Cands[idx].LogExcerpt[0..1024])
+        r_parse_proof_summary(obj, &mut out.Cands[idx].Proof)
         out.CandCount = idx + 1
     }
     return true
@@ -305,6 +347,18 @@ func WriteRaceJSON(r: &RaceRecord, mut dst: []mut u8) -> usize {
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"race_id")
     json.StrVal(&mut w, dst, r.RaceID[0..r.RaceIDLen])
+    if r.KindLen > 0 {
+        json.Key(&mut w, dst, b"kind")
+        json.StrVal(&mut w, dst, r.Kind[0..r.KindLen])
+    }
+    if r.ParentTapeSha256Len > 0 {
+        json.Key(&mut w, dst, b"parent_tape_sha256")
+        json.StrVal(&mut w, dst, r.ParentTapeSha256[0..r.ParentTapeSha256Len])
+    }
+    if r.ForkStepLen > 0 {
+        json.Key(&mut w, dst, b"fork_step")
+        json.StrVal(&mut w, dst, r.ForkStep[0..r.ForkStepLen])
+    }
     json.Key(&mut w, dst, b"status")
     json.StrVal(&mut w, dst, r.Status[0..r.StatusLen])
     json.Key(&mut w, dst, b"revision")
@@ -331,6 +385,10 @@ func WriteRaceJSON(r: &RaceRecord, mut dst: []mut u8) -> usize {
     json.I64Val(&mut w, dst, r.SpentMicros)
     json.Key(&mut w, dst, b"diff")
     json.StrVal(&mut w, dst, r.Diff[0..r.DiffLen])
+    if r.Proof.Present {
+        json.Key(&mut w, dst, b"proof_summary")
+        history.WriteProofSummaryObj(&r.Proof, &mut w, dst)
+    }
     json.Key(&mut w, dst, b"candidates")
     json.ArrBegin(&mut w, dst)
     for i in 0usize..r.CandCount {
@@ -338,6 +396,14 @@ func WriteRaceJSON(r: &RaceRecord, mut dst: []mut u8) -> usize {
         json.ObjBegin(&mut w, dst)
         json.Key(&mut w, dst, b"name")
         json.StrVal(&mut w, dst, c.Name[0..c.NameLen])
+        if c.BackendLen > 0 {
+            json.Key(&mut w, dst, b"backend")
+            json.StrVal(&mut w, dst, c.Backend[0..c.BackendLen])
+        }
+        if c.ModelLen > 0 {
+            json.Key(&mut w, dst, b"model")
+            json.StrVal(&mut w, dst, c.Model[0..c.ModelLen])
+        }
         json.Key(&mut w, dst, b"status")
         json.StrVal(&mut w, dst, c.Status[0..c.StatusLen])
         json.Key(&mut w, dst, b"check_rc")
@@ -354,6 +420,10 @@ func WriteRaceJSON(r: &RaceRecord, mut dst: []mut u8) -> usize {
         json.StrVal(&mut w, dst, c.Diff[0..c.DiffLen])
         json.Key(&mut w, dst, b"log_excerpt")
         json.StrVal(&mut w, dst, c.LogExcerpt[0..c.LogLen])
+        if c.Proof.Present {
+            json.Key(&mut w, dst, b"proof_summary")
+            history.WriteProofSummaryObj(&c.Proof, &mut w, dst)
+        }
         json.ObjEnd(&mut w, dst)
     }
     json.ArrEnd(&mut w, dst)

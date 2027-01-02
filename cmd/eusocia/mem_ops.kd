@@ -1,0 +1,117 @@
+// CLI subcommand `eusocia memory` for DeltaDB Institutional Engineering Memory:
+//   eusocia memory index <file.json> [--db PATH]
+//   eusocia memory recall <query> [--db PATH] [--limit N] [--json]
+//   eusocia memory stats [--db PATH] [--json]
+pkg main
+
+import (
+    eusocia.history
+    std.text
+)
+
+var g_mem_cli_out: [131072]u8
+
+func cmd_memory(start_i: usize, argc: usize) -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if start_i >= argc {
+        eprintln("usage: eusocia memory <index|recall|stats> [args] [--db PATH] [--limit N] [--json]")
+        return 2
+    }
+    let sub = os.argv(start_i)
+    if sub == "-h" || sub == "--help" {
+        println("usage: eusocia memory <index|recall|stats> [args] [--db PATH] [--limit N] [--json]")
+        println("  index <file.json> [--db PATH]            Index verified patch, race, provenance, or SunsetRecord JSON")
+        println("  recall <query> [--db PATH] [--limit N]   Ranked BM25 recall (--json for JSON, --markdown for prompt context)")
+        println("  stats [--db PATH] [--json]               Show DeltaDB institutional memory counts and snapshot size")
+        return 0
+    }
+
+    var db_path = history.DEFAULT_MEMORY_DB
+    var limit = 5usize
+    var json_mode = false
+    var md_mode = false
+    var arg1 = ""
+    var i = start_i + 1
+    while i < argc {
+        let a = os.argv(i)
+        if a == "-h" || a == "--help" {
+            println("usage: eusocia memory {} [arg] [--db PATH] [--limit N] [--json]", sub)
+            return 0
+        } else if a == "--db" && i + 1 < argc {
+            db_path = os.argv(i + 1); i = i + 2; continue
+        } else if str.starts_with(a, "--db=") {
+            db_path = str.slice(a, 5, a.len); i = i + 1; continue
+        } else if a == "--limit" && i + 1 < argc {
+            let lv = text.ParseInt(os.argv(i + 1).as_bytes()) ?? 5i64
+            if lv > 0 { limit = lv as usize }
+            i = i + 2; continue
+        } else if str.starts_with(a, "--limit=") {
+            let lv = text.ParseInt(str.slice(a, 8, a.len).as_bytes()) ?? 5i64
+            if lv > 0 { limit = lv as usize }
+            i = i + 1; continue
+        } else if a == "--json" || a == "--format=json" {
+            json_mode = true; i = i + 1; continue
+        } else if a == "--markdown" || a == "--context" {
+            md_mode = true; i = i + 1; continue
+        } else if str.starts_with(a, "-") {
+            eprintln("eusocia memory {}: unexpected flag {}", sub, a)
+            return 2
+        } else if arg1.len == 0 {
+            arg1 = a; i = i + 1; continue
+        } else {
+            eprintln("eusocia memory {}: unexpected argument {}", sub, a)
+            return 2
+        }
+    }
+
+    if sub == "index" {
+        if arg1.len == 0 {
+            eprintln("usage: eusocia memory index <file.json> [--db PATH]")
+            return 2
+        }
+        let n = history.MemoryIndexJSONFile(db_path, arg1)
+        if n <= 0 {
+            eprintln("eusocia memory index: failed to parse or index {}", arg1)
+            return 1
+        }
+        if json_mode {
+            println("{\"ok\":true,\"indexed\":{},\"source\":\"{}\",\"db\":\"{}\"}", n, arg1, db_path)
+        } else {
+            println("indexed {} record(s) from {} -> {}", n, arg1, db_path)
+        }
+        return 0
+    }
+
+    if sub == "recall" {
+        if arg1.len == 0 {
+            eprintln("usage: eusocia memory recall <query> [--db PATH] [--limit N] [--json|--markdown]")
+            return 2
+        }
+        if md_mode {
+            let mn = history.MemoryFormatContextMarkdown(db_path, arg1.as_bytes(), limit, g_mem_cli_out[0..g_mem_cli_out.len])
+            if mn > 0 {
+                print("{}", str.from_bytes(g_mem_cli_out[0..mn]))
+            }
+            return 0
+        }
+        let jn = history.MemoryRecallJSON(db_path, arg1.as_bytes(), limit, g_mem_cli_out[0..g_mem_cli_out.len])
+        if jn == 0 {
+            eprintln("eusocia memory recall: failed to query {}", db_path)
+            return 1
+        }
+        println("{}", str.from_bytes(g_mem_cli_out[0..jn]))
+        return 0
+    }
+
+    if sub == "stats" {
+        let sn = history.MemoryStatsJSON(db_path, g_mem_cli_out[0..g_mem_cli_out.len])
+        if sn == 0 {
+            eprintln("eusocia memory stats: failed to read {}", db_path)
+            return 1
+        }
+        println("{}", str.from_bytes(g_mem_cli_out[0..sn]))
+        return 0
+    }
+
+    eprintln("eusocia memory: unknown subcommand '{}' (expected index, recall, or stats)", sub)
+    return 2
+}

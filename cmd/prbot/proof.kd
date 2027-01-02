@@ -1,0 +1,806 @@
+// Proof-Carrying Agent Execution gates for `prbot race`:
+//   - --diff-scope <glob>              restrict modified/added/deleted paths to glob allowlist
+//   - --max-cap-delta none|allow-ro|any diff `kuda explain --caps --json` vs baseline
+//   - --require-verify                 run `kuda verify --json` and record PROVED block count
+//   - --require-zero-alloc             run `kuda build --facts` and assert every fn allocates:false
+//   - --derive-sandbox                 derive least-privilege cells.policy/v1 JSON from base caps
+//   - --egress-tape <path>             hash & link external egress tape into provenance + tape/v1
+//   - --escalate-backend <spec>        parse tiered fallback backend/model/harness spec
+//   - --memory-db <path>               recall scrubbed institutional memory & auto-index winners
+pkg main
+
+import (
+    eusocia.engine
+    eusocia.history
+    std.env
+    std.fs as stdfs
+    std.json
+    std.text
+)
+
+const MAX_PROOF_CAPS: usize = 64
+
+struct ProofGateOpts {
+    DiffScope: str,
+    MaxCapDelta: str,
+    RequireVerify: bool,
+    RequireZeroAlloc: bool,
+    DeriveSandbox: bool,
+    EgressTapePath: str,
+    EgressTapeSha: [64]u8,
+    EgressTapeShaLen: usize,
+    MemoryDB: str,
+    EscalateSpec: str,
+    DerivedPolicyPath: [512]u8,
+    DerivedPolicyPathLen: usize,
+    DerivedPolicySha: [64]u8,
+    DerivedPolicyShaLen: usize,
+    CellsSupportsCapPolicy: bool,
+    InuSupportsDeriveSandbox: bool,
+    InuSupportsContextFile: bool,
+}
+
+var g_proof_base_caps: [64][64]u8
+var g_proof_base_cap_lens: [64]usize
+var g_proof_base_cap_cnt: usize = 0
+var g_proof_cand_caps: [64][64]u8
+var g_proof_cand_cap_lens: [64]usize
+var g_proof_cand_cap_cnt: usize = 0
+var g_proof_kuda_bin: [512]u8
+var g_proof_out: [131072]u8
+var g_proof_policy_json: [16384]u8
+var g_proof_mem_ctx: [16384]u8
+var g_proof_mem_file: [600]u8
+var g_proof_prompt_buf: [8][24576]u8
+var g_proof_prompt_lens: [8]usize
+var g_proof_esc_backend: [32]u8
+var g_proof_esc_backend_len: usize = 0
+var g_proof_esc_arg: [256]u8
+var g_proof_esc_arg_len: usize = 0
+var g_proof_base_err: [2048]u8
+var g_proof_base_err_len: usize = 0
+
+func proof_empty_opts() -> ProofGateOpts {
+    return ProofGateOpts.{
+        DiffScope: "",
+        MaxCapDelta: "",
+        RequireVerify: false,
+        RequireZeroAlloc: false,
+        DeriveSandbox: false,
+        EgressTapePath: "",
+        EgressTapeShaLen: 0,
+        MemoryDB: "",
+        EscalateSpec: "",
+        DerivedPolicyPathLen: 0,
+        DerivedPolicyShaLen: 0,
+        CellsSupportsCapPolicy: false,
+        InuSupportsDeriveSandbox: false,
+        InuSupportsContextFile: false,
+    }
+}
+
+func proof_bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func proof_contains_bytes(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 || hay.len < needle.len { return false }
+    let lim = hay.len - needle.len + 1
+    for i in 0usize..lim {
+        var ok = true
+        for j in 0usize..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+// Glob matcher supporting `*` (non-slash), `**` (any chars including `/`), and `?`.
+func proof_glob_match_at(pat: []u8, pi_in: usize, txt: []u8, ti_in: usize, depth: u32) -> bool {
+    if depth > 64u32 { return false }
+    var pi = pi_in
+    var ti = ti_in
+    while pi < pat.len {
+        if pat[pi] == 42u8 {
+            if pi + 1 < pat.len && pat[pi + 1] == 42u8 {
+                var npi = pi + 2
+                var had_slash = false
+                if npi < pat.len && pat[npi] == 47u8 {
+                    npi = npi + 1
+                    had_slash = true
+                }
+                if npi == pat.len { return true }
+                var k = ti
+                while k <= txt.len {
+                    if !had_slash || k == ti || (k > 0 && txt[k - 1] == 47u8) {
+                        if proof_glob_match_at(pat, npi, txt, k, depth + 1u32) { return true }
+                    }
+                    k = k + 1
+                }
+                return false
+            }
+            let npi = pi + 1
+            var k = ti
+            while k <= txt.len {
+                if proof_glob_match_at(pat, npi, txt, k, depth + 1u32) { return true }
+                if k < txt.len && txt[k] == 47u8 { break }
+                k = k + 1
+            }
+            return false
+        }
+        if ti >= txt.len { return false }
+        if pat[pi] == 63u8 {
+            if txt[ti] == 47u8 { return false }
+            pi = pi + 1
+            ti = ti + 1
+        } else if pat[pi] == txt[ti] {
+            pi = pi + 1
+            ti = ti + 1
+        } else {
+            return false
+        }
+    }
+    return ti == txt.len
+}
+
+func proof_glob_match_csv(scope_csv: str, rel_in: []u8) -> bool {
+    var rel = rel_in
+    if rel.len >= 2 && rel[0] == 46u8 && rel[1] == 47u8 {
+        rel = rel[2..rel.len]
+    }
+    let sb = scope_csv.as_bytes()
+    var pos = 0usize
+    while pos < sb.len {
+        while pos < sb.len && (sb[pos] == 44u8 || sb[pos] == 32u8) { pos = pos + 1 }
+        if pos >= sb.len { break }
+        let start = pos
+        while pos < sb.len && sb[pos] != 44u8 { pos = pos + 1 }
+        var end = pos
+        while end > start && sb[end - 1] == 32u8 { end = end - 1 }
+        if end > start {
+            var pat = sb[start..end]
+            if pat.len >= 2 && pat[0] == 46u8 && pat[1] == 47u8 {
+                pat = pat[2..pat.len]
+            }
+            if proof_glob_match_at(pat, 0, rel, 0, 0u32) { return true }
+        }
+    }
+    return false
+}
+
+// proof_check_diff_scope verifies every modified/added/deleted path in `cells ws diff`
+// output matches at least one glob pattern in scope_csv.
+func proof_check_diff_scope(raw_ws_diff: []u8, scope_csv: str, mut bad_path: []mut u8, mut bad_len: &mut usize) -> bool {
+    *bad_len = 0
+    if scope_csv.len == 0 { return true }
+    var pos = 0usize
+    while pos < raw_ws_diff.len {
+        let ls = pos
+        while pos < raw_ws_diff.len && raw_ws_diff[pos] != 10u8 { pos = pos + 1 }
+        var le = pos
+        if le > ls && raw_ws_diff[le - 1] == 13u8 { le = le - 1 }
+        if pos < raw_ws_diff.len { pos = pos + 1 }
+        if le - ls < 3 { continue }
+        let kind = raw_ws_diff[ls]
+        if (kind != 77u8 && kind != 65u8 && kind != 68u8) || raw_ws_diff[ls + 1] != 32u8 {
+            continue
+        }
+        var ps = ls + 2
+        while ps < le && raw_ws_diff[ps] == 32u8 { ps = ps + 1 }
+        if ps >= le { continue }
+        let rel = raw_ws_diff[ps..le]
+        if !proof_glob_match_csv(scope_csv, rel) {
+            *bad_len = b_copy(bad_path, rel)
+            return false
+        }
+    }
+    return true
+}
+
+func proof_find_kuda_bin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let env_k = env.GetOr("KUDA_BIN", "")
+    if env_k.len > 0 && fs.exists(env_k) {
+        let n = b_copy(dst, env_k.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let home = env.GetOr("HOME", "")
+    if home.len > 0 {
+        var p = b_copy(dst, home.as_bytes())
+        p = p + b_copy(dst[p..dst.len], b"/.local/bin/kuda")
+        let cand = str.from_bytes(dst[0..p])
+        if fs.exists(cand) { return cand }
+    }
+    if fs.exists("/usr/local/bin/kuda") {
+        let n = b_copy(dst, b"/usr/local/bin/kuda")
+        return str.from_bytes(dst[0..n])
+    }
+    if fs.exists("/usr/bin/kuda") {
+        let n = b_copy(dst, b"/usr/bin/kuda")
+        return str.from_bytes(dst[0..n])
+    }
+    return "kuda"
+}
+
+func proof_add_unique_cap(cap_b: []u8, mut caps: []mut [64]u8, mut lens: []mut usize, mut cnt: &mut usize) {
+    if cap_b.len == 0 || cap_b.len > 64 || *cnt >= caps.len { return }
+    for i in 0usize..(*cnt) {
+        if proof_bytes_eq(caps[i][0..lens[i]], cap_b) { return }
+    }
+    let idx = *cnt
+    lens[idx] = b_copy(caps[idx][0..64], cap_b)
+    *cnt = idx + 1
+}
+
+// Extracts all capability strings inside `"uses":[...]`, `"declared_uses":[...]`,
+// and `"transitive_uses":[...]` from `kuda explain --caps --json` output.
+func proof_extract_caps_from_json(data: []u8, mut caps: []mut [64]u8, mut lens: []mut usize) -> usize {
+    var cnt = 0usize
+    var pos = 0usize
+    while pos + 7 < data.len {
+        var matched = false
+        var key_end = pos
+        if pos + 6 < data.len && proof_bytes_eq(data[pos..pos + 6], b"\"uses\"") {
+            matched = true; key_end = pos + 6
+        } else if pos + 15 < data.len && proof_bytes_eq(data[pos..pos + 15], b"\"declared_uses\"") {
+            matched = true; key_end = pos + 15
+        } else if pos + 17 < data.len && proof_bytes_eq(data[pos..pos + 17], b"\"transitive_uses\"") {
+            matched = true; key_end = pos + 17
+        }
+        if !matched {
+            pos = pos + 1
+            continue
+        }
+        var p = key_end
+        while p < data.len && (data[p] == 32u8 || data[p] == 9u8 || data[p] == 10u8 || data[p] == 13u8 || data[p] == 58u8) {
+            p = p + 1
+        }
+        if p >= data.len || data[p] != 91u8 {
+            pos = key_end
+            continue
+        }
+        p = p + 1
+        while p < data.len && data[p] != 93u8 {
+            while p < data.len && (data[p] == 32u8 || data[p] == 44u8 || data[p] == 10u8 || data[p] == 13u8 || data[p] == 9u8) {
+                p = p + 1
+            }
+            if p >= data.len || data[p] == 93u8 { break }
+            if data[p] != 34u8 { break }
+            let s = p
+            p = p + 1
+            var esc = false
+            while p < data.len {
+                if esc { esc = false }
+                else if data[p] == 92u8 { esc = true }
+                else if data[p] == 34u8 { p = p + 1; break }
+                p = p + 1
+            }
+            var dec: [64]u8
+            let ur = json.UnescapeString(data[s..p], dec[0..64])
+            if ur.err == 0 {
+                proof_add_unique_cap(ur.val, caps, lens, &mut cnt)
+            }
+        }
+        pos = p
+    }
+    return cnt
+}
+
+func proof_cap_is_ro(cap_b: []u8) -> bool {
+    if cap_b.len < 3 || cap_b[cap_b.len - 3] != 58u8 || cap_b[cap_b.len - 2] != 114u8 || cap_b[cap_b.len - 1] != 111u8 {
+        return false
+    }
+    // Reject sensitive read capabilities (/env:ro secret read, /net:ro, /proc:ro) under allow-ro.
+    if cap_b.len >= 4 && proof_bytes_eq(cap_b[0..4], b"/env") { return false }
+    if cap_b.len >= 4 && proof_bytes_eq(cap_b[0..4], b"/net") { return false }
+    if cap_b.len >= 5 && proof_bytes_eq(cap_b[0..5], b"/proc") { return false }
+    return true
+}
+
+var g_proof_disc_lbuf: [32768]u8
+var g_proof_disc_q: [64][512]u8
+var g_proof_disc_qlens: [64]usize
+var g_proof_disc_qdepth: [64]u32
+
+// Discovers the first directory (starting at abs_base, BFS up to depth 4) containing a `.kd` file.
+func proof_find_first_kuda_pkg_dir(abs_base: str, mut dst: []mut u8) -> str uses /fs:ro {
+    var qh = 0usize
+    var qt = 1usize
+    g_proof_disc_qlens[0] = b_copy(g_proof_disc_q[0][0..512], abs_base.as_bytes())
+    g_proof_disc_qdepth[0] = 0u32
+
+    while qh < qt {
+        var cur_b: [512]u8
+        let clen = b_copy(cur_b[0..512], g_proof_disc_q[qh][0..g_proof_disc_qlens[qh]])
+        let depth = g_proof_disc_qdepth[qh]
+        qh = qh + 1
+        let cur = str.from_bytes(cur_b[0..clen])
+        let n = fs.list(cur, g_proof_disc_lbuf[0..32768]) ?? 0usize
+        var off = 0usize
+        while off + 19 <= n {
+            let reclen = (g_proof_disc_lbuf[off + 16] as usize) | ((g_proof_disc_lbuf[off + 17] as usize) << 8)
+            if reclen < 19 || off + reclen > n { break }
+            let dtype = g_proof_disc_lbuf[off + 18]
+            var end = off + 19
+            while end < off + reclen && g_proof_disc_lbuf[end] != 0u8 { end = end + 1 }
+            let nm = str.from_bytes(g_proof_disc_lbuf[off + 19..end])
+            off = off + reclen
+            if nm.len == 0 || nm == "." || nm == ".." || nm == ".git" || nm == ".eusocia" || nm == ".kuda" || nm == "dist" { continue }
+            if dtype != 4u8 && str.ends_with(nm, ".kd") {
+                let rn = b_copy(dst, cur_b[0..clen])
+                return str.from_bytes(dst[0..rn])
+            }
+            if dtype == 4u8 && depth < 4u32 && qt < 64 {
+                var sub_b: [512]u8
+                let sub = join_p(cur, nm.as_bytes(), sub_b[0..512])
+                g_proof_disc_qlens[qt] = b_copy(g_proof_disc_q[qt][0..512], sub.as_bytes())
+                g_proof_disc_qdepth[qt] = depth + 1u32
+                qt = qt + 1
+            }
+        }
+    }
+    let rn = b_copy(dst, abs_base.as_bytes())
+    return str.from_bytes(dst[0..rn])
+}
+
+func proof_capture_base_caps(abs_base: str, pkg_arg: str) -> bool uses /fs:ro, /env:ro, /proc:exec {
+    g_proof_base_cap_cnt = 0
+    let kbin = proof_find_kuda_bin(g_proof_kuda_bin[0..512])
+    var tgt_b: [640]u8
+    var tgt = pkg_arg
+    if pkg_arg == "." {
+        tgt = proof_find_first_kuda_pkg_dir(abs_base, tgt_b[0..640])
+    } else if !str.starts_with(pkg_arg, "/") {
+        tgt = join_p(abs_base, pkg_arg.as_bytes(), tgt_b[0..640])
+    }
+    var args: [7]str
+    args[0] = "-C"
+    args[1] = abs_base
+    args[2] = kbin
+    args[3] = "explain"
+    args[4] = "--caps"
+    args[5] = "--json"
+    args[6] = tgt
+    var out_n = 0usize
+    let rc = proc.run("/usr/bin/env", args[0..7], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 30000) ?? -1i32
+    if rc != 0 || out_n == 0 { return false }
+    g_proof_base_cap_cnt = proof_extract_caps_from_json(g_proof_out[0..out_n], g_proof_base_caps[0..MAX_PROOF_CAPS], g_proof_base_cap_lens[0..MAX_PROOF_CAPS])
+    return true
+}
+
+func proof_eval_cap_delta(
+    cells_bin: str,
+    branch_ws: str,
+    ws_opts: &engine.WsRunOpts,
+    pkg_arg: str,
+    max_mode: str,
+    ps: &mut history.ProofSummary,
+) -> bool uses /proc:exec {
+    var args: [4]str
+    args[0] = "explain"
+    args[1] = "--caps"
+    args[2] = "--json"
+    args[3] = pkg_arg
+    var out_n = 0usize
+    let rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", args[0..4], g_proof_out[0..g_proof_out.len], &mut out_n)
+    if rc != 0 || out_n == 0 {
+        ps.CapDeltaLen = b_copy(ps.CapDelta[0..128], b"explain_failed")
+        ps.CapDeltaOK = max_mode.len == 0 || max_mode == "any"
+        return ps.CapDeltaOK
+    }
+    g_proof_cand_cap_cnt = proof_extract_caps_from_json(g_proof_out[0..out_n], g_proof_cand_caps[0..MAX_PROOF_CAPS], g_proof_cand_cap_lens[0..MAX_PROOF_CAPS])
+
+    var added_cnt = 0usize
+    var any_non_ro = false
+    var dp = 0usize
+    for i in 0usize..g_proof_cand_cap_cnt {
+        let cc = g_proof_cand_caps[i][0..g_proof_cand_cap_lens[i]]
+        var in_base = false
+        for j in 0usize..g_proof_base_cap_cnt {
+            if proof_bytes_eq(cc, g_proof_base_caps[j][0..g_proof_base_cap_lens[j]]) {
+                in_base = true
+                break
+            }
+        }
+        if !in_base {
+            added_cnt = added_cnt + 1
+            if !proof_cap_is_ro(cc) { any_non_ro = true }
+            if dp > 0 && dp < 128 { ps.CapDelta[dp] = 44u8; dp = dp + 1 }
+            if dp < 128 { ps.CapDelta[dp] = 43u8; dp = dp + 1 }
+            dp = dp + b_copy(ps.CapDelta[dp..128], cc)
+        }
+    }
+    if added_cnt == 0 {
+        ps.CapDeltaLen = b_copy(ps.CapDelta[0..128], b"none")
+        ps.CapDeltaOK = true
+        return true
+    }
+    ps.CapDeltaLen = dp
+    if max_mode == "none" {
+        ps.CapDeltaOK = false
+        return false
+    }
+    if max_mode == "allow-ro" {
+        ps.CapDeltaOK = !any_non_ro
+        return ps.CapDeltaOK
+    }
+    ps.CapDeltaOK = true
+    return true
+}
+
+// Parses `kuda verify --json` output: checks `"ok":true` and sums `"proved"` counts across verify_blocks.
+func proof_parse_verify_json(data: []u8, mut out_ok: &mut bool, mut out_proved: &mut i64) {
+    *out_ok = false
+    *out_proved = 0i64
+    var obj_s = 0usize
+    while obj_s < data.len && data[obj_s] != 123u8 { obj_s = obj_s + 1 }
+    if obj_s >= data.len { return }
+    let obj = data[obj_s..data.len]
+    let okf = json.Field(obj, b"ok")
+    if okf.err == 0 && proof_bytes_eq(obj[okf.val.start..okf.val.end], b"true") {
+        *out_ok = true
+    }
+    var cnt = 0i64
+    var pos = 0usize
+    while pos + 8 < obj.len {
+        if proof_bytes_eq(obj[pos..pos + 8], b"\"proved\"") {
+            var p = pos + 8
+            while p < obj.len && (obj[p] == 32u8 || obj[p] == 58u8) { p = p + 1 }
+            var e = p
+            while e < obj.len && obj[e] >= 48u8 && obj[e] <= 57u8 { e = e + 1 }
+            if e > p {
+                cnt = cnt + (text.ParseInt(obj[p..e]) ?? 0i64)
+            }
+            pos = e
+            continue
+        }
+        pos = pos + 1
+    }
+    if cnt == 0 {
+        // Fallback: count `"PROVED"` occurrences if `"proved"` integer omitted.
+        pos = 0
+        while pos + 8 < obj.len {
+            if proof_bytes_eq(obj[pos..pos + 8], b"\"PROVED\"") {
+                cnt = cnt + 1
+                pos = pos + 8
+            } else {
+                pos = pos + 1
+            }
+        }
+    }
+    *out_proved = cnt
+}
+
+func proof_is_safe_pkg_arg(arg: str) -> bool {
+    let b = arg.as_bytes()
+    if b.len == 0 || b.len > 256 { return false }
+    for i in 0usize..b.len {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8
+        if !ok { return false }
+    }
+    return true
+}
+
+// Checks `kuda build --facts` inside branch_ws and asserts every emitted function has `"allocates":false`.
+func proof_check_zero_alloc(
+    cells_bin: str,
+    branch_ws: str,
+    ws_opts: &engine.WsRunOpts,
+    pkg_arg: str,
+    ps: &mut history.ProofSummary,
+) -> bool uses /proc:exec {
+    ps.AllocsChecked = true
+    ps.AllocsZero = false
+    if !proof_is_safe_pkg_arg(pkg_arg) { return false }
+    var args: [4]str
+    args[0] = "-c"
+    args[1] = "kuda build --facts \"$1\" -o .prbot_facts_bin >/dev/null 2>&1 && cat .prbot_facts_bin.facts.json; rc=$?; rm -f .prbot_facts_bin .prbot_facts_bin.facts.json; exit $rc"
+    args[2] = "_"
+    args[3] = pkg_arg
+    var out_n = 0usize
+    let rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "/bin/sh", args[0..4], g_proof_out[0..g_proof_out.len], &mut out_n)
+    if rc != 0 || out_n == 0 { return false }
+    let data = g_proof_out[0..out_n]
+    if !proof_contains_bytes(data, b"\"kuda-facts-1\"") { return false }
+    if proof_contains_bytes(data, b"\"allocates\":true") || proof_contains_bytes(data, b"\"allocates\": true") {
+        ps.AllocsZero = false
+        return false
+    }
+    if !proof_contains_bytes(data, b"\"allocates\":false") && !proof_contains_bytes(data, b"\"allocates\": false") {
+        return false
+    }
+    ps.AllocsZero = true
+    return true
+}
+
+func proof_probe_cli_flag(bin: str, flag_needle: []u8) -> bool uses /proc:exec {
+    if bin.len == 0 { return false }
+    var args: [1]str
+    args[0] = "--help"
+    var out_n = 0usize
+    let _ = proc.run(bin, args[0..1], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 5000) ?? -1i32
+    return proof_contains_bytes(g_proof_out[0..out_n], flag_needle)
+}
+
+func proof_bytes_cmp(a: []u8, b: []u8) -> i32 {
+    var m = a.len
+    if b.len < m { m = b.len }
+    for i in 0usize..m {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+// Derives a least-privilege canonical `cells.policy/v1` JSON document matching `cells 0.11.0`
+// (`cells policy derive <target> --json`, with exact canonical `policy_sha256` fallback).
+func proof_derive_sandbox_policy(
+    cells_bin: str,
+    state_dir: str,
+    abs_base: str,
+    pkg_arg: str,
+    opts: &mut ProofGateOpts,
+) -> bool uses /fs:rw, /proc:exec, /rand:ro {
+    var pp_b: [600]u8
+    let pol_path = join_p(state_dir, b"derived-cells-policy.json", pp_b[0..600])
+
+    var tgt_b: [640]u8
+    var derive_tgt = abs_base
+    if pkg_arg.len > 0 && pkg_arg != "." {
+        if str.starts_with(pkg_arg, "/") { derive_tgt = pkg_arg }
+        else { derive_tgt = join_p(abs_base, pkg_arg.as_bytes(), tgt_b[0..640]) }
+    } else {
+        derive_tgt = proof_find_first_kuda_pkg_dir(abs_base, tgt_b[0..640])
+    }
+
+    // Try native `cells policy derive <target> --json` from abs_base cwd (avoids caller kuda.lock collision).
+    var pargs: [7]str
+    pargs[0] = "-C"
+    pargs[1] = abs_base
+    pargs[2] = cells_bin
+    pargs[3] = "policy"
+    pargs[4] = "derive"
+    pargs[5] = derive_tgt
+    pargs[6] = "--json"
+    var out_n = 0usize
+    let rc = proc.run("/usr/bin/env", pargs[0..7], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
+    if rc == 0 && out_n > 2 && g_proof_out[0] == 123u8 && proof_contains_bytes(g_proof_out[0..out_n], b"\"policy_sha256\"") {
+        let wr = stdfs.WriteFileAtomic(pol_path, g_proof_out[0..out_n])
+        if wr.err == 0 && wr.val == out_n {
+            let _ = fs.chmod(pol_path, 384usize)
+            opts.DerivedPolicyPathLen = b_copy(opts.DerivedPolicyPath[0..512], pol_path.as_bytes())
+            opts.DerivedPolicyShaLen = history.Sha256Hex(g_proof_out[0..out_n], opts.DerivedPolicySha[0..64])
+            return true
+        }
+    }
+
+    // Fallback: synthesize canonical `cells.policy/v1` matching `cells 0.11.0` `runtime/policy.kd` byte-for-byte.
+    // Sort g_proof_base_caps lexicographically.
+    var sorted_idx: [64]usize
+    for i in 0usize..g_proof_base_cap_cnt { sorted_idx[i] = i }
+    for i in 1usize..g_proof_base_cap_cnt {
+        let key_idx = sorted_idx[i]
+        var j = i
+        while j > 0 {
+            let prev_idx = sorted_idx[j - 1]
+            if proof_bytes_cmp(g_proof_base_caps[prev_idx][0..g_proof_base_cap_lens[prev_idx]], g_proof_base_caps[key_idx][0..g_proof_base_cap_lens[key_idx]]) > 0 {
+                sorted_idx[j] = prev_idx
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        sorted_idx[j] = key_idx
+    }
+
+    var allow_net = false
+    var allow_write = false
+    var allow_exec = false
+    var allow_env = false
+    for i in 0usize..g_proof_base_cap_cnt {
+        let idx = sorted_idx[i]
+        let u = str.from_bytes(g_proof_base_caps[idx][0..g_proof_base_cap_lens[idx]])
+        if u == "/net" || str.starts_with(u, "/net:") || str.starts_with(u, "/net/") { allow_net = true }
+        if str.starts_with(u, "/fs") && (str.ends_with(u, ":rw") || str.ends_with(u, ":wo")) { allow_write = true }
+        if u == "/proc:exec" || u == "/proc/fork:ctl" || str.starts_with(u, "/proc:exec") || str.starts_with(u, "/proc/fork") { allow_exec = true }
+        if u == "/env" || str.starts_with(u, "/env:") || str.starts_with(u, "/env/") { allow_env = true }
+    }
+    var cap_flags = 1u64
+    if allow_net { cap_flags = cap_flags | 2u64 }
+    if allow_write { cap_flags = cap_flags | 4u64 }
+    if allow_exec { cap_flags = cap_flags | 8u64 }
+    if allow_env { cap_flags = cap_flags | 16u64 }
+
+    var canon_in: [4096]u8
+    var cp = b_copy(canon_in[0..4096], b"cells.policy/v1\n")
+    if allow_net { cp = cp + b_copy(canon_in[cp..4096], b"net=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"net=0\n") }
+    if allow_write { cp = cp + b_copy(canon_in[cp..4096], b"write=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"write=0\n") }
+    if allow_exec { cp = cp + b_copy(canon_in[cp..4096], b"exec=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"exec=0\n") }
+    if allow_env { cp = cp + b_copy(canon_in[cp..4096], b"env=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"env=0\n") }
+    cp = cp + b_copy(canon_in[cp..4096], b"uses=")
+    for i in 0usize..g_proof_base_cap_cnt {
+        let idx = sorted_idx[i]
+        if i > 0 && cp < 4096 { canon_in[cp] = 44u8; cp = cp + 1 }
+        cp = cp + b_copy(canon_in[cp..4096], g_proof_base_caps[idx][0..g_proof_base_cap_lens[idx]])
+    }
+    cp = cp + b_copy(canon_in[cp..4096], b"\nsyscalls=\n")
+    var psha: [64]u8
+    let psha_n = history.Sha256Hex(canon_in[0..cp], psha[0..64])
+    if psha_n != 64 { return false }
+
+    var w = json.JsonInit(g_proof_policy_json.len)
+    json.ObjBegin(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"schema")
+    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"cells.policy/v1")
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"package")
+    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"main")
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"source")
+    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], derive_tgt.as_bytes())
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_net")
+    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_net)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_write")
+    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_write)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_exec")
+    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_exec)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_env")
+    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_env)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"cap_flags")
+    json.U64Val(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], cap_flags)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"declared_uses")
+    json.ArrBegin(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    for i in 0usize..g_proof_base_cap_cnt {
+        let idx = sorted_idx[i]
+        json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], g_proof_base_caps[idx][0..g_proof_base_cap_lens[idx]])
+    }
+    json.ArrEnd(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"syscalls")
+    json.ArrBegin(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    json.ArrEnd(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"policy_sha256")
+    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], psha[0..64])
+    json.ObjEnd(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    if w.overflow || w.pos == 0 { return false }
+
+    let wr = stdfs.WriteFileAtomic(pol_path, g_proof_policy_json[0..w.pos])
+    if wr.err != 0 || wr.val != w.pos { return false }
+    let _ = fs.chmod(pol_path, 384usize) // 0600
+    opts.DerivedPolicyPathLen = b_copy(opts.DerivedPolicyPath[0..512], pol_path.as_bytes())
+    opts.DerivedPolicyShaLen = history.Sha256Hex(g_proof_policy_json[0..w.pos], opts.DerivedPolicySha[0..64])
+    return true
+}
+
+// Enforces the compiler-derived `cells.policy/v1` sandbox at candidate runtime verification:
+// builds the candidate inside `branch_ws`, executes the compiled binary under
+// `cells ws run --cap-policy <policy_path>` (kernel Landlock/seccomp enforcement), and cleans up
+// `.prbot_sandbox_bin` before promotion. For non-executable library packages, validates live
+// `--cap-policy` enforcement with `/bin/true`.
+func proof_verify_derived_sandbox(
+    cells_bin: str,
+    branch_ws: str,
+    ws_opts: &engine.WsRunOpts,
+    pkg_arg: str,
+    policy_path: str,
+    mut diag_out: []mut u8,
+    mut diag_len: &mut usize,
+) -> bool uses /proc:exec {
+    *diag_len = 0
+    if policy_path.len == 0 { return true }
+    if !proof_is_safe_pkg_arg(pkg_arg) {
+        *diag_len = b_copy(diag_out, b"unsafe package path rejected by derived sandbox gate")
+        return false
+    }
+
+    var bargs: [4]str
+    bargs[0] = "build"
+    bargs[1] = pkg_arg
+    bargs[2] = "-o"
+    bargs[3] = ".prbot_sandbox_bin"
+    var out_n = 0usize
+    let brc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", bargs[0..4], g_proof_out[0..g_proof_out.len], &mut out_n)
+
+    var cap_opts = *ws_opts
+    cap_opts.CapPolicyPath = policy_path
+    cap_opts.UseKuda = false
+    cap_opts.Network = "none"
+    var empty_args: [1]str
+
+    if brc == 0 {
+        var rbin_b: [768]u8
+        var run_bin = "/workspace/.prbot_sandbox_bin"
+        if cap_opts.Tier < 2 {
+            var bp = b_copy(rbin_b[0..768], ws_opts.StateDir.as_bytes())
+            if bp > 0 && rbin_b[bp - 1] != 47u8 && bp < 768 { rbin_b[bp] = 47u8; bp = bp + 1 }
+            bp = bp + b_copy(rbin_b[bp..768], branch_ws.as_bytes())
+            bp = bp + b_copy(rbin_b[bp..768], b"/merged/.prbot_sandbox_bin")
+            run_bin = str.from_bytes(rbin_b[0..bp])
+        }
+        out_n = 0
+        let rrc = engine.WsRun(cells_bin, branch_ws, &cap_opts, run_bin, empty_args[0..0], g_proof_out[0..g_proof_out.len], &mut out_n)
+        if rrc != 0 {
+            *diag_len = b_copy(diag_out, g_proof_out[0..out_n])
+        }
+        // Always clean up temporary binary inside branch_ws into a separate buffer so diagnostics stay intact.
+        var rm_args: [2]str
+        rm_args[0] = "-f"
+        rm_args[1] = ".prbot_sandbox_bin"
+        var rm_buf: [512]u8
+        var rm_n = 0usize
+        let _ = engine.WsRun(cells_bin, branch_ws, ws_opts, "/bin/rm", rm_args[0..2], rm_buf[0..512], &mut rm_n)
+        if rrc != 0 {
+            return false
+        }
+        return true
+    }
+
+    // Library package (no main()): still verify cells accepts and enforces the derived --cap-policy live.
+    out_n = 0
+    let trc = engine.WsRun(cells_bin, branch_ws, &cap_opts, "/bin/true", empty_args[0..0], g_proof_out[0..g_proof_out.len], &mut out_n)
+    if trc != 0 {
+        *diag_len = b_copy(diag_out, g_proof_out[0..out_n])
+        return false
+    }
+    return true
+}
+
+func proof_parse_escalate_spec(spec: str) -> bool {
+    let b = spec.as_bytes()
+    if b.len == 0 { return false }
+    var colon = -1i64
+    for i in 0usize..b.len {
+        if b[i] == 58u8 { colon = i as i64; break }
+    }
+    if colon > 0 {
+        g_proof_esc_backend_len = b_copy(g_proof_esc_backend[0..32], b[0..colon as usize])
+        g_proof_esc_arg_len = b_copy(g_proof_esc_arg[0..256], b[(colon as usize) + 1..b.len])
+    } else {
+        g_proof_esc_backend_len = b_copy(g_proof_esc_backend[0..32], b)
+        g_proof_esc_arg_len = 0
+    }
+    let bk = str.from_bytes(g_proof_esc_backend[0..g_proof_esc_backend_len])
+    return bk == "overlay" || bk == "harness" || bk == "local" ||
+        bk == "cursor" || bk == "openrouter" || bk == "bedrock" ||
+        bk == "codex" || bk == "claude" || bk == "claude-code"
+}
+
+// Probes baseline `kuda check` / `kuda test` failure output to seed BM25 memory recall.
+func proof_probe_baseline_error(abs_base: str, pkg_arg: str, test_arg: str) uses /fs:ro, /env:ro, /proc:exec {
+    g_proof_base_err_len = 0
+    let kbin = proof_find_kuda_bin(g_proof_kuda_bin[0..512])
+    var tgt_b: [640]u8
+    var tgt = test_arg
+    if tgt.len == 0 { tgt = pkg_arg }
+    if tgt == "." { tgt = abs_base }
+    else if !str.starts_with(tgt, "/") { tgt = join_p(abs_base, tgt.as_bytes(), tgt_b[0..640]) }
+    var args: [6]str
+    args[0] = "-C"
+    args[1] = abs_base
+    args[2] = kbin
+    args[3] = "check"
+    args[4] = "--no-cache"
+    args[5] = tgt
+    var out_n = 0usize
+    let rc = proc.run("/usr/bin/env", args[0..6], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
+    if rc != 0 && out_n > 0 {
+        g_proof_base_err_len = b_copy(g_proof_base_err[0..2048], g_proof_out[0..out_n])
+        return
+    }
+    var targs: [5]str
+    targs[0] = "-C"
+    targs[1] = abs_base
+    targs[2] = kbin
+    targs[3] = "test"
+    targs[4] = tgt
+    out_n = 0
+    let trc = proc.run("/usr/bin/env", targs[0..5], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
+    if trc != 0 && out_n > 0 {
+        g_proof_base_err_len = b_copy(g_proof_base_err[0..2048], g_proof_out[0..out_n])
+    }
+}

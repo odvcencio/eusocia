@@ -6,6 +6,7 @@ pkg ui
 
 import (
     kudanetes.cluster
+    eusocia.history
     eusocia.ir
     eusocia.journal
     shimu.web.nav
@@ -64,6 +65,38 @@ func put_status_pill(mut out: []mut u8, pos: usize, status: []u8) -> usize {
     return text.Put(out, p, b"</span>")
 }
 
+func put_proof_badges(mut out: []mut u8, pos: usize, pf: &history.ProofSummary) -> usize {
+    if !pf.Present { return pos }
+    var n = pos
+    if pf.VerifyOK {
+        n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-ok'>PROVED ")
+        n = put_i64_html(out, n, pf.ProvedBlocks)
+        n = text.Put(out, n, b"</span>")
+    } else if pf.ProvedBlocks >= 0 {
+        n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-warn'>verify=pending</span>")
+    }
+    if pf.CapDeltaLen > 0 {
+        if pf.CapDeltaOK {
+            n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-ok'>cap_delta: ")
+        } else {
+            n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-err'>cap_delta: ")
+        }
+        n = web.Escaped(out, n, pf.CapDelta[0..pf.CapDeltaLen])
+        n = text.Put(out, n, b"</span>")
+    }
+    if pf.AllocsChecked {
+        if pf.AllocsZero {
+            n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-ok'>allocs=0</span>")
+        } else {
+            n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-err'>allocs&gt;0</span>")
+        }
+    }
+    if !pf.DiffScopeOK {
+        n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-err'>scope violated</span>")
+    }
+    return n
+}
+
 func put_burn_pct(spent: i64, budget: i64) -> i64 {
     if budget <= 0 { return 0 }
     if spent <= 0 { return 0 }
@@ -96,6 +129,7 @@ func write_shell_head(mut out: []mut u8, partial: bool, route_path: str, title: 
     n = nav.Link(out, n, b"/cluster", b"Cluster (k8d)", route_path == "/cluster", true)
     n = nav.Link(out, n, b"/runs", b"Runs", route_path == "/runs", true)
     n = nav.Link(out, n, b"/races", b"Races", route_path == "/races", true)
+    n = nav.Link(out, n, b"/forks", b"Forks", route_path == "/forks", true)
     n = nav.Link(out, n, b"/webmcp.json", b"WebMCP", false, false)
     n = text.Put(out, n, b"</nav><span id='sse-badge' class='k8d-live'>SSE live</span></header><main id='main' tabindex='-1'>")
     return n
@@ -106,7 +140,7 @@ func write_shell_foot(mut out: []mut u8, pos: usize, partial: bool) -> usize {
     if partial {
         return text.Put(out, n, b"</main>")
     }
-    n = text.Put(out, n, b"</main><footer><span>Eusocia v0.13.0 + Kudanetes (k8d)</span><span>Rendered by Shimu v0.11.0 &middot; pure Kuda &middot; live SSE</span></footer>")
+    n = text.Put(out, n, b"</main><footer><span>Eusocia v0.14.0 + Kudanetes (k8d)</span><span>Rendered by Shimu v0.11.0 &middot; pure Kuda &middot; live SSE</span></footer>")
     // Minimal vanilla reactive bridge (zero framework): SSE /events updates + CSRF-guarded approve/promote actions.
     n = text.Put(out, n, b"<script>(function(){var m=document.querySelector('meta[name=\"eusocia-csrf\"]');var csrf=m?m.getAttribute('content'):'';if(window.EventSource){try{var es=new EventSource('/events');es.addEventListener('snapshot',function(ev){try{var d=JSON.parse(ev.data);var rc=document.getElementById('kpi-runs');if(rc&&d.run_count!==undefined)rc.textContent=d.run_count;var rcc=document.getElementById('kpi-races');if(rcc&&d.race_count!==undefined)rcc.textContent=d.race_count;var bg=document.getElementById('kpi-burn');if(bg&&d.total_burn_usd)bg.textContent=d.total_burn_usd;var sb=document.getElementById('sse-badge');if(sb)sb.textContent='SSE connected';}catch(e){}});}catch(e){}}document.addEventListener('click',function(ev){var b=ev.target.closest('[data-action]');if(!b)return;var act=b.getAttribute('data-action');var rev=parseInt(b.getAttribute('data-rev')||'0',10);if(act==='approve'||act==='reject'){var rid=b.getAttribute('data-run-id');b.disabled=true;fetch('/api/runs/'+encodeURIComponent(rid)+'/approve',{method:'POST',headers:{'Content-Type':'application/json','X-Eusocia-CSRF':csrf},body:JSON.stringify({decision:act,expected_revision:rev})}).then(function(r){return r.json()}).then(function(){location.reload()}).catch(function(){b.disabled=false});}else if(act==='promote'){var raceId=b.getAttribute('data-race-id');b.disabled=true;fetch('/api/races/'+encodeURIComponent(raceId)+'/promote',{method:'POST',headers:{'Content-Type':'application/json','X-Eusocia-CSRF':csrf},body:JSON.stringify({expected_revision:rev})}).then(function(r){return r.json()}).then(function(){location.reload()}).catch(function(){b.disabled=false});}});})();</script></body></html>")
     return n
@@ -261,6 +295,7 @@ func RenderControlCenterPage(
     if route_path == "/cluster" { title = b"Kudanetes Cluster (k8d)" }
     else if route_path == "/runs" { title = b"Eusocia Durable Runs" }
     else if route_path == "/races" { title = b"Eusocia Speculative CoW Races" }
+    else if route_path == "/forks" { title = b"Eusocia Mid-Run Model Forks" }
 
     var n = write_shell_head(out, partial, route_path, title, b"")
     if route_path == "/cluster" {
@@ -275,7 +310,10 @@ func RenderControlCenterPage(
         n = text.Put(out, n, b"<p>Use <code>eusocia status --events &lt;run-id&gt;</code>, <code>eusocia replay &lt;run-id&gt;</code>, or WebMCP <code>get_run_events</code>. Live SSE streams at <a href='/events'>/events</a>.</p>")
     } else if route_path == "/races" {
         n = text.Put(out, n, b"<div class='eyebrow'>Zero-Checkout CoW Worktrees &middot; prbot / inu</div><h1 style='font-size:2.4rem'>Speculative CoW Races</h1>")
-        n = text.Put(out, n, b"<p>Launch autonomous races via <code>prbot race --agent inu --races-dir .eusocia/races ...</code> to inspect live branches, side-by-side diffs, micro-USD burn gauge, and one-click promotion here.</p>")
+        n = text.Put(out, n, b"<p>Launch autonomous races via <code>prbot race --agent inu --races-dir .eusocia/races ...</code> to inspect live branches, proof badges, side-by-side diffs, micro-USD burn gauge, and one-click promotion here.</p>")
+    } else if route_path == "/forks" {
+        n = text.Put(out, n, b"<div class='eyebrow'>Unified tape/v1 &middot; Mid-Run Multi-Model Forking</div><h1 style='font-size:2.4rem'>Mid-Run Model Forks</h1>")
+        n = text.Put(out, n, b"<p>Launch mid-run model forks via <code>eusocia replay &lt;tape.json&gt; --from-step &lt;N|id&gt; --fork-models &lt;spec1,spec2&gt; --races-dir .eusocia/races</code> to compare branches side by side.</p>")
     } else {
         n = write_overview_body(out, n, p, plan_hash, run_count, 0u64, 0i64, draining)
     }
@@ -309,6 +347,7 @@ func RenderControlCenterPageLive(
     if route_path == "/cluster" { title = b"Kudanetes Cluster (k8d)" }
     else if route_path == "/runs" { title = b"Eusocia Durable Runs" }
     else if route_path == "/races" { title = b"Eusocia Speculative CoW Races" }
+    else if route_path == "/forks" { title = b"Eusocia Mid-Run Model Forks" }
 
     let race_cnt = ListRaceIDs(races_dir, g_shimu_race_ids[0..32], g_shimu_race_lens[0..32])
     let listed_runs = ListRunIDs(runs_dir, g_shimu_run_ids[0..32], g_shimu_run_lens[0..32])
@@ -432,6 +471,7 @@ func RenderControlCenterPageLive(
                 if g_shimu_race_rec.Promoted {
                     n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-ok'>promoted</span>")
                 }
+                n = put_proof_badges(out, n, &g_shimu_race_rec.Proof)
                 n = text.Put(out, n, b"</div>")
 
                 n = text.Put(out, n, b"<div style='margin:.6rem 0'><strong>Micro-USD Burn Gauge:</strong> ")
@@ -453,13 +493,15 @@ func RenderControlCenterPageLive(
                 }
 
                 if g_shimu_race_rec.CandCount > 0 {
-                    n = text.Put(out, n, b"<table class='k8d-tbl'><thead><tr><th>Branch</th><th>Status</th><th>check</th><th>verify</th><th>test</th><th>Cost</th></tr></thead><tbody>")
+                    n = text.Put(out, n, b"<table class='k8d-tbl'><thead><tr><th>Branch</th><th>Status</th><th>Proof</th><th>check</th><th>verify</th><th>test</th><th>Cost</th></tr></thead><tbody>")
                     for bi in 0usize..g_shimu_race_rec.CandCount {
                         let c = g_shimu_race_rec.Cands[bi]
                         n = text.Put(out, n, b"<tr><td><code>")
                         n = web.Escaped(out, n, c.Name[0..c.NameLen])
                         n = text.Put(out, n, b"</code></td><td>")
                         n = put_status_pill(out, n, c.Status[0..c.StatusLen])
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_proof_badges(out, n, &c.Proof)
                         n = text.Put(out, n, b"</td><td>")
                         n = put_i64_html(out, n, c.CheckRC as i64)
                         n = text.Put(out, n, b"</td><td>")
@@ -494,6 +536,90 @@ func RenderControlCenterPageLive(
                     n = text.Put(out, n, b"<h3>Winning Diff</h3><pre class='k8d-pre'>")
                     n = web.Escaped(out, n, g_shimu_race_rec.Diff[0..g_shimu_race_rec.DiffLen])
                     n = text.Put(out, n, b"</pre>")
+                }
+                n = text.Put(out, n, b"</div>")
+            }
+        }
+    } else if route_path == "/forks" {
+        var fork_cnt = 0usize
+        for ci in 0usize..race_cnt {
+            let rcid = str.from_bytes(g_shimu_race_ids[ci][0..g_shimu_race_lens[ci]])
+            if LoadRace(races_dir, rcid, &mut g_shimu_race_rec) && bytes_eq(g_shimu_race_rec.Kind[0..g_shimu_race_rec.KindLen], b"fork") {
+                fork_cnt = fork_cnt + 1
+            }
+        }
+        n = text.Put(out, n, b"<div class='eyebrow'>Unified tape/v1 &middot; Mid-Run Multi-Model Forking</div><h1 style='font-size:2.4rem'>Mid-Run Model Forks</h1>")
+        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Recorded Forks</div><div class='k8d-kpi'>")
+        n = put_i64_html(out, n, fork_cnt as i64)
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Total Micro-USD Burn</div><div id='kpi-burn' class='k8d-kpi'>")
+        n = put_usd_html(out, n, total_burn)
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Forks API</div><p><a href='/api/forks'><code>GET /api/forks</code></a></p></div></div>")
+
+        if fork_cnt == 0 {
+            n = text.Put(out, n, b"<div class='k8d-card'><p>No mid-run model forks recorded yet. Run <code>eusocia replay &lt;tape.json&gt; --from-step 1 --fork-models &lt;spec1,spec2&gt; --races-dir .eusocia/races</code>.</p></div>")
+        } else {
+            for ci in 0usize..race_cnt {
+                let rcid = str.from_bytes(g_shimu_race_ids[ci][0..g_shimu_race_lens[ci]])
+                if !LoadRace(races_dir, rcid, &mut g_shimu_race_rec) { continue }
+                if !bytes_eq(g_shimu_race_rec.Kind[0..g_shimu_race_rec.KindLen], b"fork") { continue }
+                n = text.Put(out, n, b"<div class='k8d-card'><div><strong><code>")
+                n = web.Escaped(out, n, g_shimu_race_rec.RaceID[0..g_shimu_race_rec.RaceIDLen])
+                n = text.Put(out, n, b"</code></strong> ")
+                n = put_status_pill(out, n, g_shimu_race_rec.Status[0..g_shimu_race_rec.StatusLen])
+                if g_shimu_race_rec.ForkStepLen > 0 {
+                    n = text.Put(out, n, b" &middot; fork_step <code>")
+                    n = web.Escaped(out, n, g_shimu_race_rec.ForkStep[0..g_shimu_race_rec.ForkStepLen])
+                    n = text.Put(out, n, b"</code>")
+                }
+                if g_shimu_race_rec.ParentTapeSha256Len > 0 {
+                    var pshow = g_shimu_race_rec.ParentTapeSha256Len
+                    if pshow > 16 { pshow = 16 }
+                    n = text.Put(out, n, b" &middot; parent <code>")
+                    n = web.Escaped(out, n, g_shimu_race_rec.ParentTapeSha256[0..pshow])
+                    n = text.Put(out, n, b"</code>")
+                }
+                if g_shimu_race_rec.WinnerLen > 0 {
+                    n = text.Put(out, n, b" &middot; winner <strong>")
+                    n = web.Escaped(out, n, g_shimu_race_rec.Winner[0..g_shimu_race_rec.WinnerLen])
+                    n = text.Put(out, n, b"</strong>")
+                }
+                n = put_proof_badges(out, n, &g_shimu_race_rec.Proof)
+                n = text.Put(out, n, b"</div>")
+
+                if g_shimu_race_rec.CandCount > 0 {
+                    n = text.Put(out, n, b"<table class='k8d-tbl'><thead><tr><th>Branch / Model</th><th>Backend</th><th>Status</th><th>Proof</th><th>Cost</th></tr></thead><tbody>")
+                    for bi in 0usize..g_shimu_race_rec.CandCount {
+                        let c = g_shimu_race_rec.Cands[bi]
+                        n = text.Put(out, n, b"<tr><td><code>")
+                        n = web.Escaped(out, n, c.Name[0..c.NameLen])
+                        n = text.Put(out, n, b"</code></td><td><code>")
+                        if c.BackendLen > 0 { n = web.Escaped(out, n, c.Backend[0..c.BackendLen]) }
+                        else { n = text.Put(out, n, b"local") }
+                        n = text.Put(out, n, b"</code></td><td>")
+                        n = put_status_pill(out, n, c.Status[0..c.StatusLen])
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_proof_badges(out, n, &c.Proof)
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_usd_html(out, n, c.CostMicros)
+                        n = text.Put(out, n, b"</td></tr>")
+                    }
+                    n = text.Put(out, n, b"</tbody></table>")
+
+                    n = text.Put(out, n, b"<h3>Side-by-Side Model Fork Diffs</h3><div class='k8d-diff-grid'>")
+                    for bi in 0usize..g_shimu_race_rec.CandCount {
+                        let c = g_shimu_race_rec.Cands[bi]
+                        n = text.Put(out, n, b"<div class='k8d-card'><strong>")
+                        n = web.Escaped(out, n, c.Name[0..c.NameLen])
+                        n = text.Put(out, n, b"</strong> ")
+                        n = put_status_pill(out, n, c.Status[0..c.StatusLen])
+                        n = put_proof_badges(out, n, &c.Proof)
+                        n = text.Put(out, n, b"<pre class='k8d-pre'>")
+                        if c.DiffLen > 0 { n = web.Escaped(out, n, c.Diff[0..c.DiffLen]) }
+                        else if c.LogLen > 0 { n = web.Escaped(out, n, c.LogExcerpt[0..c.LogLen]) }
+                        else { n = text.Put(out, n, b"(no diff)") }
+                        n = text.Put(out, n, b"</pre></div>")
+                    }
+                    n = text.Put(out, n, b"</div>")
                 }
                 n = text.Put(out, n, b"</div>")
             }

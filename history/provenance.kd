@@ -91,10 +91,78 @@ func prov_copy_raw(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
     return pos + src.len
 }
 
-// WriteProvenanceJSON emits a deterministic eusocia.provenance/v1 receipt JSON document.
-// steps_json must be a valid JSON array literal (e.g. "[]" or "[{...}]").
-// If hmac_key.len > 0, includes "hmac_sha256" computed over the canonical payload bytes.
-func WriteProvenanceJSON(
+struct ProofSummary {
+    Present: bool,
+    VerifyOK: bool,
+    ProvedBlocks: i64,
+    CapDelta: [128]u8,
+    CapDeltaLen: usize,
+    CapDeltaOK: bool,
+    AllocsZero: bool,
+    AllocsChecked: bool,
+    DiffScopeOK: bool,
+    CostMicros: i64,
+    EgressTapeSha256: [64]u8,
+    EgressTapeSha256Len: usize,
+    AgentTapeSha256: [64]u8,
+    AgentTapeSha256Len: usize,
+}
+
+func EmptyProofSummary() -> ProofSummary {
+    return ProofSummary.{
+        Present: false,
+        VerifyOK: false,
+        ProvedBlocks: 0,
+        CapDeltaLen: 0,
+        CapDeltaOK: true,
+        AllocsZero: false,
+        AllocsChecked: false,
+        DiffScopeOK: true,
+        CostMicros: 0,
+        EgressTapeSha256Len: 0,
+        AgentTapeSha256Len: 0,
+    }
+}
+
+func WriteProofSummaryObj(ps: &ProofSummary, w: &mut json.JsonBuf, mut dst: []mut u8) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"verify_ok")
+    json.BoolVal(w, dst, ps.VerifyOK)
+    json.Key(w, dst, b"proved_blocks")
+    json.I64Val(w, dst, ps.ProvedBlocks)
+    json.Key(w, dst, b"cap_delta")
+    if ps.CapDeltaLen > 0 {
+        json.StrVal(w, dst, ps.CapDelta[0..ps.CapDeltaLen])
+    } else {
+        json.StrVal(w, dst, b"none")
+    }
+    json.Key(w, dst, b"cap_delta_ok")
+    json.BoolVal(w, dst, ps.CapDeltaOK)
+    json.Key(w, dst, b"allocs_zero")
+    json.BoolVal(w, dst, ps.AllocsZero)
+    json.Key(w, dst, b"allocs_checked")
+    json.BoolVal(w, dst, ps.AllocsChecked)
+    json.Key(w, dst, b"diff_scope_ok")
+    json.BoolVal(w, dst, ps.DiffScopeOK)
+    json.Key(w, dst, b"cost_micros")
+    json.I64Val(w, dst, ps.CostMicros)
+    json.Key(w, dst, b"egress_tape_sha256")
+    json.StrVal(w, dst, ps.EgressTapeSha256[0..ps.EgressTapeSha256Len])
+    json.Key(w, dst, b"agent_tape_sha256")
+    json.StrVal(w, dst, ps.AgentTapeSha256[0..ps.AgentTapeSha256Len])
+    json.ObjEnd(w, dst)
+}
+
+func WriteProofSummaryJSON(ps: &ProofSummary, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    WriteProofSummaryObj(ps, &mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// WriteProvenanceJSONWithProof emits a deterministic eusocia.provenance/v1 receipt JSON document
+// optionally embedding a verified `proof_summary` object inside the signed canonical payload.
+func WriteProvenanceJSONWithProof(
     run_id: []u8,
     workflow: []u8,
     plan_hash: []u8,
@@ -103,6 +171,7 @@ func WriteProvenanceJSON(
     adapter_lock_sha256: []u8,
     total_cost_micros: i64,
     steps_json: []u8,
+    proof: &ProofSummary,
     hmac_key: []u8,
     mut dst: []mut u8,
 ) -> usize {
@@ -124,10 +193,19 @@ func WriteProvenanceJSON(
     json.StrVal(&mut w, dst, adapter_lock_sha256)
     json.Key(&mut w, dst, b"total_cost_micros")
     json.I64Val(&mut w, dst, total_cost_micros)
+    if proof.Present {
+        var pbuf: [1024]u8
+        let pn = WriteProofSummaryJSON(proof, pbuf[0..1024])
+        if pn == 0 || w.pos + pn + 32 > dst.len { return 0 }
+        json.Key(&mut w, dst, b"proof_summary")
+        w.pos = prov_copy_raw(dst, w.pos, pbuf[0..pn])
+        w.need_comma = true
+    }
     json.Key(&mut w, dst, b"steps")
     if steps_json.len >= 2 && steps_json[0] == 91u8 {
         if w.pos + steps_json.len > dst.len { return 0 }
         w.pos = prov_copy_raw(dst, w.pos, steps_json)
+        w.need_comma = true
     } else {
         json.ArrBegin(&mut w, dst)
         json.ArrEnd(&mut w, dst)
@@ -165,6 +243,37 @@ func WriteProvenanceJSON(
     dst[pos] = 125u8
     pos = pos + 1
     return pos
+}
+
+// WriteProvenanceJSON emits a deterministic eusocia.provenance/v1 receipt JSON document.
+// steps_json must be a valid JSON array literal (e.g. "[]" or "[{...}]").
+// If hmac_key.len > 0, includes "hmac_sha256" computed over the canonical payload bytes.
+func WriteProvenanceJSON(
+    run_id: []u8,
+    workflow: []u8,
+    plan_hash: []u8,
+    status: []u8,
+    env_fingerprint: []u8,
+    adapter_lock_sha256: []u8,
+    total_cost_micros: i64,
+    steps_json: []u8,
+    hmac_key: []u8,
+    mut dst: []mut u8,
+) -> usize {
+    let empty_p = EmptyProofSummary()
+    return WriteProvenanceJSONWithProof(
+        run_id,
+        workflow,
+        plan_hash,
+        status,
+        env_fingerprint,
+        adapter_lock_sha256,
+        total_cost_micros,
+        steps_json,
+        &empty_p,
+        hmac_key,
+        dst,
+    )
 }
 
 func build_steps_json(st: &journal.RunState, mut dst: []mut u8) -> usize {

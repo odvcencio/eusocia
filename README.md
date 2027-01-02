@@ -8,7 +8,7 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 
 ## Run your first recipe
 
-Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.25.0** (`deltadb@v0.9.0`, `kudanetes@v0.25.1`, `shimu@v0.11.0`), build from source with zero Go and zero CGO:
+Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.26.0** (`deltadb@v0.9.0`, `kudanetes@v0.26.0`, `shimu@v0.11.0`), build from source with zero Go and zero CGO:
 
 ```sh
 kuda run build.kd -- build
@@ -28,16 +28,20 @@ dist/eusocia history search "refund rounding" --limit 10
 dist/eusocia history recall "PASS add"
 dist/eusocia history compact --keep 10
 
-# Zero-checkout CoW `cells ws` worktrees, deterministic replay & autonomous `inu`-powered `prbot race`
+# Zero-checkout CoW `cells ws` worktrees, deterministic replay, multi-model forking & proof-carrying `prbot race`
+dist/eusocia mod lock pipeline.eus && dist/eusocia mod verify pipeline.eus
+dist/eusocia check --locked pipeline.eus
+dist/eusocia lsp                                # embedded pure-Kuda JSON-RPC 2.0 LSP over stdio
+dist/eusocia memory index race.prov.json && dist/eusocia memory recall "bounds overflow" --json
 dist/eusocia ws exec --tier=1 --kuda --base . --record-tape run.eus.tape pipeline.eus
 dist/eusocia replay run.eus.tape --tier=1 --json
-dist/eusocia replay <run-id> --from-step verify --override-cmd "kuda test ." --json
+dist/eusocia replay <run-id|inu.tape.json> --from-step 1 --fork-models "cursor:gpt-5,openrouter:claude-opus-4" --races-dir .eusocia/races --json
 dist/eusocia diff-runs <runA> <runB> --json
 dist/eusocia run --ws-ephemeral --tier=1 --kuda pipeline.eus
-dist/prbot race --agent inu --agent-harness /abs/harness --base . --candidate fix1="fix bug A" --candidate fix2="fix bug B" --pkg ./cmd/app --verify proof.kd --budget '$0.05' --races-dir .eusocia/races --provenance race.prov.json
-dist/eusocia ui --port 7891 --dir . --races-dir .eusocia/races --token SECRET pipeline.eus
+dist/prbot race --agent inu --agent-harness /abs/harness --base . --candidate fix1="fix bug A" --candidate fix2="fix bug B" --pkg ./cmd/app --diff-scope "src/*.kd" --max-cap-delta none --require-verify --require-zero-alloc --derive-sandbox --escalate-backend openrouter:claude-opus-4 --memory-db .eusocia/memory.tbs1 --budget '$0.05' --races-dir .eusocia/races --provenance race.prov.json
+dist/eusocia ui --port 7891 --dir . --races-dir .eusocia/races --token SECRET pipeline.eus  # /, /cluster, /runs, /races, /forks
 
-# Standalone Kudanetes (k8d) lives in github.com/odvcencio/kudanetes@v0.25.1
+# Standalone Kudanetes (k8d) lives in github.com/odvcencio/kudanetes@v0.26.0
 # Lockfile kuda.lock is committed and verified with `kuda lock --verify`.
 dist/eusocia import k8s deploy.yaml             # pure zero-capability K8s YAML translation
 dist/eusocia import k8s deploy.yaml --apply --skip-secrets
