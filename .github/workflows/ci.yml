@@ -30,11 +30,11 @@ jobs:
           install -m 0755 "$KUDA_BIN" "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build and install Cells v0.10.1 dataplane
+      - name: Build and install Cells v0.11.0 dataplane
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          git clone --depth 1 --branch v0.10.1 https://github.com/odvcencio/cells.git /tmp/cells-src
+          git clone --depth 1 --branch v0.11.0 https://github.com/odvcencio/cells.git /tmp/cells-src
           (cd /tmp/cells-src && KUDA_BIN="$HOME/.local/bin/kuda" "$HOME/.local/bin/kuda" run build.kd -- build)
           for bin in cells cells-shim cells-zygote cells-guest-init cells-cellmount cells-vm-zygote; do
             install -m 0755 "/tmp/cells-src/dist/$bin" "$HOME/.local/bin/$bin"
