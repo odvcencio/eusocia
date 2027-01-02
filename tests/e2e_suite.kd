@@ -2915,18 +2915,20 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             return fail("history search SECRET_MARK leaked plaintext secret!", g_out[0..out_n])
         }
 
-        // MEDIUM #3: Mixed-tier workflow (isolation="vm" -> isolation="cells") succeeds via automatic ws sync.
-        var mix_eus_b: [560]u8
-        let mix_eus = join_p(v12_dir, b"mixed_tier.eus", mix_eus_b[0..560])
-        let _ = fs.write_file(mix_eus, b"pipeline \"mixed_tier\" {\n  cell \"vm_write\" {\n    isolation = \"vm\"\n    argv = [\"/bin/sh\", \"-c\", \"echo FROM_VM_STEP > vm_note.txt\"]\n  }\n  cell \"cells_read\" {\n    after vm_write\n    isolation = \"cells\"\n    argv = [\"/bin/sh\", \"-c\", \"cat vm_note.txt\"]\n  }\n}\n")
-        var mix_ex: [12]str
-        mix_ex[0] = "ws"; mix_ex[1] = "exec"; mix_ex[2] = "--tier=1"
-        mix_ex[3] = "--base"; mix_ex[4] = ws_base; mix_ex[5] = "--state-dir"; mix_ex[6] = ws_state
-        mix_ex[7] = "--dir"; mix_ex[8] = ws_dir; mix_ex[9] = "--format"; mix_ex[10] = "json"
-        mix_ex[11] = mix_eus
-        if !must_ok("ws exec mixed-tier vm -> cells", b, mix_ex[0..12], &mut out_n) { return 1 }
-        if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") || !b_has(g_out[0..out_n], b"FROM_VM_STEP") {
-            return fail("mixed-tier vm -> cells failed to propagate vm_note.txt", g_out[0..out_n])
+        // MEDIUM #3: Mixed-tier workflow (isolation="vm" -> isolation="cells") succeeds via automatic ws sync (runs on KVM hosts).
+        if cluster.Tier2KvmReady() {
+            var mix_eus_b: [560]u8
+            let mix_eus = join_p(v12_dir, b"mixed_tier.eus", mix_eus_b[0..560])
+            let _ = fs.write_file(mix_eus, b"pipeline \"mixed_tier\" {\n  cell \"vm_write\" {\n    isolation = \"vm\"\n    argv = [\"/bin/sh\", \"-c\", \"echo FROM_VM_STEP > vm_note.txt\"]\n  }\n  cell \"cells_read\" {\n    after vm_write\n    isolation = \"cells\"\n    argv = [\"/bin/sh\", \"-c\", \"cat vm_note.txt\"]\n  }\n}\n")
+            var mix_ex: [12]str
+            mix_ex[0] = "ws"; mix_ex[1] = "exec"; mix_ex[2] = "--tier=1"
+            mix_ex[3] = "--base"; mix_ex[4] = ws_base; mix_ex[5] = "--state-dir"; mix_ex[6] = ws_state
+            mix_ex[7] = "--dir"; mix_ex[8] = ws_dir; mix_ex[9] = "--format"; mix_ex[10] = "json"
+            mix_ex[11] = mix_eus
+            if !must_ok("ws exec mixed-tier vm -> cells", b, mix_ex[0..12], &mut out_n) { return 1 }
+            if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") || !b_has(g_out[0..out_n], b"FROM_VM_STEP") {
+                return fail("mixed-tier vm -> cells failed to propagate vm_note.txt", g_out[0..out_n])
+            }
         }
 
         // LOW #1 & #2: long candidate name (48 chars) succeeds; unwritable `--provenance` path fails closed.

@@ -95,7 +95,7 @@ version = "0.12.0"
 source = "root"
 commit = ""
 manifest_sha256 = "be1aacef762e2808c5792e0aebadc312a03c850db59ca74e01e201924b7d4b16"
-tree_sha256 = "8a46e0fc445b567a44a88dd60093e5bffa798701fa64fc005b654f65558a0e70"
+tree_sha256 = "2e9c3134fc2cea4dc7a08cb928b686574b4d316b8be6950a73a768e4d81d9a44"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
@@ -141,7 +141,7 @@ unsafe_rows = []
 "syntax/heredoc.kd" = "4fb938819d18acc4e832de50d1681a65bb688cca4dca5d0becbc307e4b82196a"
 "syntax/sexpr.kd" = "bf224313027d7bad694d290aef80fa5c69017abdd0f076880d7a53eebe6edb74"
 "target/emit.kd" = "4b803d8ff684cfec609bad085085e3279f5b372c03cb49759c3f045ff8c857ec"
-"tests/e2e_suite.kd" = "46a6e5d7911517ce92c897601debddd3324fa8e808355b2b6a75608d1159d2b6"
+"tests/e2e_suite.kd" = "697c3afb84f050dd63fed23349a3681d75140fd3944c53e20a19a2f0458650c6"
 "tests/kuda_unit_suite.kd" = "dc3f0e2ce38022c9f91a7828e709522e55cbc2d703b2acd82c344d7733a3f0b2"
 "ui/server.kd" = "14d2d5683fe56e23f58e5ea7e8b198d055398f4a999a3d732eacd469802f84d4"
 "ui/shimu_view.kd" = "d6424f6cea1cee1ec06e47a94d7c3f25dd5bdb28e5db4924cd202b6c52771a25"
@@ -155,7 +155,7 @@ version = "v0.24.0"
 source = "cache"
 commit = ""
 manifest_sha256 = "1b50884a33176cb3a01b115ed56525d70b551c5cf1c1d5f6fc9ee3840e7a5014"
-tree_sha256 = "4f7f8bf7b8e33021e47e20b46a070ddd0eb8c251171be1f7de313ed0d62a3b94"
+tree_sha256 = "9118c0c4d8b67b15fffc56156f20f5a71e274829812ad7ebeaf55b5795bece1a"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
