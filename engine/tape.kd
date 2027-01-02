@@ -1,0 +1,1020 @@
+// Deterministic signed execution tapes (eusocia.tape/v1), content-addressed
+// workspace TreeDigest computation, tamper-proof verification, and run diffing.
+// All step commands, argv entries, and outputs are scrubbed of secret() values
+// before persistence so plaintext credentials never enter .eus.tape artifacts.
+pkg engine
+
+import (
+    eusocia.history
+    eusocia.ir
+    eusocia.journal
+    std.crypto
+    std.fs as stdfs
+    std.hex
+    std.json
+    std.text
+)
+
+const (
+    TAPE_SCHEMA: str = "eusocia.tape/v1"
+    MAX_TAPE_STEPS: usize = 64
+    MAX_TAPE_ARGV: usize = 16
+    MAX_TREE_ENTRIES: usize = 512
+)
+
+struct TapeStepRec {
+    ID: [128]u8,
+    IDLen: usize,
+    Kind: [64]u8,
+    KindLen: usize,
+    Argv: [16][256]u8,
+    ArgvLens: [16]usize,
+    ArgvCount: usize,
+    Command: [1024]u8,
+    CommandLen: usize,
+    ExitCode: i32,
+    Status: [32]u8,
+    StatusLen: usize,
+    CostMicros: i64,
+    Stdout: [4096]u8,
+    StdoutLen: usize,
+    StdoutSha256: [64]u8,
+    Stderr: [1024]u8,
+    StderrLen: usize,
+    StderrSha256: [64]u8,
+}
+
+struct ParsedTape {
+    RunID: [64]u8,
+    RunIDLen: usize,
+    Pipeline: [128]u8,
+    PipelineLen: usize,
+    SourcePath: [256]u8,
+    SourcePathLen: usize,
+    PlanHash: [64]u8,
+    PlanHashLen: usize,
+    Target: [32]u8,
+    TargetLen: usize,
+    Status: [32]u8,
+    StatusLen: usize,
+    WorkDir: [512]u8,
+    WorkDirLen: usize,
+    TreeDigest: [64]u8,
+    TreeDigestLen: usize,
+    PostTreeDigest: [64]u8,
+    PostTreeDigestLen: usize,
+    EgressTapeRef: [256]u8,
+    EgressTapeRefLen: usize,
+    EgressTapeSha256: [64]u8,
+    EgressTapeSha256Len: usize,
+    FactotumDigest: [64]u8,
+    FactotumDigestLen: usize,
+    ForkedFrom: [64]u8,
+    ForkedFromLen: usize,
+    ForkStep: [128]u8,
+    ForkStepLen: usize,
+    TotalCostMicros: i64,
+    Steps: [64]TapeStepRec,
+    StepCount: usize,
+}
+
+struct TreeEntry {
+    Rel: [256]u8,
+    RelLen: usize,
+    Kind: u8, // 70='F', 76='L'
+    Size: u64,
+    Digest: [64]u8,
+    DigestLen: usize,
+}
+
+var g_tape_active: ParsedTape
+var g_tape_initialized: bool = false
+var g_tape_tree_entries: [512]TreeEntry
+var g_tape_tree_cnt: usize = 0
+var g_tape_dir_q: [128][256]u8
+var g_tape_dir_qlens: [128]usize
+var g_tape_dir_qdepth: [128]u32
+var g_tape_list_buf: [65536]u8
+var g_tape_canon: [262144]u8
+var g_tape_io_buf: [262144]u8
+var g_tape_scrub_tmp: [2048]u8
+var g_tape_so_scrub: [65536]u8
+var g_tape_fact_names: [32][64]u8
+var g_tape_fact_lens: [32]usize
+
+func tape_bytes_cmp(a: []u8, b: []u8) -> i32 {
+    var m = a.len
+    if b.len < m { m = b.len }
+    for i in 0usize..m {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+func tape_skip_dir(name: str) -> bool {
+    return name == "." || name == ".." || name == ".git" || name == ".eusocia" ||
+        name == ".k8d" || name == ".kuda" || name == ".cache" || name == "dist" || name == ".buckley"
+}
+
+// ComputeTreeDigest computes a deterministic content-addressed SHA-256 hex digest
+// of dir's file tree (sorted by relative path; symlinks recorded by link target
+// without escaping dir; runtime/VCS dirs skipped).
+func ComputeTreeDigest(dir: str, mut hex_out: []mut u8) -> usize uses /fs:ro {
+    if dir.len == 0 || hex_out.len < 64 || !fs.exists(dir) { return 0 }
+    g_tape_tree_cnt = 0
+    var qh = 0usize
+    var qt = 1usize
+    g_tape_dir_qlens[0] = 0
+    g_tape_dir_qdepth[0] = 0
+
+    while qh < qt {
+        let rlen = g_tape_dir_qlens[qh]
+        let depth = g_tape_dir_qdepth[qh]
+        var rel_dir_b: [256]u8
+        let _ = copy_b(rel_dir_b[0..256], g_tape_dir_q[qh][0..rlen])
+        qh = qh + 1
+
+        var full_dir_b: [640]u8
+        var fdp = copy_b(full_dir_b[0..640], dir.as_bytes())
+        if rlen > 0 {
+            if fdp > 0 && full_dir_b[fdp - 1] != 47u8 && fdp < 640 { full_dir_b[fdp] = 47u8; fdp = fdp + 1 }
+            fdp = fdp + copy_b(full_dir_b[fdp..640], rel_dir_b[0..rlen])
+        }
+        let full_dir = str.from_bytes(full_dir_b[0..fdp])
+        let n = fs.list(full_dir, g_tape_list_buf[0..65536]) ?? 0usize
+        var off = 0usize
+        while off + 19 <= n {
+            let reclen = (g_tape_list_buf[off + 16] as usize) | ((g_tape_list_buf[off + 17] as usize) << 8)
+            if reclen < 19 || off + reclen > n { break }
+            let d_type = g_tape_list_buf[off + 18]
+            var end = off + 19
+            while end < off + reclen && g_tape_list_buf[end] != 0u8 { end = end + 1 }
+            let nm = str.from_bytes(g_tape_list_buf[off + 19..end])
+            off = off + reclen
+            if nm.len == 0 || nm == "." || nm == ".." { continue }
+            if d_type == 4u8 && tape_skip_dir(nm) { continue }
+
+            var child_rel: [256]u8
+            var crp = 0usize
+            if rlen > 0 {
+                crp = copy_b(child_rel[0..256], rel_dir_b[0..rlen])
+                if crp < 256 { child_rel[crp] = 47u8; crp = crp + 1 }
+            }
+            crp = crp + copy_b(child_rel[crp..256], nm.as_bytes())
+
+            var child_full_b: [640]u8
+            var cfp = copy_b(child_full_b[0..640], dir.as_bytes())
+            if cfp > 0 && child_full_b[cfp - 1] != 47u8 && cfp < 640 { child_full_b[cfp] = 47u8; cfp = cfp + 1 }
+            cfp = cfp + copy_b(child_full_b[cfp..640], child_rel[0..crp])
+            let child_full = str.from_bytes(child_full_b[0..cfp])
+
+            // Detect symlink safely via d_type == DT_LNK (10) or fs.readlink fallback.
+            var rl_buf: [256]u8
+            let rl_res = fs.readlink(child_full, rl_buf[0..256])
+            let is_link = d_type == 10u8 || rl_res.err == 0
+            if is_link {
+                if g_tape_tree_cnt < MAX_TREE_ENTRIES {
+                    let idx = g_tape_tree_cnt
+                    g_tape_tree_entries[idx].RelLen = copy_b(g_tape_tree_entries[idx].Rel[0..256], child_rel[0..crp])
+                    g_tape_tree_entries[idx].Kind = 76u8
+                    g_tape_tree_entries[idx].Size = 0
+                    var lt_n = 0usize
+                    if rl_res.err == 0 { lt_n = rl_res.val }
+                    g_tape_tree_entries[idx].DigestLen = history.Sha256Hex(rl_buf[0..lt_n], g_tape_tree_entries[idx].Digest[0..64])
+                    g_tape_tree_cnt = idx + 1
+                }
+                continue
+            }
+
+            var is_dir = d_type == 4u8
+            if d_type == 0u8 {
+                let m = fs.mode(child_full) ?? 0usize
+                if (m & 0o170000usize) == 0o040000usize { is_dir = true }
+            }
+            if is_dir {
+                if tape_skip_dir(nm) { continue }
+                if depth < 8u32 && qt < 128 {
+                    g_tape_dir_qlens[qt] = copy_b(g_tape_dir_q[qt][0..256], child_rel[0..crp])
+                    g_tape_dir_qdepth[qt] = depth + 1u32
+                    qt = qt + 1
+                }
+                continue
+            }
+
+            if g_tape_tree_cnt < MAX_TREE_ENTRIES {
+                let idx = g_tape_tree_cnt
+                g_tape_tree_entries[idx].RelLen = copy_b(g_tape_tree_entries[idx].Rel[0..256], child_rel[0..crp])
+                g_tape_tree_entries[idx].Kind = 70u8
+                let fd = fs.open_ro(child_full) ?? -1i32
+                var fsz = 0u64
+                if fd >= 0 {
+                    fsz = fs.fsize(fd) ?? 0u64
+                    fs.close(fd)
+                }
+                g_tape_tree_entries[idx].Size = fsz
+                g_tape_tree_entries[idx].DigestLen = history.FileSha256Hex(child_full, g_tape_tree_entries[idx].Digest[0..64])
+                g_tape_tree_cnt = idx + 1
+            }
+        }
+    }
+
+    // Insertion-sort entries lexicographically by relative path for determinism.
+    var si = 1usize
+    while si < g_tape_tree_cnt {
+        let cur = g_tape_tree_entries[si]
+        var sj = si
+        while sj > 0 && tape_bytes_cmp(g_tape_tree_entries[sj - 1].Rel[0..g_tape_tree_entries[sj - 1].RelLen], cur.Rel[0..cur.RelLen]) > 0 {
+            g_tape_tree_entries[sj] = g_tape_tree_entries[sj - 1]
+            sj = sj - 1
+        }
+        g_tape_tree_entries[sj] = cur
+        si = si + 1
+    }
+
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"eusocia.tree/v1\n")
+    var nb: [32]u8
+    var kb: [1]u8
+    for i in 0usize..g_tape_tree_cnt {
+        let e = g_tape_tree_entries[i]
+        kb[0] = e.Kind
+        crypto.Sha256Update(&mut st, kb[0..1])
+        crypto.Sha256Update(&mut st, b"\t")
+        crypto.Sha256Update(&mut st, e.Rel[0..e.RelLen])
+        crypto.Sha256Update(&mut st, b"\t")
+        let sz_s = text.FormatU64(e.Size, nb[0..32]) ?? b"0"
+        crypto.Sha256Update(&mut st, sz_s)
+        crypto.Sha256Update(&mut st, b"\t")
+        crypto.Sha256Update(&mut st, e.Digest[0..e.DigestLen])
+        crypto.Sha256Update(&mut st, b"\n")
+    }
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    return hex.Encode(dig.bytes[0..32], hex_out) ?? 0usize
+}
+
+// ComputeFactotumDigest hashes ONLY the sorted secret *names* referenced by the
+// compiled program (never secret values) so tapes bind policy without leaking keys.
+func ComputeFactotumDigest(p: &ir.Program, mut hex_out: []mut u8) -> usize {
+    if hex_out.len < 64 { return 0 }
+    var cnt = 0usize
+    for i in 0usize..g_all_secret_cnt {
+        if cnt < 32 {
+            g_tape_fact_lens[cnt] = copy_b(g_tape_fact_names[cnt][0..64], g_all_secrets[i][0..g_all_secret_lens[i]])
+            cnt = cnt + 1
+        }
+    }
+    let _ = p
+    var si = 1usize
+    while si < cnt {
+        var cur: [64]u8
+        let clen = copy_b(cur[0..64], g_tape_fact_names[si][0..g_tape_fact_lens[si]])
+        var sj = si
+        while sj > 0 && tape_bytes_cmp(g_tape_fact_names[sj - 1][0..g_tape_fact_lens[sj - 1]], cur[0..clen]) > 0 {
+            var prev: [64]u8
+            let plen = copy_b(prev[0..64], g_tape_fact_names[sj - 1][0..g_tape_fact_lens[sj - 1]])
+            g_tape_fact_lens[sj] = copy_b(g_tape_fact_names[sj][0..64], prev[0..plen])
+            sj = sj - 1
+        }
+        g_tape_fact_lens[sj] = copy_b(g_tape_fact_names[sj][0..64], cur[0..clen])
+        si = si + 1
+    }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"eusocia.factotum/v1\n")
+    if cnt == 0 {
+        crypto.Sha256Update(&mut st, b"none\n")
+    } else {
+        for i in 0usize..cnt {
+            crypto.Sha256Update(&mut st, g_tape_fact_names[i][0..g_tape_fact_lens[i]])
+            crypto.Sha256Update(&mut st, b"\n")
+        }
+    }
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    return hex.Encode(dig.bytes[0..32], hex_out) ?? 0usize
+}
+
+func TapeReset() {
+    g_tape_active.RunIDLen = 0
+    g_tape_active.PipelineLen = 0
+    g_tape_active.SourcePathLen = 0
+    g_tape_active.PlanHashLen = 0
+    g_tape_active.TargetLen = 0
+    g_tape_active.StatusLen = 0
+    g_tape_active.WorkDirLen = 0
+    g_tape_active.TreeDigestLen = 0
+    g_tape_active.PostTreeDigestLen = 0
+    g_tape_active.EgressTapeRefLen = 0
+    g_tape_active.EgressTapeSha256Len = 0
+    g_tape_active.FactotumDigestLen = 0
+    g_tape_active.ForkedFromLen = 0
+    g_tape_active.ForkStepLen = 0
+    g_tape_active.TotalCostMicros = 0
+    g_tape_active.StepCount = 0
+    g_tape_initialized = false
+}
+
+func TapeBegin(work_dir: str, target_id: []u8, egress_tape_ref: str, p: &ir.Program) uses /fs:ro {
+    TapeReset()
+    g_tape_initialized = true
+    g_tape_active.WorkDirLen = copy_b(g_tape_active.WorkDir[0..512], work_dir.as_bytes())
+    g_tape_active.TargetLen = copy_b(g_tape_active.Target[0..32], target_id)
+    g_tape_active.TreeDigestLen = ComputeTreeDigest(work_dir, g_tape_active.TreeDigest[0..64])
+    g_tape_active.FactotumDigestLen = ComputeFactotumDigest(p, g_tape_active.FactotumDigest[0..64])
+    if egress_tape_ref.len > 0 {
+        g_tape_active.EgressTapeRefLen = copy_b(g_tape_active.EgressTapeRef[0..256], egress_tape_ref.as_bytes())
+        if fs.exists(egress_tape_ref) {
+            g_tape_active.EgressTapeSha256Len = history.FileSha256Hex(egress_tape_ref, g_tape_active.EgressTapeSha256[0..64])
+        }
+    }
+}
+
+func TapeSetForkMeta(forked_from: []u8, fork_step: []u8) {
+    g_tape_active.ForkedFromLen = copy_b(g_tape_active.ForkedFrom[0..64], forked_from)
+    g_tape_active.ForkStepLen = copy_b(g_tape_active.ForkStep[0..128], fork_step)
+}
+
+func tape_scrub_into(src: []u8, mut dst: []mut u8) -> usize uses /env:ro {
+    var tmp_n = copy_b(g_tape_scrub_tmp[0..g_tape_scrub_tmp.len], src)
+    tmp_n = scrub_program_secrets(g_tape_scrub_tmp[0..g_tape_scrub_tmp.len], tmp_n)
+    return copy_b(dst, g_tape_scrub_tmp[0..tmp_n])
+}
+
+// TapeRecordStep appends a step execution record with all argv/command/stdout/stderr
+// scrubbed of secret() values prior to persistence.
+func TapeRecordStep(
+    step_id: []u8,
+    kind: []u8,
+    argv_bin: str,
+    argv_tail: []str,
+    cmd_str: str,
+    exit_code: i32,
+    status: []u8,
+    cost_micros: i64,
+    stdout_b: []u8,
+    stderr_b: []u8,
+) uses /env:ro {
+    if !g_tape_initialized || g_tape_active.StepCount >= MAX_TAPE_STEPS { return }
+    let idx = g_tape_active.StepCount
+    g_tape_active.Steps[idx].IDLen = copy_b(g_tape_active.Steps[idx].ID[0..128], step_id)
+    g_tape_active.Steps[idx].KindLen = copy_b(g_tape_active.Steps[idx].Kind[0..64], kind)
+    g_tape_active.Steps[idx].ArgvCount = 0
+    if argv_bin.len > 0 {
+        g_tape_active.Steps[idx].ArgvLens[0] = tape_scrub_into(argv_bin.as_bytes(), g_tape_active.Steps[idx].Argv[0][0..256])
+        var ac = 1usize
+        for i in 0usize..argv_tail.len {
+            if ac < MAX_TAPE_ARGV {
+                g_tape_active.Steps[idx].ArgvLens[ac] = tape_scrub_into(argv_tail[i].as_bytes(), g_tape_active.Steps[idx].Argv[ac][0..256])
+                ac = ac + 1
+            }
+        }
+        g_tape_active.Steps[idx].ArgvCount = ac
+    }
+    if cmd_str.len > 0 {
+        g_tape_active.Steps[idx].CommandLen = tape_scrub_into(cmd_str.as_bytes(), g_tape_active.Steps[idx].Command[0..1024])
+    } else {
+        g_tape_active.Steps[idx].CommandLen = 0
+    }
+    g_tape_active.Steps[idx].ExitCode = exit_code
+    g_tape_active.Steps[idx].StatusLen = copy_b(g_tape_active.Steps[idx].Status[0..32], status)
+    g_tape_active.Steps[idx].CostMicros = cost_micros
+    // Scrub FULL stdout (up to 64 KiB, matching g_cmd_out & replay's g_rep_cmd_out)
+    // before computing StdoutSha256, while capping the stored Stdout preview at 4096 bytes.
+    var so_n = copy_b(g_tape_so_scrub[0..65536], stdout_b)
+    so_n = scrub_program_secrets(g_tape_so_scrub[0..65536], so_n)
+    g_tape_active.Steps[idx].StdoutLen = copy_b(g_tape_active.Steps[idx].Stdout[0..4096], g_tape_so_scrub[0..so_n])
+    let _ = history.Sha256Hex(g_tape_so_scrub[0..so_n], g_tape_active.Steps[idx].StdoutSha256[0..64])
+
+    var se_tmp: [1024]u8
+    var se_n = copy_b(se_tmp[0..1024], stderr_b)
+    se_n = scrub_program_secrets(se_tmp[0..1024], se_n)
+    g_tape_active.Steps[idx].StderrLen = copy_b(g_tape_active.Steps[idx].Stderr[0..1024], se_tmp[0..se_n])
+    let _ = history.Sha256Hex(se_tmp[0..se_n], g_tape_active.Steps[idx].StderrSha256[0..64])
+
+    g_tape_active.StepCount = idx + 1
+}
+
+// TapeRecordStepWithStdoutHash records a step whose full stdout (up to 64 KiB) was
+// already hashed incrementally (e.g. parallel literal waves).
+func TapeRecordStepWithStdoutHash(
+    step_id: []u8,
+    kind: []u8,
+    argv_bin: str,
+    argv_tail: []str,
+    cmd_str: str,
+    exit_code: i32,
+    status: []u8,
+    cost_micros: i64,
+    stdout_preview: []u8,
+    stdout_sha256_hex: []u8,
+    stderr_b: []u8,
+) uses /env:ro {
+    TapeRecordStep(step_id, kind, argv_bin, argv_tail, cmd_str, exit_code, status, cost_micros, stdout_preview, stderr_b)
+    if g_tape_initialized && g_tape_active.StepCount > 0 && stdout_sha256_hex.len == 64 {
+        let idx = g_tape_active.StepCount - 1
+        let _ = copy_b(g_tape_active.Steps[idx].StdoutSha256[0..64], stdout_sha256_hex)
+    }
+}
+
+// WriteTapeJSON serializes a ParsedTape into canonical eusocia.tape/v1 JSON with
+// trailing content-addressed payload_sha256 and optional RFC 2104 hmac_sha256.
+func WriteTapeJSON(t: &ParsedTape, hmac_key: []u8, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"schema")
+    json.StrVal(&mut w, dst, TAPE_SCHEMA.as_bytes())
+    json.Key(&mut w, dst, b"run_id")
+    json.StrVal(&mut w, dst, t.RunID[0..t.RunIDLen])
+    json.Key(&mut w, dst, b"pipeline")
+    json.StrVal(&mut w, dst, t.Pipeline[0..t.PipelineLen])
+    json.Key(&mut w, dst, b"source_path")
+    json.StrVal(&mut w, dst, t.SourcePath[0..t.SourcePathLen])
+    json.Key(&mut w, dst, b"plan_hash")
+    json.StrVal(&mut w, dst, t.PlanHash[0..t.PlanHashLen])
+    json.Key(&mut w, dst, b"target")
+    json.StrVal(&mut w, dst, t.Target[0..t.TargetLen])
+    json.Key(&mut w, dst, b"status")
+    json.StrVal(&mut w, dst, t.Status[0..t.StatusLen])
+    json.Key(&mut w, dst, b"work_dir")
+    json.StrVal(&mut w, dst, t.WorkDir[0..t.WorkDirLen])
+    json.Key(&mut w, dst, b"tree_digest")
+    json.StrVal(&mut w, dst, t.TreeDigest[0..t.TreeDigestLen])
+    json.Key(&mut w, dst, b"post_tree_digest")
+    json.StrVal(&mut w, dst, t.PostTreeDigest[0..t.PostTreeDigestLen])
+    json.Key(&mut w, dst, b"egress_tape_ref")
+    json.StrVal(&mut w, dst, t.EgressTapeRef[0..t.EgressTapeRefLen])
+    json.Key(&mut w, dst, b"egress_tape_sha256")
+    json.StrVal(&mut w, dst, t.EgressTapeSha256[0..t.EgressTapeSha256Len])
+    json.Key(&mut w, dst, b"factotum_digest")
+    json.StrVal(&mut w, dst, t.FactotumDigest[0..t.FactotumDigestLen])
+    if t.ForkedFromLen > 0 {
+        json.Key(&mut w, dst, b"forked_from")
+        json.StrVal(&mut w, dst, t.ForkedFrom[0..t.ForkedFromLen])
+        json.Key(&mut w, dst, b"fork_step")
+        json.StrVal(&mut w, dst, t.ForkStep[0..t.ForkStepLen])
+    }
+    json.Key(&mut w, dst, b"total_cost_micros")
+    json.I64Val(&mut w, dst, t.TotalCostMicros)
+    json.Key(&mut w, dst, b"steps")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..t.StepCount {
+        let s = t.Steps[i]
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"id")
+        json.StrVal(&mut w, dst, s.ID[0..s.IDLen])
+        json.Key(&mut w, dst, b"kind")
+        json.StrVal(&mut w, dst, s.Kind[0..s.KindLen])
+        json.Key(&mut w, dst, b"argv")
+        json.ArrBegin(&mut w, dst)
+        for j in 0usize..s.ArgvCount {
+            json.StrVal(&mut w, dst, s.Argv[j][0..s.ArgvLens[j]])
+        }
+        json.ArrEnd(&mut w, dst)
+        json.Key(&mut w, dst, b"command")
+        json.StrVal(&mut w, dst, s.Command[0..s.CommandLen])
+        json.Key(&mut w, dst, b"exit_code")
+        json.I64Val(&mut w, dst, s.ExitCode as i64)
+        json.Key(&mut w, dst, b"status")
+        json.StrVal(&mut w, dst, s.Status[0..s.StatusLen])
+        json.Key(&mut w, dst, b"cost_micros")
+        json.I64Val(&mut w, dst, s.CostMicros)
+        json.Key(&mut w, dst, b"stdout")
+        json.StrVal(&mut w, dst, s.Stdout[0..s.StdoutLen])
+        json.Key(&mut w, dst, b"stdout_sha256")
+        json.StrVal(&mut w, dst, s.StdoutSha256[0..64])
+        json.Key(&mut w, dst, b"stderr")
+        json.StrVal(&mut w, dst, s.Stderr[0..s.StderrLen])
+        json.Key(&mut w, dst, b"stderr_sha256")
+        json.StrVal(&mut w, dst, s.StderrSha256[0..64])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow || w.pos < 2 { return 0 }
+
+    let canon_len = w.pos
+    var payload_hex: [64]u8
+    if history.Sha256Hex(dst[0..canon_len], payload_hex[0..64]) != 64 { return 0 }
+    var hmac_hex: [64]u8
+    var has_hmac = false
+    if hmac_key.len > 0 {
+        if history.HmacSha256Hex(hmac_key, dst[0..canon_len], hmac_hex[0..64]) != 64 { return 0 }
+        has_hmac = true
+    }
+
+    var pos = canon_len - 1
+    let pfx1 = b",\"payload_sha256\":\""
+    if pos + pfx1.len + 66 > dst.len { return 0 }
+    for k in 0usize..pfx1.len { dst[pos] = pfx1[k]; pos = pos + 1 }
+    for k in 0usize..64 { dst[pos] = payload_hex[k]; pos = pos + 1 }
+    dst[pos] = 34u8; pos = pos + 1
+    if has_hmac {
+        let pfx2 = b",\"hmac_sha256\":\""
+        if pos + pfx2.len + 66 > dst.len { return 0 }
+        for k in 0usize..pfx2.len { dst[pos] = pfx2[k]; pos = pos + 1 }
+        for k in 0usize..64 { dst[pos] = hmac_hex[k]; pos = pos + 1 }
+        dst[pos] = 34u8; pos = pos + 1
+    }
+    if pos >= dst.len { return 0 }
+    dst[pos] = 125u8
+    pos = pos + 1
+    return pos
+}
+
+// TapeFinalizeAndWrite completes the active tape, writes <runs_dir>/<run_id>/tape.json,
+// and optionally writes opts.RecordTapePath atomically (fail-closed if explicit path fails).
+func TapeFinalizeAndWrite(st: &journal.RunState, opts: &RunOptions, post_digest_override: []u8) -> bool uses /fs:rw, /env:ro, /rand:ro {
+    if !g_tape_initialized { return true }
+    g_tape_active.RunIDLen = copy_b(g_tape_active.RunID[0..64], st.RunID[0..st.RunIDLen])
+    g_tape_active.PipelineLen = copy_b(g_tape_active.Pipeline[0..128], st.PipelineID[0..st.PipelineIDLen])
+    g_tape_active.SourcePathLen = copy_b(g_tape_active.SourcePath[0..256], st.SourcePath[0..st.SourcePathLen])
+    g_tape_active.PlanHashLen = copy_b(g_tape_active.PlanHash[0..64], st.PlanHash[0..st.PlanHashLen])
+    g_tape_active.StatusLen = copy_b(g_tape_active.Status[0..32], st.Status[0..st.StatusLen])
+    g_tape_active.TotalCostMicros = st.TotalCostMicros
+    if post_digest_override.len > 0 {
+        g_tape_active.PostTreeDigestLen = copy_b(g_tape_active.PostTreeDigest[0..64], post_digest_override)
+    } else {
+        g_tape_active.PostTreeDigestLen = ComputeTreeDigest(opts.WorkDir, g_tape_active.PostTreeDigest[0..64])
+    }
+    let key = os.env("EUSOCIA_PROVENANCE_KEY") ?? ""
+    let n = WriteTapeJSON(&g_tape_active, key.as_bytes(), g_tape_io_buf[0..g_tape_io_buf.len])
+    if n == 0 { return false }
+
+    if opts.RunsDir.len > 0 && st.RunIDLen > 0 {
+        var rdir_b: [512]u8
+        let rdir = ws_join(opts.RunsDir, st.RunID[0..st.RunIDLen], rdir_b[0..512])
+        let _ = fs.mkdir_all(rdir)
+        var tpath_b: [600]u8
+        let tpath = ws_join(rdir, b"tape.json", tpath_b[0..600])
+        let _ = stdfs.WriteFileAtomic(tpath, g_tape_io_buf[0..n])
+    }
+    if opts.RecordTapePath.len > 0 {
+        let wr = stdfs.WriteFileAtomic(opts.RecordTapePath, g_tape_io_buf[0..n])
+        if wr.err != 0 || wr.val != n {
+            return false
+        }
+    }
+    return true
+}
+
+func tape_find_payload_comma(data: []u8) -> i64 {
+    let needle = b",\"payload_sha256\":"
+    if data.len < needle.len + 2 { return -1 }
+    let lim = data.len - needle.len + 1
+    var found = -1i64
+    var i = 0usize
+    while i < lim {
+        var ok = true
+        for j in 0usize..needle.len {
+            if data[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { found = i as i64 }
+        i = i + 1
+    }
+    return found
+}
+
+func tape_unquote(raw: []u8) -> []u8 {
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+// VerifyTapeBytes validates eusocia.tape/v1 schema, canonical payload_sha256, strict
+// trailing field layout, and optional constant-time hmac_sha256.
+func VerifyTapeBytes(data: []u8, hmac_key: []u8, mut msg_out: []mut u8) -> bool {
+    var trimmed = data
+    while trimmed.len > 0 && (trimmed[trimmed.len - 1] == 10u8 || trimmed[trimmed.len - 1] == 13u8 || trimmed[trimmed.len - 1] == 32u8 || trimmed[trimmed.len - 1] == 9u8) {
+        trimmed = trimmed[0..trimmed.len - 1]
+    }
+    if trimmed.len < 2 || trimmed[0] != 123u8 || trimmed[trimmed.len - 1] != 125u8 {
+        let _ = copy_b(msg_out, b"invalid JSON tape object")
+        return false
+    }
+    let sf = json.Field(trimmed, b"schema")
+    if sf.err != 0 || !bytes_eq(tape_unquote(trimmed[sf.val.start..sf.val.end]), TAPE_SCHEMA.as_bytes()) {
+        let _ = copy_b(msg_out, b"invalid or missing schema (expected eusocia.tape/v1)")
+        return false
+    }
+    let pf = json.Field(trimmed, b"payload_sha256")
+    if pf.err != 0 {
+        let _ = copy_b(msg_out, b"missing payload_sha256")
+        return false
+    }
+    let provided_payload = tape_unquote(trimmed[pf.val.start..pf.val.end])
+    if provided_payload.len != 64 || !hex.IsValid(provided_payload) {
+        let _ = copy_b(msg_out, b"malformed payload_sha256")
+        return false
+    }
+    let comma_pos = tape_find_payload_comma(trimmed)
+    if comma_pos <= 0 || (comma_pos as usize) + 1 >= g_tape_canon.len {
+        let _ = copy_b(msg_out, b"cannot locate canonical tape payload boundary")
+        return false
+    }
+    let clen = comma_pos as usize
+    for i in 0usize..clen { g_tape_canon[i] = trimmed[i] }
+    g_tape_canon[clen] = 125u8
+    let canon = g_tape_canon[0..clen + 1]
+
+    var exp_payload: [64]u8
+    if history.Sha256Hex(canon, exp_payload[0..64]) != 64 {
+        let _ = copy_b(msg_out, b"failed to hash canonical tape payload")
+        return false
+    }
+    if !history.ConstTimeHexEq(provided_payload, exp_payload[0..64]) {
+        let _ = copy_b(msg_out, b"payload_sha256 mismatch (tape tampered)")
+        return false
+    }
+
+    let tail = trimmed[pf.val.end..trimmed.len]
+    let hf = json.Field(trimmed, b"hmac_sha256")
+    if hf.err == 0 {
+        let hpfx = b",\"hmac_sha256\":\""
+        if tail.len != hpfx.len + 66 {
+            let _ = copy_b(msg_out, b"unexpected fields after payload_sha256")
+            return false
+        }
+        for i in 0usize..hpfx.len {
+            if tail[i] != hpfx[i] {
+                let _ = copy_b(msg_out, b"unexpected fields after payload_sha256")
+                return false
+            }
+        }
+        if tail[hpfx.len + 64] != 34u8 || tail[hpfx.len + 65] != 125u8 {
+            let _ = copy_b(msg_out, b"unexpected trailing bytes after hmac_sha256")
+            return false
+        }
+    } else if tail.len != 1 || tail[0] != 125u8 {
+        let _ = copy_b(msg_out, b"unexpected trailing bytes after payload_sha256")
+        return false
+    }
+
+    if hmac_key.len > 0 {
+        if hf.err != 0 {
+            let _ = copy_b(msg_out, b"missing hmac_sha256 signature (key required)")
+            return false
+        }
+        let provided_hmac = tape_unquote(trimmed[hf.val.start..hf.val.end])
+        if provided_hmac.len != 64 || !hex.IsValid(provided_hmac) {
+            let _ = copy_b(msg_out, b"malformed hmac_sha256")
+            return false
+        }
+        var exp_hmac: [64]u8
+        if history.HmacSha256Hex(hmac_key, canon, exp_hmac[0..64]) != 64 {
+            let _ = copy_b(msg_out, b"failed to compute hmac_sha256")
+            return false
+        }
+        if !history.ConstTimeHexEq(provided_hmac, exp_hmac[0..64]) {
+            let _ = copy_b(msg_out, b"hmac_sha256 mismatch (invalid signature or key)")
+            return false
+        }
+        let _ = copy_b(msg_out, b"valid (payload_sha256 + hmac_sha256 verified)")
+        return true
+    }
+
+    let _ = copy_b(msg_out, b"valid (payload_sha256 verified)")
+    return true
+}
+
+func tape_json_field_unesc(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return 0 }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len < 2 || raw[0] != 34u8 { return 0 }
+    let res = json.UnescapeString(raw, dst)
+    if res.err != 0 { return 0 }
+    return res.val.len
+}
+
+func tape_json_field_i64(obj: []u8, key: []u8) -> i64 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return 0i64 }
+    return text.ParseInt(obj[f.val.start..f.val.end]) ?? 0i64
+}
+
+// ParseTapeBytes decodes a eusocia.tape/v1 JSON buffer into out.
+func ParseTapeBytes(data: []u8, out: &mut ParsedTape) -> bool {
+    out.RunIDLen = tape_json_field_unesc(data, b"run_id", out.RunID[0..64])
+    out.PipelineLen = tape_json_field_unesc(data, b"pipeline", out.Pipeline[0..128])
+    out.SourcePathLen = tape_json_field_unesc(data, b"source_path", out.SourcePath[0..256])
+    out.PlanHashLen = tape_json_field_unesc(data, b"plan_hash", out.PlanHash[0..64])
+    out.TargetLen = tape_json_field_unesc(data, b"target", out.Target[0..32])
+    out.StatusLen = tape_json_field_unesc(data, b"status", out.Status[0..32])
+    out.WorkDirLen = tape_json_field_unesc(data, b"work_dir", out.WorkDir[0..512])
+    out.TreeDigestLen = tape_json_field_unesc(data, b"tree_digest", out.TreeDigest[0..64])
+    out.PostTreeDigestLen = tape_json_field_unesc(data, b"post_tree_digest", out.PostTreeDigest[0..64])
+    out.EgressTapeRefLen = tape_json_field_unesc(data, b"egress_tape_ref", out.EgressTapeRef[0..256])
+    out.EgressTapeSha256Len = tape_json_field_unesc(data, b"egress_tape_sha256", out.EgressTapeSha256[0..64])
+    out.FactotumDigestLen = tape_json_field_unesc(data, b"factotum_digest", out.FactotumDigest[0..64])
+    out.ForkedFromLen = tape_json_field_unesc(data, b"forked_from", out.ForkedFrom[0..64])
+    out.ForkStepLen = tape_json_field_unesc(data, b"fork_step", out.ForkStep[0..128])
+    out.TotalCostMicros = tape_json_field_i64(data, b"total_cost_micros")
+    out.StepCount = 0
+
+    let sf = json.Field(data, b"steps")
+    if sf.err != 0 { return false }
+    let arr = data[sf.val.start..sf.val.end]
+    if arr.len < 2 || arr[0] != 91u8 { return false }
+
+    // Walk top-level objects inside steps=[{...},{...}].
+    var pos = 1usize
+    while pos < arr.len && out.StepCount < MAX_TAPE_STEPS {
+        while pos < arr.len && (arr[pos] == 32u8 || arr[pos] == 10u8 || arr[pos] == 13u8 || arr[pos] == 9u8 || arr[pos] == 44u8) {
+            pos = pos + 1
+        }
+        if pos >= arr.len || arr[pos] == 93u8 { break }
+        if arr[pos] != 123u8 { return false }
+        let start = pos
+        var depth = 0i32
+        var in_str = false
+        var esc = false
+        while pos < arr.len {
+            let c = arr[pos]
+            if in_str {
+                if esc { esc = false }
+                else if c == 92u8 { esc = true }
+                else if c == 34u8 { in_str = false }
+            } else {
+                if c == 34u8 { in_str = true }
+                else if c == 123u8 { depth = depth + 1 }
+                else if c == 125u8 {
+                    depth = depth - 1
+                    if depth == 0 { pos = pos + 1; break }
+                }
+            }
+            pos = pos + 1
+        }
+        if depth != 0 { return false }
+        let obj = arr[start..pos]
+        let idx = out.StepCount
+        out.Steps[idx].IDLen = tape_json_field_unesc(obj, b"id", out.Steps[idx].ID[0..128])
+        out.Steps[idx].KindLen = tape_json_field_unesc(obj, b"kind", out.Steps[idx].Kind[0..64])
+        out.Steps[idx].CommandLen = tape_json_field_unesc(obj, b"command", out.Steps[idx].Command[0..1024])
+        out.Steps[idx].ExitCode = tape_json_field_i64(obj, b"exit_code") as i32
+        out.Steps[idx].StatusLen = tape_json_field_unesc(obj, b"status", out.Steps[idx].Status[0..32])
+        out.Steps[idx].CostMicros = tape_json_field_i64(obj, b"cost_micros")
+        out.Steps[idx].StdoutLen = tape_json_field_unesc(obj, b"stdout", out.Steps[idx].Stdout[0..4096])
+        let _ = tape_json_field_unesc(obj, b"stdout_sha256", out.Steps[idx].StdoutSha256[0..64])
+        out.Steps[idx].StderrLen = tape_json_field_unesc(obj, b"stderr", out.Steps[idx].Stderr[0..1024])
+        let _ = tape_json_field_unesc(obj, b"stderr_sha256", out.Steps[idx].StderrSha256[0..64])
+        out.Steps[idx].ArgvCount = 0
+
+        let af = json.Field(obj, b"argv")
+        if af.err == 0 && obj[af.val.start] == 91u8 {
+            let aarr = obj[af.val.start..af.val.end]
+            var ap = 1usize
+            while ap < aarr.len && out.Steps[idx].ArgvCount < MAX_TAPE_ARGV {
+                while ap < aarr.len && (aarr[ap] == 32u8 || aarr[ap] == 10u8 || aarr[ap] == 13u8 || aarr[ap] == 9u8 || aarr[ap] == 44u8) {
+                    ap = ap + 1
+                }
+                if ap >= aarr.len || aarr[ap] == 93u8 { break }
+                if aarr[ap] != 34u8 { break }
+                let as_start = ap
+                ap = ap + 1
+                var aesc = false
+                while ap < aarr.len {
+                    let ac = aarr[ap]
+                    if aesc { aesc = false }
+                    else if ac == 92u8 { aesc = true }
+                    else if ac == 34u8 { ap = ap + 1; break }
+                    ap = ap + 1
+                }
+                let raw_s = aarr[as_start..ap]
+                let slot = out.Steps[idx].ArgvCount
+                let ur = json.UnescapeString(raw_s, out.Steps[idx].Argv[slot][0..256])
+                if ur.err == 0 {
+                    out.Steps[idx].ArgvLens[slot] = ur.val.len
+                    out.Steps[idx].ArgvCount = slot + 1
+                }
+            }
+        }
+        out.StepCount = idx + 1
+    }
+    return true
+}
+
+// RunStateToTape adapts a persisted journal.RunState into ParsedTape (fallback for
+// runs recorded before v0.13.0 that only have state.json).
+func RunStateToTape(st: &journal.RunState, out: &mut ParsedTape) {
+    out.RunIDLen = copy_b(out.RunID[0..64], st.RunID[0..st.RunIDLen])
+    out.PipelineLen = copy_b(out.Pipeline[0..128], st.PipelineID[0..st.PipelineIDLen])
+    out.SourcePathLen = copy_b(out.SourcePath[0..256], st.SourcePath[0..st.SourcePathLen])
+    out.PlanHashLen = copy_b(out.PlanHash[0..64], st.PlanHash[0..st.PlanHashLen])
+    out.TargetLen = copy_b(out.Target[0..32], b"state-fallback")
+    out.StatusLen = copy_b(out.Status[0..32], st.Status[0..st.StatusLen])
+    out.WorkDirLen = 0
+    out.TreeDigestLen = 0
+    out.PostTreeDigestLen = 0
+    out.EgressTapeRefLen = 0
+    out.EgressTapeSha256Len = 0
+    out.FactotumDigestLen = 0
+    out.ForkedFromLen = 0
+    out.ForkStepLen = 0
+    out.TotalCostMicros = st.TotalCostMicros
+    out.StepCount = 0
+    for i in 0usize..st.NodeCount {
+        let nd = st.Nodes[i]
+        if !nd.Done || out.StepCount >= MAX_TAPE_STEPS { continue }
+        let idx = out.StepCount
+        out.Steps[idx].IDLen = copy_b(out.Steps[idx].ID[0..128], nd.ID[0..nd.IDLen])
+        out.Steps[idx].KindLen = copy_b(out.Steps[idx].Kind[0..64], b"node")
+        out.Steps[idx].ArgvCount = 0
+        out.Steps[idx].CommandLen = 0
+        out.Steps[idx].ExitCode = nd.ExitCode
+        out.Steps[idx].StatusLen = copy_b(out.Steps[idx].Status[0..32], nd.Status[0..nd.StatusLen])
+        out.Steps[idx].CostMicros = nd.CostMicros
+        out.Steps[idx].StdoutLen = copy_b(out.Steps[idx].Stdout[0..4096], nd.Stdout[0..nd.StdoutLen])
+        let _ = history.Sha256Hex(nd.Stdout[0..nd.StdoutLen], out.Steps[idx].StdoutSha256[0..64])
+        out.Steps[idx].StderrLen = copy_b(out.Steps[idx].Stderr[0..1024], nd.Stderr[0..nd.StderrLen])
+        let _ = history.Sha256Hex(nd.Stderr[0..nd.StderrLen], out.Steps[idx].StderrSha256[0..64])
+        out.StepCount = idx + 1
+    }
+}
+
+func find_tape_step(t: &ParsedTape, step_id: []u8) -> i32 {
+    for i in 0usize..t.StepCount {
+        if bytes_eq(t.Steps[i].ID[0..t.Steps[i].IDLen], step_id) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+// DiffTapesJSON compares two parsed tapes step-by-step and writes structured JSON into dst.
+func DiffTapesJSON(a: &ParsedTape, b: &ParsedTape, mut dst: []mut u8, mut out_identical: &mut bool) -> usize {
+    var identical = true
+    if !bytes_eq(a.Status[0..a.StatusLen], b.Status[0..b.StatusLen]) { identical = false }
+    if a.TotalCostMicros != b.TotalCostMicros { identical = false }
+    if a.PostTreeDigestLen > 0 && b.PostTreeDigestLen > 0 && !bytes_eq(a.PostTreeDigest[0..a.PostTreeDigestLen], b.PostTreeDigest[0..b.PostTreeDigestLen]) {
+        identical = false
+    }
+
+    var first_div_idx: i32 = -1
+    var first_div_id: [128]u8
+    var first_div_id_len = 0usize
+    var first_div_reason = b""
+
+    // Pre-scan for identical flag and first divergence.
+    for i in 0usize..a.StepCount {
+        let sa = a.Steps[i]
+        let aid = sa.ID[0..sa.IDLen]
+        let bi = find_tape_step(b, aid)
+        if bi < 0 {
+            identical = false
+            if first_div_idx < 0 {
+                first_div_idx = i as i32
+                first_div_id_len = copy_b(first_div_id[0..128], aid)
+                first_div_reason = b"only_in_a"
+            }
+            continue
+        }
+        let sb = b.Steps[bi as usize]
+        if sa.ExitCode != sb.ExitCode {
+            identical = false
+            if first_div_idx < 0 {
+                first_div_idx = i as i32
+                first_div_id_len = copy_b(first_div_id[0..128], aid)
+                first_div_reason = b"exit_code_changed"
+            }
+        } else if !bytes_eq(sa.Status[0..sa.StatusLen], sb.Status[0..sb.StatusLen]) {
+            identical = false
+            if first_div_idx < 0 {
+                first_div_idx = i as i32
+                first_div_id_len = copy_b(first_div_id[0..128], aid)
+                first_div_reason = b"status_changed"
+            }
+        } else if !bytes_eq(sa.StdoutSha256[0..64], sb.StdoutSha256[0..64]) {
+            identical = false
+            if first_div_idx < 0 {
+                first_div_idx = i as i32
+                first_div_id_len = copy_b(first_div_id[0..128], aid)
+                first_div_reason = b"stdout_changed"
+            }
+        } else if sa.CostMicros != sb.CostMicros {
+            identical = false
+            if first_div_idx < 0 {
+                first_div_idx = i as i32
+                first_div_id_len = copy_b(first_div_id[0..128], aid)
+                first_div_reason = b"cost_changed"
+            }
+        }
+    }
+    for j in 0usize..b.StepCount {
+        let sb = b.Steps[j]
+        let bid = sb.ID[0..sb.IDLen]
+        if find_tape_step(a, bid) < 0 {
+            identical = false
+            if first_div_idx < 0 {
+                first_div_idx = j as i32
+                first_div_id_len = copy_b(first_div_id[0..128], bid)
+                first_div_reason = b"only_in_b"
+            }
+        }
+    }
+    *out_identical = identical
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"run_a")
+    json.StrVal(&mut w, dst, a.RunID[0..a.RunIDLen])
+    json.Key(&mut w, dst, b"run_b")
+    json.StrVal(&mut w, dst, b.RunID[0..b.RunIDLen])
+    json.Key(&mut w, dst, b"identical")
+    json.BoolVal(&mut w, dst, identical)
+    json.Key(&mut w, dst, b"status_a")
+    json.StrVal(&mut w, dst, a.Status[0..a.StatusLen])
+    json.Key(&mut w, dst, b"status_b")
+    json.StrVal(&mut w, dst, b.Status[0..b.StatusLen])
+    json.Key(&mut w, dst, b"plan_hash_match")
+    json.BoolVal(&mut w, dst, bytes_eq(a.PlanHash[0..a.PlanHashLen], b.PlanHash[0..b.PlanHashLen]))
+    json.Key(&mut w, dst, b"tree_digest_match")
+    json.BoolVal(&mut w, dst, bytes_eq(a.TreeDigest[0..a.TreeDigestLen], b.TreeDigest[0..b.TreeDigestLen]))
+    json.Key(&mut w, dst, b"post_tree_digest_match")
+    json.BoolVal(&mut w, dst, bytes_eq(a.PostTreeDigest[0..a.PostTreeDigestLen], b.PostTreeDigest[0..b.PostTreeDigestLen]))
+    json.Key(&mut w, dst, b"cost_a_micros")
+    json.I64Val(&mut w, dst, a.TotalCostMicros)
+    json.Key(&mut w, dst, b"cost_b_micros")
+    json.I64Val(&mut w, dst, b.TotalCostMicros)
+    json.Key(&mut w, dst, b"cost_delta_micros")
+    json.I64Val(&mut w, dst, b.TotalCostMicros - a.TotalCostMicros)
+    if first_div_idx >= 0 {
+        json.Key(&mut w, dst, b"first_divergence")
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"step_id")
+        json.StrVal(&mut w, dst, first_div_id[0..first_div_id_len])
+        json.Key(&mut w, dst, b"reason")
+        json.StrVal(&mut w, dst, first_div_reason)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.Key(&mut w, dst, b"steps")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..a.StepCount {
+        let sa = a.Steps[i]
+        let aid = sa.ID[0..sa.IDLen]
+        let bi = find_tape_step(b, aid)
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"id")
+        json.StrVal(&mut w, dst, aid)
+        if bi < 0 {
+            json.Key(&mut w, dst, b"diff")
+            json.StrVal(&mut w, dst, b"only_in_a")
+            json.Key(&mut w, dst, b"exit_a")
+            json.I64Val(&mut w, dst, sa.ExitCode as i64)
+            json.Key(&mut w, dst, b"status_a")
+            json.StrVal(&mut w, dst, sa.Status[0..sa.StatusLen])
+        } else {
+            let sb = b.Steps[bi as usize]
+            let same = sa.ExitCode == sb.ExitCode &&
+                bytes_eq(sa.Status[0..sa.StatusLen], sb.Status[0..sb.StatusLen]) &&
+                bytes_eq(sa.StdoutSha256[0..64], sb.StdoutSha256[0..64]) &&
+                sa.CostMicros == sb.CostMicros
+            json.Key(&mut w, dst, b"diff")
+            if same { json.StrVal(&mut w, dst, b"identical") }
+            else { json.StrVal(&mut w, dst, b"changed") }
+            json.Key(&mut w, dst, b"exit_a")
+            json.I64Val(&mut w, dst, sa.ExitCode as i64)
+            json.Key(&mut w, dst, b"exit_b")
+            json.I64Val(&mut w, dst, sb.ExitCode as i64)
+            json.Key(&mut w, dst, b"status_a")
+            json.StrVal(&mut w, dst, sa.Status[0..sa.StatusLen])
+            json.Key(&mut w, dst, b"status_b")
+            json.StrVal(&mut w, dst, sb.Status[0..sb.StatusLen])
+            json.Key(&mut w, dst, b"stdout_match")
+            json.BoolVal(&mut w, dst, bytes_eq(sa.StdoutSha256[0..64], sb.StdoutSha256[0..64]))
+            json.Key(&mut w, dst, b"cost_delta_micros")
+            json.I64Val(&mut w, dst, sb.CostMicros - sa.CostMicros)
+            if !bytes_eq(sa.StdoutSha256[0..64], sb.StdoutSha256[0..64]) {
+                json.Key(&mut w, dst, b"stdout_a")
+                json.StrVal(&mut w, dst, sa.Stdout[0..sa.StdoutLen])
+                json.Key(&mut w, dst, b"stdout_b")
+                json.StrVal(&mut w, dst, sb.Stdout[0..sb.StdoutLen])
+            }
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    for j in 0usize..b.StepCount {
+        let sb = b.Steps[j]
+        let bid = sb.ID[0..sb.IDLen]
+        if find_tape_step(a, bid) >= 0 { continue }
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"id")
+        json.StrVal(&mut w, dst, bid)
+        json.Key(&mut w, dst, b"diff")
+        json.StrVal(&mut w, dst, b"only_in_b")
+        json.Key(&mut w, dst, b"exit_b")
+        json.I64Val(&mut w, dst, sb.ExitCode as i64)
+        json.Key(&mut w, dst, b"status_b")
+        json.StrVal(&mut w, dst, sb.Status[0..sb.StatusLen])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}

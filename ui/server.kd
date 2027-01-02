@@ -6,6 +6,9 @@ import (
     eusocia.engine
     eusocia.ir
     eusocia.journal
+    std.crypto
+    std.env
+    std.hex
     std.http
     std.json
     std.text
@@ -18,6 +21,54 @@ var g_ui_state: journal.RunState
 var g_ui_out: [65536]u8
 var g_draining: bool = false
 var g_ui_cluster: cluster.Tables
+var g_ui_csrf: [32]u8
+var g_ui_csrf_len: usize = 0
+var g_ui_auth_token: [128]u8
+var g_ui_auth_token_len: usize = 0
+var g_ui_promote_root: [512]u8
+var g_ui_promote_root_len: usize = 0
+var g_ui_races_override: [512]u8
+var g_ui_races_override_len: usize = 0
+var g_ui_race_tmp: RaceRecord
+var g_ui_cells_bin: [512]u8
+var g_ui_apply_out: [16384]u8
+var g_ui_ev_ids: [32][64]u8
+var g_ui_ev_lens: [32]usize
+var g_ui_ev_st: journal.RunState
+var g_ui_ev_rc: RaceRecord
+var g_ui_ev_buf: [65536]u8
+var g_ui_cluster_json: [16384]u8
+
+// SetUIOptions configures optional operator Bearer auth, explicit races directory,
+// and the strict promotion root directory (used to prevent path traversal on promote).
+func SetUIOptions(promote_root: str, auth_token: str, races_dir: str) {
+    g_ui_promote_root_len = u_copy(g_ui_promote_root[0..512], promote_root.as_bytes())
+    g_ui_auth_token_len = u_copy(g_ui_auth_token[0..128], auth_token.as_bytes())
+    g_ui_races_override_len = u_copy(g_ui_races_override[0..512], races_dir.as_bytes())
+}
+
+// ResetUIOptions clears per-invocation UI server options.
+func ResetUIOptions() {
+    g_ui_promote_root_len = 0
+    g_ui_auth_token_len = 0
+    g_ui_races_override_len = 0
+    g_ui_csrf_len = 0
+}
+
+func ui_init_csrf() uses /rand:ro, /clock:ro {
+    var rnd: [16]u8
+    let rr = os.random(rnd[0..16])
+    if rr.err != 0 {
+        var s = clock.mono_ns() ^ (clock.wall_ns() * 0x9e3779b97f4a7c15u64) ^ ((os.pid() as u64) << 16)
+        for i in 0usize..16 {
+            s = s ^ (s << 13)
+            s = s ^ (s >> 7)
+            s = s ^ (s << 17)
+            rnd[i] = (s & 255u64) as u8
+        }
+    }
+    g_ui_csrf_len = hex.Encode(rnd[0..16], g_ui_csrf[0..32]) ?? 0usize
+}
 
 func bytes_eq(a: []u8, b: []u8) -> bool {
     if a.len != b.len { return false }
@@ -123,7 +174,7 @@ func write_manifest(mut dst: []mut u8, session_path: str) -> usize {
     json.Key(&mut w, dst, b"name")
     json.StrVal(&mut w, dst, b"eusocia-control-center")
     json.Key(&mut w, dst, b"version")
-    json.StrVal(&mut w, dst, b"0.12.0")
+    json.StrVal(&mut w, dst, b"0.13.0")
     json.Key(&mut w, dst, b"endpoint")
     json.StrVal(&mut w, dst, session_path.as_bytes())
     json.Key(&mut w, dst, b"mcpEndpoint")
@@ -515,6 +566,8 @@ func serve_static_asset(conn: i32, ps: str) -> bool uses /fs:ro, /net:rw {
     var rel = ""
     if str.starts_with(ps, "/static/") {
         rel = str.slice(ps, 8, ps.len)
+        // Reject path traversal or subdirectories in /static/ requests.
+        if !ValidSafeID(rel) { return false }
     } else if ps == "/app.js" || ps == "/app.css" || ps == "/mark.svg" ||
         ps == "/Inter-500.woff2" || ps == "/Inter-700.woff2" || ps == "/jetbrains-mono-latin.woff2" {
         rel = str.slice(ps, 1, ps.len)
@@ -549,6 +602,390 @@ func serve_static_asset(conn: i32, ps: str) -> bool uses /fs:ro, /net:rw {
     return true
 }
 
+func ui_resolve_races_dir(runs_dir: str, mut dst: []mut u8) -> str {
+    if g_ui_races_override_len > 0 {
+        let n = u_copy(dst, g_ui_races_override[0..g_ui_races_override_len])
+        return str.from_bytes(dst[0..n])
+    }
+    return RacesDirFromRunsDir(runs_dir, dst)
+}
+
+func ui_load_cluster(runs_dir: str) uses /fs:rw {
+    var cdir_b: [512]u8
+    var cp = 0usize
+    if str.ends_with(runs_dir, "/runs") {
+        cp = u_copy(cdir_b[0..512], str.slice(runs_dir, 0, runs_dir.len - 5).as_bytes())
+    } else {
+        cp = u_copy(cdir_b[0..512], runs_dir.as_bytes())
+    }
+    cp = cp + u_copy(cdir_b[cp..512], b"/cluster")
+    let _ = cluster.LoadOrInit(str.from_bytes(cdir_b[0..cp]), &mut g_ui_cluster)
+}
+
+func ui_content_type_is_json(ct: []u8) -> bool {
+    let want = b"application/json"
+    if ct.len < want.len { return false }
+    for i in 0usize..want.len {
+        var c = ct[i]
+        if c >= 65u8 && c <= 90u8 { c = c + 32u8 }
+        if c != want[i] { return false }
+    }
+    if ct.len > want.len {
+        let nx = ct[want.len]
+        if nx != 59u8 && nx != 32u8 && nx != 9u8 { return false }
+    }
+    return true
+}
+
+func ui_origin_matches_host(origin: []u8, host: []u8) -> bool {
+    if origin.len == 0 { return true }
+    if host.len == 0 { return false }
+    var rest = origin
+    if origin.len > 7 && bytes_eq(origin[0..7], b"http://") {
+        rest = origin[7..origin.len]
+    } else if origin.len > 8 && bytes_eq(origin[0..8], b"https://") {
+        rest = origin[8..origin.len]
+    } else {
+        return false
+    }
+    // Trim optional trailing '/'
+    if rest.len > 0 && rest[rest.len - 1] == 47u8 {
+        rest = rest[0..rest.len - 1]
+    }
+    return bytes_eq(rest, host)
+}
+
+// ui_check_mutation_auth enforces optional Bearer token, same-origin Origin check,
+// and mandatory constant-time X-Eusocia-CSRF verification for mutating UI endpoints.
+func ui_check_mutation_auth(conn: i32, req: &http.Request) -> bool uses /net:rw {
+    if g_ui_auth_token_len > 0 {
+        let auth = http.RequestHeader(req.raw, req.raw.len, b"Authorization") ?? b""
+        if auth.len < 8 || !bytes_eq(auth[0..7], b"Bearer ") {
+            let _ = http.WriteJSON(conn, 401, b"{\"error\":\"unauthorized\"}")
+            return false
+        }
+        let supplied = auth[7..auth.len]
+        if !crypto.ConstantTimeEq(supplied, g_ui_auth_token[0..g_ui_auth_token_len]) {
+            let _ = http.WriteJSON(conn, 401, b"{\"error\":\"unauthorized\"}")
+            return false
+        }
+    }
+    let origin = http.RequestHeader(req.raw, req.raw.len, b"Origin") ?? b""
+    let host = http.RequestHeader(req.raw, req.raw.len, b"Host") ?? b""
+    if origin.len > 0 && !ui_origin_matches_host(origin, host) {
+        let _ = http.WriteJSON(conn, 403, b"{\"error\":\"origin_mismatch\"}")
+        return false
+    }
+    let csrf = http.RequestHeader(req.raw, req.raw.len, b"X-Eusocia-CSRF") ?? b""
+    if g_ui_csrf_len == 0 || csrf.len != g_ui_csrf_len || !crypto.ConstantTimeEq(csrf, g_ui_csrf[0..g_ui_csrf_len]) {
+        let _ = http.WriteJSON(conn, 403, b"{\"error\":\"csrf_invalid\"}")
+        return false
+    }
+    return true
+}
+
+func ui_extract_expected_rev(body: []u8, mut out: &mut i64) -> bool {
+    if j_has_i64(body, b"expected_revision", out) { return true }
+    if j_has_i64(body, b"revision", out) { return true }
+    return false
+}
+
+func ui_send_rev_conflict(conn: i32, expected: i64, actual: u64) uses /net:rw {
+    var w = json.JsonInit(1024)
+    var buf: [1024]u8
+    json.ObjBegin(&mut w, buf[0..1024])
+    json.Key(&mut w, buf[0..1024], b"error")
+    json.StrVal(&mut w, buf[0..1024], b"revision_conflict")
+    json.Key(&mut w, buf[0..1024], b"code")
+    json.I64Val(&mut w, buf[0..1024], -32009i64)
+    json.Key(&mut w, buf[0..1024], b"expected")
+    json.I64Val(&mut w, buf[0..1024], expected)
+    json.Key(&mut w, buf[0..1024], b"actual")
+    json.U64Val(&mut w, buf[0..1024], actual)
+    json.ObjEnd(&mut w, buf[0..1024])
+    let _ = http.WriteJSON(conn, 409, buf[0..w.pos])
+}
+
+func handle_api_run_approve(conn: i32, req: &http.Request, run_id: str, runs_dir: str) uses /net:rw, /fs:rw, /clock:ro {
+    if !ui_check_mutation_auth(conn, req) { return }
+    if !ValidSafeID(run_id) {
+        let _ = http.WriteJSON(conn, 400, b"{\"error\":\"invalid_run_id\"}")
+        return
+    }
+    if !journal.LoadState(runs_dir, run_id, &mut g_ui_state) {
+        let _ = http.WriteJSON(conn, 404, b"{\"error\":\"run_not_found\"}")
+        return
+    }
+    var exp_rev = -1i64
+    if !ui_extract_expected_rev(req.body, &mut exp_rev) {
+        let _ = http.WriteJSON(conn, 400, b"{\"error\":\"missing_expected_revision\"}")
+        return
+    }
+    if exp_rev != (g_ui_state.Revision as i64) {
+        ui_send_rev_conflict(conn, exp_rev, g_ui_state.Revision)
+        return
+    }
+
+    var decision = j_str(req.body, b"decision")
+    if decision.len == 0 { decision = b"approve" }
+    var is_approve = true
+    if bytes_eq(decision, b"approve") {
+        is_approve = true
+    } else if bytes_eq(decision, b"reject") {
+        is_approve = false
+    } else {
+        let _ = http.WriteJSON(conn, 400, b"{\"error\":\"invalid_decision\"}")
+        return
+    }
+
+    if !bytes_eq(g_ui_state.Status[0..g_ui_state.StatusLen], b"waiting") {
+        let _ = http.WriteJSON(conn, 409, b"{\"error\":\"run_not_waiting_for_approval\"}")
+        return
+    }
+    var tnode = j_str(req.body, b"node_id")
+    if tnode.len == 0 { tnode = g_ui_state.WaitingNode[0..g_ui_state.WaitingNodeLen] }
+    if tnode.len == 0 {
+        let _ = http.WriteJSON(conn, 409, b"{\"error\":\"run_not_waiting_for_approval\"}")
+        return
+    }
+    let reason = j_str(req.body, b"reason")
+    let ni = journal.FindOrAddNode(&mut g_ui_state, tnode)
+    g_ui_state.Nodes[ni].HasDecision = true
+    g_ui_state.Nodes[ni].Approved = is_approve
+    var dec_b = b"reject"
+    if is_approve { dec_b = b"approve" }
+    let _ = journal.RecordEvent(runs_dir, &mut g_ui_state, "approval_decided", tnode, dec_b, reason)
+
+    var w = json.JsonInit(2048)
+    var buf: [2048]u8
+    json.ObjBegin(&mut w, buf[0..2048])
+    json.Key(&mut w, buf[0..2048], b"ok")
+    json.BoolVal(&mut w, buf[0..2048], true)
+    json.Key(&mut w, buf[0..2048], b"run_id")
+    json.StrVal(&mut w, buf[0..2048], g_ui_state.RunID[0..g_ui_state.RunIDLen])
+    json.Key(&mut w, buf[0..2048], b"node_id")
+    json.StrVal(&mut w, buf[0..2048], tnode)
+    json.Key(&mut w, buf[0..2048], b"decision")
+    json.StrVal(&mut w, buf[0..2048], dec_b)
+    json.Key(&mut w, buf[0..2048], b"approved")
+    json.BoolVal(&mut w, buf[0..2048], is_approve)
+    json.Key(&mut w, buf[0..2048], b"revision")
+    json.U64Val(&mut w, buf[0..2048], g_ui_state.Revision)
+    json.Key(&mut w, buf[0..2048], b"status")
+    json.StrVal(&mut w, buf[0..2048], g_ui_state.Status[0..g_ui_state.StatusLen])
+    json.ObjEnd(&mut w, buf[0..2048])
+    let _ = http.WriteJSON(conn, 200, buf[0..w.pos])
+}
+
+func handle_api_race_promote(conn: i32, req: &http.Request, race_id: str, races_dir: str, promote_root: str) uses /net:rw, /fs:rw, /proc:exec, /env:ro, /rand:ro {
+    if !ui_check_mutation_auth(conn, req) { return }
+    if !ValidSafeID(race_id) {
+        let _ = http.WriteJSON(conn, 400, b"{\"error\":\"invalid_race_id\"}")
+        return
+    }
+    if !LoadRace(races_dir, race_id, &mut g_ui_race_tmp) {
+        let _ = http.WriteJSON(conn, 404, b"{\"error\":\"race_not_found\"}")
+        return
+    }
+    var exp_rev = -1i64
+    if !ui_extract_expected_rev(req.body, &mut exp_rev) {
+        let _ = http.WriteJSON(conn, 400, b"{\"error\":\"missing_expected_revision\"}")
+        return
+    }
+    if exp_rev != (g_ui_race_tmp.Revision as i64) {
+        ui_send_rev_conflict(conn, exp_rev, g_ui_race_tmp.Revision)
+        return
+    }
+    if g_ui_race_tmp.Promoted {
+        let _ = http.WriteJSON(conn, 409, b"{\"error\":\"already_promoted\"}")
+        return
+    }
+    let win_ws = str.from_bytes(g_ui_race_tmp.WinnerWs[0..g_ui_race_tmp.WinnerWsLen])
+    if !engine.ValidWsName(win_ws) {
+        let _ = http.WriteJSON(conn, 409, b"{\"error\":\"no_promotable_winner_workspace\"}")
+        return
+    }
+    let state_dir = str.from_bytes(g_ui_race_tmp.StateDir[0..g_ui_race_tmp.StateDirLen])
+    if !IsSafeDirPath(state_dir) {
+        let _ = http.WriteJSON(conn, 403, b"{\"error\":\"unsafe_state_dir\"}")
+        return
+    }
+
+    // Resolve target directory: body override -> race.TargetDir -> race.BaseDir.
+    var tgt_b: [512]u8
+    var tgt_len = 0usize
+    let tf = json.Field(req.body, b"target")
+    if tf.err == 0 {
+        let raw_t = req.body[tf.val.start..tf.val.end]
+        if raw_t.len < 2 || raw_t[0] != 34u8 {
+            let _ = http.WriteJSON(conn, 400, b"{\"error\":\"invalid_target_field\"}")
+            return
+        }
+        let ur = json.UnescapeString(raw_t, tgt_b[0..512])
+        if ur.err != 0 || ur.val.len == 0 {
+            let _ = http.WriteJSON(conn, 400, b"{\"error\":\"invalid_target_field\"}")
+            return
+        }
+        tgt_len = ur.val.len
+    } else if g_ui_race_tmp.TargetDirLen > 0 {
+        tgt_len = u_copy(tgt_b[0..512], g_ui_race_tmp.TargetDir[0..g_ui_race_tmp.TargetDirLen])
+    } else {
+        tgt_len = u_copy(tgt_b[0..512], g_ui_race_tmp.BaseDir[0..g_ui_race_tmp.BaseDirLen])
+    }
+    let tgt_str = str.from_bytes(tgt_b[0..tgt_len])
+    if !IsSafePromotePath(tgt_str, promote_root) {
+        let _ = http.WriteJSON(conn, 403, b"{\"error\":\"unsafe_target_path\"}")
+        return
+    }
+
+    let cells_bin = engine.FindCellsBin(g_ui_cells_bin[0..512])
+    if cells_bin.len == 0 {
+        let _ = http.WriteJSON(conn, 500, b"{\"error\":\"cells_binary_not_found\"}")
+        return
+    }
+    var apply_n = 0usize
+    let arc = engine.WsApply(cells_bin, state_dir, win_ws, tgt_str, g_ui_apply_out[0..g_ui_apply_out.len], &mut apply_n)
+    if arc != 0 {
+        var ew = json.JsonInit(2048)
+        var ebuf: [2048]u8
+        json.ObjBegin(&mut ew, ebuf[0..2048])
+        json.Key(&mut ew, ebuf[0..2048], b"error")
+        json.StrVal(&mut ew, ebuf[0..2048], b"ws_apply_failed")
+        json.Key(&mut ew, ebuf[0..2048], b"exit_code")
+        json.I64Val(&mut ew, ebuf[0..2048], arc as i64)
+        var msg_n = apply_n
+        if msg_n > 512 { msg_n = 512 }
+        json.Key(&mut ew, ebuf[0..2048], b"detail")
+        json.StrVal(&mut ew, ebuf[0..2048], g_ui_apply_out[0..msg_n])
+        json.ObjEnd(&mut ew, ebuf[0..2048])
+        let _ = http.WriteJSON(conn, 500, ebuf[0..ew.pos])
+        return
+    }
+
+    g_ui_race_tmp.Promoted = true
+    g_ui_race_tmp.Revision = g_ui_race_tmp.Revision + 1u64
+    g_ui_race_tmp.TargetDirLen = u_copy(g_ui_race_tmp.TargetDir[0..512], tgt_b[0..tgt_len])
+    g_ui_race_tmp.WinnerWsLen = 0
+    if !SaveRaceAtomic(races_dir, &g_ui_race_tmp) {
+        let _ = http.WriteJSON(conn, 500, b"{\"error\":\"race_persist_failed\"}")
+        return
+    }
+    // Remove promoted CoW workspace so zero workspaces linger after UI promotion.
+    var rm_n = 0usize
+    let _ = engine.WsRm(cells_bin, state_dir, win_ws, g_ui_apply_out[0..4096], &mut rm_n)
+
+    var w = json.JsonInit(2048)
+    var buf: [2048]u8
+    json.ObjBegin(&mut w, buf[0..2048])
+    json.Key(&mut w, buf[0..2048], b"ok")
+    json.BoolVal(&mut w, buf[0..2048], true)
+    json.Key(&mut w, buf[0..2048], b"race_id")
+    json.StrVal(&mut w, buf[0..2048], g_ui_race_tmp.RaceID[0..g_ui_race_tmp.RaceIDLen])
+    json.Key(&mut w, buf[0..2048], b"winner")
+    json.StrVal(&mut w, buf[0..2048], g_ui_race_tmp.Winner[0..g_ui_race_tmp.WinnerLen])
+    json.Key(&mut w, buf[0..2048], b"target")
+    json.StrVal(&mut w, buf[0..2048], tgt_b[0..tgt_len])
+    json.Key(&mut w, buf[0..2048], b"promoted")
+    json.BoolVal(&mut w, buf[0..2048], true)
+    json.Key(&mut w, buf[0..2048], b"revision")
+    json.U64Val(&mut w, buf[0..2048], g_ui_race_tmp.Revision)
+    json.ObjEnd(&mut w, buf[0..2048])
+    let _ = http.WriteJSON(conn, 200, buf[0..w.pos])
+}
+
+func write_snapshot_json(runs_dir: str, races_dir: str, plan_hash: []u8, mut dst: []mut u8) -> usize uses /fs:rw {
+    ui_load_cluster(runs_dir)
+    let cn = cluster.WriteStatusJSON(&g_ui_cluster, g_ui_cluster_json[0..g_ui_cluster_json.len])
+    let cslice = g_ui_cluster_json[0..cn]
+
+    let run_cnt = ListRunIDs(runs_dir, g_ui_ev_ids[0..32], g_ui_ev_lens[0..32])
+    var total_burn = 0i64
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"draining")
+    json.BoolVal(&mut w, dst, g_draining)
+    json.Key(&mut w, dst, b"run_count")
+    json.U64Val(&mut w, dst, count_runs(runs_dir))
+    json.Key(&mut w, dst, b"plan")
+    json.StrVal(&mut w, dst, plan_hash)
+    json.Key(&mut w, dst, b"recent_runs")
+    json.ArrBegin(&mut w, dst)
+    for ri in 0usize..run_cnt {
+        let rid = str.from_bytes(g_ui_ev_ids[ri][0..g_ui_ev_lens[ri]])
+        if !journal.LoadState(runs_dir, rid, &mut g_ui_ev_st) { continue }
+        total_burn = total_burn + g_ui_ev_st.TotalCostMicros
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"run_id")
+        json.StrVal(&mut w, dst, g_ui_ev_st.RunID[0..g_ui_ev_st.RunIDLen])
+        json.Key(&mut w, dst, b"status")
+        json.StrVal(&mut w, dst, g_ui_ev_st.Status[0..g_ui_ev_st.StatusLen])
+        json.Key(&mut w, dst, b"revision")
+        json.U64Val(&mut w, dst, g_ui_ev_st.Revision)
+        json.Key(&mut w, dst, b"cost_micros")
+        json.I64Val(&mut w, dst, g_ui_ev_st.TotalCostMicros)
+        if g_ui_ev_st.WaitingNodeLen > 0 {
+            json.Key(&mut w, dst, b"waiting_node_id")
+            json.StrVal(&mut w, dst, g_ui_ev_st.WaitingNode[0..g_ui_ev_st.WaitingNodeLen])
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+
+    let race_cnt = ListRaceIDs(races_dir, g_ui_ev_ids[0..32], g_ui_ev_lens[0..32])
+    json.Key(&mut w, dst, b"race_count")
+    json.U64Val(&mut w, dst, race_cnt as u64)
+    json.Key(&mut w, dst, b"recent_races")
+    json.ArrBegin(&mut w, dst)
+    for ci in 0usize..race_cnt {
+        let rcid = str.from_bytes(g_ui_ev_ids[ci][0..g_ui_ev_lens[ci]])
+        if !LoadRace(races_dir, rcid, &mut g_ui_ev_rc) { continue }
+        total_burn = total_burn + g_ui_ev_rc.SpentMicros
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"race_id")
+        json.StrVal(&mut w, dst, g_ui_ev_rc.RaceID[0..g_ui_ev_rc.RaceIDLen])
+        json.Key(&mut w, dst, b"status")
+        json.StrVal(&mut w, dst, g_ui_ev_rc.Status[0..g_ui_ev_rc.StatusLen])
+        json.Key(&mut w, dst, b"agent")
+        json.StrVal(&mut w, dst, g_ui_ev_rc.Agent[0..g_ui_ev_rc.AgentLen])
+        json.Key(&mut w, dst, b"winner")
+        json.StrVal(&mut w, dst, g_ui_ev_rc.Winner[0..g_ui_ev_rc.WinnerLen])
+        json.Key(&mut w, dst, b"promoted")
+        json.BoolVal(&mut w, dst, g_ui_ev_rc.Promoted)
+        json.Key(&mut w, dst, b"revision")
+        json.U64Val(&mut w, dst, g_ui_ev_rc.Revision)
+        json.Key(&mut w, dst, b"budget_micros")
+        json.I64Val(&mut w, dst, g_ui_ev_rc.BudgetMicros)
+        json.Key(&mut w, dst, b"spent_micros")
+        json.I64Val(&mut w, dst, g_ui_ev_rc.SpentMicros)
+        json.Key(&mut w, dst, b"branches")
+        json.U64Val(&mut w, dst, g_ui_ev_rc.CandCount as u64)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+
+    var usd_b: [48]u8
+    let usd_n = FormatMicrosUSD(total_burn, usd_b[0..48])
+    json.Key(&mut w, dst, b"total_burn_micros")
+    json.I64Val(&mut w, dst, total_burn)
+    json.Key(&mut w, dst, b"total_burn_usd")
+    json.StrVal(&mut w, dst, usd_b[0..usd_n])
+
+    json.Key(&mut w, dst, b"vm_pool")
+    let vpf = json.Field(cslice, b"vm_pool")
+    if vpf.err == 0 && (cslice[vpf.val.start] == 123u8 || cslice[vpf.val.start] == 91u8) {
+        w.pos = w.pos + u_copy(dst[w.pos..dst.len], cslice[vpf.val.start..vpf.val.end])
+    } else {
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"enabled")
+        json.BoolVal(&mut w, dst, false)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
 func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, redact_labels: bool) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
@@ -556,6 +993,31 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
         return 1
     }
     let listener = ln.val
+    ui_init_csrf()
+    if g_ui_auth_token_len == 0 {
+        let env_tok = env.GetOr("EUSOCIA_UI_TOKEN", "")
+        if env_tok.len > 0 {
+            g_ui_auth_token_len = u_copy(g_ui_auth_token[0..128], env_tok.as_bytes())
+        }
+    }
+    var proot_buf: [512]u8
+    var join_b: [512]u8
+    var promote_root = ""
+    if g_ui_promote_root_len > 0 && g_ui_promote_root[0] == 47u8 {
+        promote_root = str.from_bytes(g_ui_promote_root[0..g_ui_promote_root_len])
+    } else {
+        let cwd = proc.cell_here(proot_buf[0..512])
+        if g_ui_promote_root_len > 0 && !bytes_eq(g_ui_promote_root[0..g_ui_promote_root_len], b".") {
+            let joined = ui_join(cwd, g_ui_promote_root[0..g_ui_promote_root_len], join_b[0..512])
+            let n = u_copy(proot_buf[0..512], joined.as_bytes())
+            promote_root = str.from_bytes(proot_buf[0..n])
+        } else {
+            promote_root = cwd
+        }
+    }
+    var rdir_buf: [512]u8
+    let races_dir = ui_resolve_races_dir(runs_dir, rdir_buf[0..512])
+
     var phash: [64]u8
     let phlen = ir.SemanticHash(p, phash[0..64])
     println("eusocia control center: http://{}/", listen_addr)
@@ -575,50 +1037,96 @@ func Serve(listen_addr: str, p: &ir.Program, source_path: str, runs_dir: str, re
             let mn = write_manifest(resp_buf[0..resp_buf.len], "/mcp")
             let _ = http.WriteJSON(conn, 200, resp_buf[0..mn])
         } else if ps == "/mcp" && req.method == http.Method.Post {
+            // Defend POST /mcp against cross-origin browser CSRF (including CORS simple requests).
+            let mcp_origin = http.RequestHeader(req.raw, req.raw.len, b"Origin") ?? b""
+            let mcp_host = http.RequestHeader(req.raw, req.raw.len, b"Host") ?? b""
+            if mcp_origin.len > 0 {
+                if !ui_origin_matches_host(mcp_origin, mcp_host) {
+                    let _ = http.WriteJSON(conn, 403, b"{\"error\":\"origin_mismatch\"}")
+                    net.close(conn)
+                    continue
+                }
+                let mcp_ct = http.RequestHeader(req.raw, req.raw.len, b"Content-Type") ?? b""
+                if !ui_content_type_is_json(mcp_ct) {
+                    let _ = http.WriteJSON(conn, 415, b"{\"error\":\"unsupported_content_type\"}")
+                    net.close(conn)
+                    continue
+                }
+            }
+            if g_ui_auth_token_len > 0 {
+                let auth = http.RequestHeader(req.raw, req.raw.len, b"Authorization") ?? b""
+                if auth.len < 8 || !bytes_eq(auth[0..7], b"Bearer ") || !crypto.ConstantTimeEq(auth[7..auth.len], g_ui_auth_token[0..g_ui_auth_token_len]) {
+                    let _ = http.WriteJSON(conn, 401, b"{\"error\":\"unauthorized\"}")
+                    net.close(conn)
+                    continue
+                }
+            }
             handle_mcp(conn, req.body, p, source_path, runs_dir, phash[0..phlen], redact_labels)
+        } else if str.starts_with(ps, "/api/runs/") && str.ends_with(ps, "/approve") {
+            if req.method != http.Method.Post {
+                let _ = http.WriteJSON(conn, 405, b"{\"error\":\"method_not_allowed\"}")
+            } else {
+                let rid = str.slice(ps, 10, ps.len - 8)
+                handle_api_run_approve(conn, &req, rid, runs_dir)
+            }
+        } else if str.starts_with(ps, "/api/races/") && str.ends_with(ps, "/promote") {
+            if req.method != http.Method.Post {
+                let _ = http.WriteJSON(conn, 405, b"{\"error\":\"method_not_allowed\"}")
+            } else {
+                let rcid = str.slice(ps, 11, ps.len - 8)
+                handle_api_race_promote(conn, &req, rcid, races_dir, promote_root)
+            }
+        } else if ps == "/api/overview" {
+            let sn = write_snapshot_json(runs_dir, races_dir, phash[0..phlen], resp_buf[0..resp_buf.len])
+            let _ = http.WriteJSON(conn, 200, resp_buf[0..sn])
+        } else if ps == "/api/races" {
+            let rcnt = ListRaceIDs(races_dir, g_ui_ev_ids[0..32], g_ui_ev_lens[0..32])
+            var w = json.JsonInit(resp_buf.len)
+            json.ObjBegin(&mut w, resp_buf[0..resp_buf.len])
+            json.Key(&mut w, resp_buf[0..resp_buf.len], b"races")
+            json.ArrBegin(&mut w, resp_buf[0..resp_buf.len])
+            var emitted = 0usize
+            for ci in 0usize..rcnt {
+                let rcid = str.from_bytes(g_ui_ev_ids[ci][0..g_ui_ev_lens[ci]])
+                if !LoadRace(races_dir, rcid, &mut g_ui_ev_rc) { continue }
+                let rn = WriteRaceJSON(&g_ui_ev_rc, g_ui_ev_buf[0..g_ui_ev_buf.len])
+                if rn > 0 {
+                    if emitted > 0 && w.pos < resp_buf.len { resp_buf[w.pos] = 44u8; w.pos = w.pos + 1 }
+                    w.pos = w.pos + u_copy(resp_buf[w.pos..resp_buf.len], g_ui_ev_buf[0..rn])
+                    emitted = emitted + 1
+                }
+            }
+            json.ArrEnd(&mut w, resp_buf[0..resp_buf.len])
+            json.ObjEnd(&mut w, resp_buf[0..resp_buf.len])
+            let _ = http.WriteJSON(conn, 200, resp_buf[0..w.pos])
         } else if ps == "/events" {
-            var w = json.JsonInit(4096)
             let ev_pre = b"event: snapshot\ndata: "
-            var ev_buf: [4096]u8
-            var ep = u_copy(ev_buf[0..4096], ev_pre)
-            json.ObjBegin(&mut w, ev_buf[ep..4096])
-            json.Key(&mut w, ev_buf[ep..4096], b"draining")
-            json.BoolVal(&mut w, ev_buf[ep..4096], g_draining)
-            json.Key(&mut w, ev_buf[ep..4096], b"run_count")
-            json.U64Val(&mut w, ev_buf[ep..4096], count_runs(runs_dir))
-            json.Key(&mut w, ev_buf[ep..4096], b"plan")
-            json.StrVal(&mut w, ev_buf[ep..4096], phash[0..phlen])
-            json.ObjEnd(&mut w, ev_buf[ep..4096])
-            ep = ep + w.pos
-            ep = ep + u_copy(ev_buf[ep..4096], b"\n\n")
-            let _ = http.SendBytes(conn, 200, b"text/event-stream; charset=utf-8", b"Cache-Control: no-cache\r\n", ev_buf[0..ep])
+            var ep = u_copy(resp_buf[0..resp_buf.len], ev_pre)
+            let sn = write_snapshot_json(runs_dir, races_dir, phash[0..phlen], resp_buf[ep..resp_buf.len - 4])
+            ep = ep + sn
+            ep = ep + u_copy(resp_buf[ep..resp_buf.len], b"\n\n")
+            let _ = http.SendBytes(conn, 200, b"text/event-stream; charset=utf-8", b"Cache-Control: no-cache\r\n", resp_buf[0..ep])
         } else if ps == "/healthz" {
             let _ = http.WriteJSON(conn, 200, b"{\"ok\":true}")
         } else if serve_static_asset(conn, ps) {
             let _ = ps
         } else {
-            var cdir_b: [512]u8
-            var cp = 0usize
-            if str.ends_with(runs_dir, "/runs") {
-                cp = u_copy(cdir_b[0..512], str.slice(runs_dir, 0, runs_dir.len - 5).as_bytes())
-            } else {
-                cp = u_copy(cdir_b[0..512], runs_dir.as_bytes())
-            }
-            cp = cp + u_copy(cdir_b[cp..512], b"/cluster")
-            let _ = cluster.LoadOrInit(str.from_bytes(cdir_b[0..cp]), &mut g_ui_cluster)
+            ui_load_cluster(runs_dir)
             var hdr_b: [1024]u8
             var hdr_n = 0usize
-            let hn = RenderControlCenterPage(
+            let hn = RenderControlCenterPageLive(
                 req_buf[0..req_buf.len],
                 req.headersOff,
                 ps,
                 p,
                 phash[0..phlen],
                 runs_dir,
+                races_dir,
                 count_runs(runs_dir),
                 g_draining,
                 cluster.CellProbeLandlockABI(),
                 &g_ui_cluster,
+                g_ui_csrf[0..g_ui_csrf_len],
                 resp_buf[0..resp_buf.len],
                 hdr_b[0..1024],
                 &mut hdr_n,

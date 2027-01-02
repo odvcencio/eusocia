@@ -1,22 +1,32 @@
 // Shimu-powered SSR + partial-navigation Control Center UI for Eusocia & Kudanetes (k8d).
-// Uses shimu.web.style, shimu.web.nav, and std.web escaping for safe CSP-clean HTML.
+// Uses shimu.web.style, shimu.web.nav, and std.web escaping for safe reactive HTML
+// with live SSE (/events), warm-VM pool telemetry, micro-USD burn gauge, /races
+// side-by-side CoW diffs, and CSRF/revision-guarded approve & promote actions.
 pkg ui
 
 import (
     kudanetes.cluster
     eusocia.ir
+    eusocia.journal
     shimu.web.nav
     shimu.web.style
+    std.json
     std.text
     std.web
 )
 
 var g_shimu_css: [16384]u8
 var g_shimu_json: [32768]u8
+var g_shimu_run_ids: [32][64]u8
+var g_shimu_run_lens: [32]usize
+var g_shimu_race_ids: [32][64]u8
+var g_shimu_race_lens: [32]usize
+var g_shimu_run_st: journal.RunState
+var g_shimu_race_rec: RaceRecord
 
 func ui_build_css() -> usize {
-    let layout_css = b"body{font:15px/1.55 system-ui,-apple-system,sans-serif;color:#17221b;background:#f5f7f5;margin:0}header{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1rem 1.5rem;border-bottom:1px solid #d5ddd6;background:#fff}nav{display:flex;flex-wrap:wrap;gap:1rem}main{max-width:1100px;margin:0 auto;padding:1.5rem}footer{max-width:1100px;margin:2rem auto 0;padding:1rem 1.5rem;border-top:1px solid #d5ddd6;display:flex;justify-content:space-between;gap:1rem;color:#4a5a50;font-size:.9rem}.brand{font-weight:700;color:#17221b;text-decoration:none;display:inline-flex;align-items:center;gap:.45rem}.eyebrow{font:600 .78rem/1.3 ui-monospace,monospace;text-transform:uppercase;color:#2354cc}"
-    let page_css = b".k8d-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin:1.5rem 0}.k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem}.k8d-kpi{font:700 2rem/1.1 system-ui;color:#2354cc;margin:.25rem 0}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}.k8d-tbl{width:100%;border-collapse:collapse;margin:1rem 0;font-size:.95rem}.k8d-tbl th,.k8d-tbl td{padding:.55rem .75rem;border-bottom:1px solid #d5ddd6;text-align:left}.k8d-pill{display:inline-block;padding:.15rem .55rem;border-radius:99px;font:600 .78rem/1.3 ui-monospace,monospace;background:#e4edff;color:#183890}.k8d-pill-warn{background:#ffeed8;color:#9b3613}"
+    let layout_css = b"body{font:15px/1.55 system-ui,-apple-system,sans-serif;color:#17221b;background:#f5f7f5;margin:0}header{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1rem 1.5rem;border-bottom:1px solid #d5ddd6;background:#fff}nav{display:flex;flex-wrap:wrap;gap:1rem}main{max-width:1180px;margin:0 auto;padding:1.5rem}footer{max-width:1180px;margin:2rem auto 0;padding:1rem 1.5rem;border-top:1px solid #d5ddd6;display:flex;justify-content:space-between;gap:1rem;color:#4a5a50;font-size:.9rem}.brand{font-weight:700;color:#17221b;text-decoration:none;display:inline-flex;align-items:center;gap:.45rem}.eyebrow{font:600 .78rem/1.3 ui-monospace,monospace;text-transform:uppercase;color:#2354cc}"
+    let page_css = b".k8d-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin:1.25rem 0}.k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem;margin-bottom:1rem}.k8d-kpi{font:700 1.85rem/1.15 system-ui;color:#2354cc;margin:.25rem 0}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:.85rem 1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace;max-height:360px}.k8d-tbl{width:100%;border-collapse:collapse;margin:.75rem 0;font-size:.92rem}.k8d-tbl th,.k8d-tbl td{padding:.5rem .7rem;border-bottom:1px solid #d5ddd6;text-align:left;vertical-align:top}.k8d-pill{display:inline-block;padding:.15rem .55rem;border-radius:99px;font:600 .76rem/1.3 ui-monospace,monospace;background:#e4edff;color:#183890}.k8d-pill-ok{background:#daf5e4;color:#146336}.k8d-pill-warn{background:#ffeed8;color:#9b3613}.k8d-pill-err{background:#fde2e2;color:#991b1b}.k8d-meter{height:10px;background:#e5ece6;border-radius:99px;overflow:hidden;margin:.45rem 0}.k8d-meter>span{display:block;height:100%;background:#2354cc}.k8d-diff-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem;margin:.75rem 0}.k8d-btn{font:600 .82rem/1.2 system-ui;padding:.45rem .85rem;border-radius:8px;border:1px solid #2354cc;background:#2354cc;color:#fff;cursor:pointer;margin-right:.4rem}.k8d-btn-alt{background:#fff;color:#991b1b;border-color:#d98a8a}.k8d-btn:disabled{opacity:.5;cursor:not-allowed}.k8d-live{font:600 .78rem/1.2 ui-monospace,monospace;color:#146336}"
     var n = style.Layers(g_shimu_css[0..16384], layout_css, page_css)
     n = web.CssToken(g_shimu_css[0..16384], n, b"k8d", b"accent", b"#2354cc")
     n = web.CssRule(g_shimu_css[0..16384], n, b"k8d", b"badge", b"letter-spacing", b"0.08em")
@@ -29,6 +39,206 @@ func put_i64_html(mut out: []mut u8, pos: usize, v: i64) -> usize {
     return text.Put(out, pos, s)
 }
 
+func put_usd_html(mut out: []mut u8, pos: usize, micros: i64) -> usize {
+    var ub: [48]u8
+    let un = FormatMicrosUSD(micros, ub[0..48])
+    return web.Escaped(out, pos, ub[0..un])
+}
+
+func put_status_pill(mut out: []mut u8, pos: usize, status: []u8) -> usize {
+    var p = pos
+    if bytes_eq(status, b"ok") {
+        p = text.Put(out, p, b"<span class='k8d-pill k8d-pill-ok'>")
+    } else if bytes_eq(status, b"waiting") || bytes_eq(status, b"running") {
+        p = text.Put(out, p, b"<span class='k8d-pill k8d-pill-warn'>")
+    } else if bytes_eq(status, b"domain_failed") || bytes_eq(status, b"budget_exceeded") || bytes_eq(status, b"canceled") {
+        p = text.Put(out, p, b"<span class='k8d-pill k8d-pill-err'>")
+    } else {
+        p = text.Put(out, p, b"<span class='k8d-pill'>")
+    }
+    if status.len > 0 {
+        p = web.Escaped(out, p, status)
+    } else {
+        p = text.Put(out, p, b"unknown")
+    }
+    return text.Put(out, p, b"</span>")
+}
+
+func put_burn_pct(spent: i64, budget: i64) -> i64 {
+    if budget <= 0 { return 0 }
+    if spent <= 0 { return 0 }
+    var pct = (spent * 100i64) / budget
+    if pct > 100 { pct = 100 }
+    return pct
+}
+
+func write_shell_head(mut out: []mut u8, partial: bool, route_path: str, title: []u8, csrf_token: []u8) -> usize {
+    var n = 0usize
+    if partial {
+        n = text.Put(out, n, b"<title>")
+        n = web.Escaped(out, n, title)
+        n = text.Put(out, n, b"</title><main id='main' tabindex='-1'>")
+        return n
+    }
+    let css_n = ui_build_css()
+    n = text.Put(out, n, b"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>")
+    if csrf_token.len > 0 {
+        n = text.Put(out, n, b"<meta name='eusocia-csrf' content='")
+        n = web.Escaped(out, n, csrf_token)
+        n = text.Put(out, n, b"'>")
+    }
+    n = text.Put(out, n, b"<title>")
+    n = web.Escaped(out, n, title)
+    n = text.Put(out, n, b"</title><style>")
+    n = text.Put(out, n, g_shimu_css[0..css_n])
+    n = text.Put(out, n, b"</style></head><body><header><a href='/' data-shimu-link class='brand'><svg width='26' height='26' viewBox='0 0 26 26' aria-hidden='true'><path fill='#2354cc' d='M13 0 26 13 13 26 0 13Z'/><path fill='#9bc8ff' d='M13 0 26 13 10 16Z'/></svg>Eusocia</a><nav aria-label='Primary'>")
+    n = nav.Link(out, n, b"/", b"Overview", route_path == "/", true)
+    n = nav.Link(out, n, b"/cluster", b"Cluster (k8d)", route_path == "/cluster", true)
+    n = nav.Link(out, n, b"/runs", b"Runs", route_path == "/runs", true)
+    n = nav.Link(out, n, b"/races", b"Races", route_path == "/races", true)
+    n = nav.Link(out, n, b"/webmcp.json", b"WebMCP", false, false)
+    n = text.Put(out, n, b"</nav><span id='sse-badge' class='k8d-live'>SSE live</span></header><main id='main' tabindex='-1'>")
+    return n
+}
+
+func write_shell_foot(mut out: []mut u8, pos: usize, partial: bool) -> usize {
+    var n = pos
+    if partial {
+        return text.Put(out, n, b"</main>")
+    }
+    n = text.Put(out, n, b"</main><footer><span>Eusocia v0.13.0 + Kudanetes (k8d)</span><span>Rendered by Shimu v0.11.0 &middot; pure Kuda &middot; live SSE</span></footer>")
+    // Minimal vanilla reactive bridge (zero framework): SSE /events updates + CSRF-guarded approve/promote actions.
+    n = text.Put(out, n, b"<script>(function(){var m=document.querySelector('meta[name=\"eusocia-csrf\"]');var csrf=m?m.getAttribute('content'):'';if(window.EventSource){try{var es=new EventSource('/events');es.addEventListener('snapshot',function(ev){try{var d=JSON.parse(ev.data);var rc=document.getElementById('kpi-runs');if(rc&&d.run_count!==undefined)rc.textContent=d.run_count;var rcc=document.getElementById('kpi-races');if(rcc&&d.race_count!==undefined)rcc.textContent=d.race_count;var bg=document.getElementById('kpi-burn');if(bg&&d.total_burn_usd)bg.textContent=d.total_burn_usd;var sb=document.getElementById('sse-badge');if(sb)sb.textContent='SSE connected';}catch(e){}});}catch(e){}}document.addEventListener('click',function(ev){var b=ev.target.closest('[data-action]');if(!b)return;var act=b.getAttribute('data-action');var rev=parseInt(b.getAttribute('data-rev')||'0',10);if(act==='approve'||act==='reject'){var rid=b.getAttribute('data-run-id');b.disabled=true;fetch('/api/runs/'+encodeURIComponent(rid)+'/approve',{method:'POST',headers:{'Content-Type':'application/json','X-Eusocia-CSRF':csrf},body:JSON.stringify({decision:act,expected_revision:rev})}).then(function(r){return r.json()}).then(function(){location.reload()}).catch(function(){b.disabled=false});}else if(act==='promote'){var raceId=b.getAttribute('data-race-id');b.disabled=true;fetch('/api/races/'+encodeURIComponent(raceId)+'/promote',{method:'POST',headers:{'Content-Type':'application/json','X-Eusocia-CSRF':csrf},body:JSON.stringify({expected_revision:rev})}).then(function(r){return r.json()}).then(function(){location.reload()}).catch(function(){b.disabled=false});}});})();</script></body></html>")
+    return n
+}
+
+func write_cluster_page_body(mut out: []mut u8, pos: usize, landlock_abi: i32, ct: &cluster.Tables) -> usize {
+    var n = pos
+    n = text.Put(out, n, b"<div class='eyebrow'>Kudanetes &middot; deltadb v0.9.0 &middot; pure Kuda 0.25.0</div><h1 style='font-size:2.4rem'>Cluster Topology &amp; Warm-VM Pool</h1>")
+    let sn = cluster.WriteStatusJSON(ct, g_shimu_json[0..g_shimu_json.len])
+    let status_slice = g_shimu_json[0..sn]
+    n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Cell Sandbox (<code>landlock_abi</code>)</div><div class='k8d-kpi'>")
+    n = put_i64_html(out, n, landlock_abi as i64)
+    n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Warm-VM Pool (<code>vm_pool</code>)</div>")
+    let vpf = json.Field(status_slice, b"vm_pool")
+    if vpf.err == 0 {
+        n = text.Put(out, n, b"<pre class='k8d-pre'>")
+        n = web.Escaped(out, n, status_slice[vpf.val.start..vpf.val.end])
+        n = text.Put(out, n, b"</pre>")
+    } else {
+        n = text.Put(out, n, b"<p>Start cluster with <code>eusocia cluster up --vm-pool</code> for 15-20ms warm KVM microVMs.</p>")
+    }
+    n = text.Put(out, n, b"</div><div class='k8d-card'><div>Scoped Worker Tokens</div><p>Mint least-privilege tokens via <code>kudanetes token-mint --token &lt;MASTER&gt; --role worker --subject &lt;ID&gt; --ttl 3600</code>.</p></div></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Status</strong><pre class='k8d-pre'>")
+    n = web.Escaped(out, n, status_slice)
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Nodes</strong><pre class='k8d-pre'>")
+    let nn = cluster.WriteResourceJSON(ct, "nodes", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..nn])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Worker Pools</strong><pre class='k8d-pre'>")
+    let pn = cluster.WriteResourceJSON(ct, "pools", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..pn])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Actors &amp; Sandboxes</strong><pre class='k8d-pre'>")
+    let an = cluster.WriteResourceJSON(ct, "actors", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..an])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Gateways (Egress &amp; Budgets)</strong><pre class='k8d-pre'>")
+    let gn = cluster.WriteResourceJSON(ct, "gateways", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..gn])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Watch Events</strong><pre class='k8d-pre'>")
+    let en = cluster.WriteEventsJSON(0u64, g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..en])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Recent Cluster Events</strong><pre class='k8d-pre'>")
+    var last_ce_id = 0u64
+    let cen = cluster.WriteClusterEventsJSON(0u64, 50usize, g_shimu_json[0..g_shimu_json.len], &mut last_ce_id)
+    n = web.Escaped(out, n, g_shimu_json[0..cen])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Job Steps</strong><pre class='k8d-pre'>")
+    let stn = cluster.WriteResourceJSON(ct, "steps", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..stn])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>CronJobs</strong><pre class='k8d-pre'>")
+    let crn = cluster.WriteResourceJSON(ct, "crons", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..crn])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Artifacts</strong><pre class='k8d-pre'>")
+    let arn = cluster.WriteResourceJSON(ct, "artifacts", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..arn])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Webhooks</strong><pre class='k8d-pre'>")
+    let whn = cluster.WriteResourceJSON(ct, "webhooks", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..whn])
+    n = text.Put(out, n, b"</pre></div>")
+
+    n = text.Put(out, n, b"<div class='k8d-card'><strong>Built-in OCI Registry</strong><pre class='k8d-pre'>")
+    let imn = cluster.WriteResourceJSON(ct, "images", g_shimu_json[0..g_shimu_json.len])
+    n = web.Escaped(out, n, g_shimu_json[0..imn])
+    n = text.Put(out, n, b"</pre></div>")
+    return n
+}
+
+func write_overview_body(mut out: []mut u8, pos: usize, p: &ir.Program, plan_hash: []u8, run_count: u64, race_count: u64, total_burn_micros: i64, draining: bool) -> usize {
+    var n = pos
+    n = text.Put(out, n, b"<div class='eyebrow'>Pure Kuda 0.25.0 &middot; Shimu SSR Control Plane</div><h1 style='font-size:2.6rem'>")
+    let pname = ir.GetBytes(p, p.Metadata.Name)
+    if pname.len > 0 { n = web.Escaped(out, n, pname) }
+    else { n = text.Put(out, n, b"Workflow") }
+    n = text.Put(out, n, b"</h1><p>Semantic Plan Hash: <code>")
+    n = web.Escaped(out, n, plan_hash)
+    n = text.Put(out, n, b"</code></p><div class='k8d-grid'>")
+    n = text.Put(out, n, b"<div class='k8d-card'><div>DAG Nodes</div><div class='k8d-kpi'>")
+    n = put_i64_html(out, n, p.NodeCount as i64)
+    n = text.Put(out, n, b"</div></div>")
+    n = text.Put(out, n, b"<div class='k8d-card'><div>Persisted Runs</div><div id='kpi-runs' class='k8d-kpi'>")
+    n = put_i64_html(out, n, run_count as i64)
+    n = text.Put(out, n, b"</div></div>")
+    n = text.Put(out, n, b"<div class='k8d-card'><div>CoW Races</div><div id='kpi-races' class='k8d-kpi'>")
+    n = put_i64_html(out, n, race_count as i64)
+    n = text.Put(out, n, b"</div></div>")
+    n = text.Put(out, n, b"<div class='k8d-card'><div>Micro-USD Burn Gauge</div><div id='kpi-burn' class='k8d-kpi'>")
+    n = put_usd_html(out, n, total_burn_micros)
+    n = text.Put(out, n, b"</div></div>")
+    n = text.Put(out, n, b"<div class='k8d-card'><div>State</div><div class='k8d-kpi'>")
+    if draining {
+        n = text.Put(out, n, b"<span class='k8d-pill k8d-pill-warn'>draining</span>")
+    } else {
+        n = text.Put(out, n, b"<span class='k8d-pill k8d-pill-ok'>ready</span>")
+    }
+    n = text.Put(out, n, b"</div></div></div>")
+
+    n = text.Put(out, n, b"<h2>Execution Graph</h2><table class='k8d-tbl'><thead><tr><th>Step ID</th><th>Kind</th><th>Label</th></tr></thead><tbody>")
+    for i in 0usize..p.NodeCount {
+        let nd = p.Nodes[i]
+        n = text.Put(out, n, b"<tr><td><code>")
+        n = web.Escaped(out, n, ir.GetBytes(p, nd.ID))
+        n = text.Put(out, n, b"</code></td><td><span class='k8d-pill'>")
+        n = web.Escaped(out, n, ir.GetBytes(p, nd.KindName))
+        n = text.Put(out, n, b"</span></td><td>")
+        n = web.Escaped(out, n, ir.GetBytes(p, nd.Label))
+        n = text.Put(out, n, b"</td></tr>")
+    }
+    n = text.Put(out, n, b"</tbody></table>")
+    n = text.Put(out, n, b"<p>WebMCP: <code>/mcp</code> &middot; Manifest: <a href='/webmcp.json'>/webmcp.json</a> &middot; Live SSE: <a href='/events'>/events</a> &middot; <a href='/runs' data-shimu-link>Runs &amp; Approvals</a> &middot; <a href='/races' data-shimu-link>CoW Races</a> &middot; <a href='/cluster' data-shimu-link>Cluster</a></p>")
+    return n
+}
+
+// RenderControlCenterPage renders the pure (zero-I/O) Control Center HTML for unit tests
+// and embedded previews.
 func RenderControlCenterPage(
     req_raw: []u8,
     headers_off: usize,
@@ -50,143 +260,246 @@ func RenderControlCenterPage(
     var title = b"Eusocia Control Center"
     if route_path == "/cluster" { title = b"Kudanetes Cluster (k8d)" }
     else if route_path == "/runs" { title = b"Eusocia Durable Runs" }
+    else if route_path == "/races" { title = b"Eusocia Speculative CoW Races" }
 
-    var n = 0usize
-    if partial {
-        n = text.Put(out, n, b"<title>")
-        n = web.Escaped(out, n, title)
-        n = text.Put(out, n, b"</title><main id='main' tabindex='-1'>")
-    } else {
-        let css_n = ui_build_css()
-        n = text.Put(out, n, b"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>")
-        n = web.Escaped(out, n, title)
-        n = text.Put(out, n, b"</title><style>")
-        n = text.Put(out, n, g_shimu_css[0..css_n])
-        n = text.Put(out, n, b"</style></head><body><header><a href='/' data-shimu-link class='brand'><svg width='26' height='26' viewBox='0 0 26 26' aria-hidden='true'><path fill='#2354cc' d='M13 0 26 13 13 26 0 13Z'/><path fill='#9bc8ff' d='M13 0 26 13 10 16Z'/></svg>Eusocia</a><nav aria-label='Primary'>")
-        n = nav.Link(out, n, b"/", b"Overview", route_path == "/", true)
-        n = nav.Link(out, n, b"/cluster", b"Cluster (k8d)", route_path == "/cluster", true)
-        n = nav.Link(out, n, b"/runs", b"Runs", route_path == "/runs", true)
-        n = nav.Link(out, n, b"/webmcp.json", b"WebMCP", false, false)
-        n = text.Put(out, n, b"</nav></header><main id='main' tabindex='-1'>")
-    }
-
+    var n = write_shell_head(out, partial, route_path, title, b"")
     if route_path == "/cluster" {
-        n = text.Put(out, n, b"<div class='eyebrow'>Kudanetes &middot; deltadb v0.9.0 &middot; pure Kuda 0.25.0</div><h1 style='font-size:2.6rem'>Cluster Topology</h1>")
-        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Cell Sandbox (<code>landlock_abi</code>)</div><div class='k8d-kpi'>")
-        n = put_i64_html(out, n, landlock_abi as i64)
-        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Scoped Worker Tokens</div><p>Mint least-privilege tokens via <code>kudanetes token-mint --token &lt;MASTER&gt; --role worker --subject &lt;ID&gt; --ttl 3600</code>.</p></div></div>")
-        n = text.Put(out, n, b"<div class='k8d-card'><strong>Status</strong><pre class='k8d-pre'>")
-        let sn = cluster.WriteStatusJSON(ct, g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..sn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Nodes</strong><pre class='k8d-pre'>")
-        let nn = cluster.WriteResourceJSON(ct, "nodes", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..nn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Worker Pools</strong><pre class='k8d-pre'>")
-        let pn = cluster.WriteResourceJSON(ct, "pools", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..pn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Actors &amp; Sandboxes</strong><pre class='k8d-pre'>")
-        let an = cluster.WriteResourceJSON(ct, "actors", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..an])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Gateways (Egress &amp; Budgets)</strong><pre class='k8d-pre'>")
-        let gn = cluster.WriteResourceJSON(ct, "gateways", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..gn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Watch Events</strong><pre class='k8d-pre'>")
-        let en = cluster.WriteEventsJSON(0u64, g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..en])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Recent Cluster Events</strong><pre class='k8d-pre'>")
-        var last_ce_id = 0u64
-        let cen = cluster.WriteClusterEventsJSON(0u64, 50usize, g_shimu_json[0..g_shimu_json.len], &mut last_ce_id)
-        n = web.Escaped(out, n, g_shimu_json[0..cen])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Job Steps</strong><pre class='k8d-pre'>")
-        let stn = cluster.WriteResourceJSON(ct, "steps", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..stn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>CronJobs</strong><pre class='k8d-pre'>")
-        let crn = cluster.WriteResourceJSON(ct, "crons", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..crn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Artifacts</strong><pre class='k8d-pre'>")
-        let arn = cluster.WriteResourceJSON(ct, "artifacts", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..arn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Webhooks</strong><pre class='k8d-pre'>")
-        let whn = cluster.WriteResourceJSON(ct, "webhooks", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..whn])
-        n = text.Put(out, n, b"</pre></div>")
-
-        n = text.Put(out, n, b"<div class='k8d-card' style='margin-top:1rem'><strong>Built-in OCI Registry</strong><pre class='k8d-pre'>")
-        let imn = cluster.WriteResourceJSON(ct, "images", g_shimu_json[0..g_shimu_json.len])
-        n = web.Escaped(out, n, g_shimu_json[0..imn])
-        n = text.Put(out, n, b"</pre></div>")
+        n = write_cluster_page_body(out, n, landlock_abi, ct)
     } else if route_path == "/runs" {
-        n = text.Put(out, n, b"<div class='eyebrow'>Durable Journal Plane</div><h1 style='font-size:2.6rem'>Workflow Runs</h1>")
-        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Persisted Runs</div><div class='k8d-kpi'>")
+        n = text.Put(out, n, b"<div class='eyebrow'>Durable Journal Plane</div><h1 style='font-size:2.4rem'>Workflow Runs &amp; Approval Gates</h1>")
+        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Persisted Runs</div><div id='kpi-runs' class='k8d-kpi'>")
         n = put_i64_html(out, n, run_count as i64)
         n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Runs Directory</div><p><code>")
         n = web.Escaped(out, n, runs_dir.as_bytes())
         n = text.Put(out, n, b"</code></p></div></div>")
-        n = text.Put(out, n, b"<p>Use <code>eusocia status --events &lt;run-id&gt;</code> or WebMCP <code>get_run_events</code> for full journal replay. Live SSE snapshots stream at <a href='/events'>/events</a>.</p>")
+        n = text.Put(out, n, b"<p>Use <code>eusocia status --events &lt;run-id&gt;</code>, <code>eusocia replay &lt;run-id&gt;</code>, or WebMCP <code>get_run_events</code>. Live SSE streams at <a href='/events'>/events</a>.</p>")
+    } else if route_path == "/races" {
+        n = text.Put(out, n, b"<div class='eyebrow'>Zero-Checkout CoW Worktrees &middot; prbot / inu</div><h1 style='font-size:2.4rem'>Speculative CoW Races</h1>")
+        n = text.Put(out, n, b"<p>Launch autonomous races via <code>prbot race --agent inu --races-dir .eusocia/races ...</code> to inspect live branches, side-by-side diffs, micro-USD burn gauge, and one-click promotion here.</p>")
     } else {
-        n = text.Put(out, n, b"<div class='eyebrow'>Pure Kuda 0.25.0 &middot; Shimu SSR Control Plane</div><h1 style='font-size:3rem'>")
-        let pname = ir.GetBytes(p, p.Metadata.Name)
-        if pname.len > 0 {
-            n = web.Escaped(out, n, pname)
-        } else {
-            n = text.Put(out, n, b"Workflow")
+        n = write_overview_body(out, n, p, plan_hash, run_count, 0u64, 0i64, draining)
+    }
+    return write_shell_foot(out, n, partial)
+}
+
+// RenderControlCenterPageLive renders the live disk-backed Shimu Control Center with
+// real persisted runs (step logs + one-click approve/reject), CoW races (side-by-side
+// diffs + micro-USD burn gauge + one-click promote), warm-VM pool stats, and CSRF token.
+func RenderControlCenterPageLive(
+    req_raw: []u8,
+    headers_off: usize,
+    route_path: str,
+    p: &ir.Program,
+    plan_hash: []u8,
+    runs_dir: str,
+    races_dir: str,
+    run_count: u64,
+    draining: bool,
+    landlock_abi: i32,
+    ct: &cluster.Tables,
+    csrf_token: []u8,
+    mut out: []mut u8,
+    mut hdr_out: []mut u8,
+    mut hdr_len: &mut usize,
+) -> usize uses /fs:ro {
+    let partial = nav.Partial(req_raw, headers_off)
+    *hdr_len = nav.NavHeaders(hdr_out, 0, partial, b"")
+
+    var title = b"Eusocia Control Center"
+    if route_path == "/cluster" { title = b"Kudanetes Cluster (k8d)" }
+    else if route_path == "/runs" { title = b"Eusocia Durable Runs" }
+    else if route_path == "/races" { title = b"Eusocia Speculative CoW Races" }
+
+    let race_cnt = ListRaceIDs(races_dir, g_shimu_race_ids[0..32], g_shimu_race_lens[0..32])
+    let listed_runs = ListRunIDs(runs_dir, g_shimu_run_ids[0..32], g_shimu_run_lens[0..32])
+
+    var total_burn = 0i64
+    for ri in 0usize..listed_runs {
+        let rid = str.from_bytes(g_shimu_run_ids[ri][0..g_shimu_run_lens[ri]])
+        if journal.LoadState(runs_dir, rid, &mut g_shimu_run_st) {
+            total_burn = total_burn + g_shimu_run_st.TotalCostMicros
         }
-        n = text.Put(out, n, b"</h1><p>Semantic Plan Hash: <code>")
-        n = web.Escaped(out, n, plan_hash)
-        n = text.Put(out, n, b"</code></p><div class='k8d-grid'>")
-        n = text.Put(out, n, b"<div class='k8d-card'><div>DAG Nodes</div><div class='k8d-kpi'>")
-        n = put_i64_html(out, n, p.NodeCount as i64)
-        n = text.Put(out, n, b"</div></div>")
-        n = text.Put(out, n, b"<div class='k8d-card'><div>Persisted Runs</div><div class='k8d-kpi'>")
+    }
+    for ci in 0usize..race_cnt {
+        let rcid = str.from_bytes(g_shimu_race_ids[ci][0..g_shimu_race_lens[ci]])
+        if LoadRace(races_dir, rcid, &mut g_shimu_race_rec) {
+            total_burn = total_burn + g_shimu_race_rec.SpentMicros
+        }
+    }
+
+    var n = write_shell_head(out, partial, route_path, title, csrf_token)
+    if route_path == "/cluster" {
+        n = write_cluster_page_body(out, n, landlock_abi, ct)
+    } else if route_path == "/runs" {
+        n = text.Put(out, n, b"<div class='eyebrow'>Durable Journal Plane &middot; Time-Travel Replay</div><h1 style='font-size:2.4rem'>Workflow Runs &amp; Approval Gates</h1>")
+        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Persisted Runs</div><div id='kpi-runs' class='k8d-kpi'>")
         n = put_i64_html(out, n, run_count as i64)
-        n = text.Put(out, n, b"</div></div>")
-        n = text.Put(out, n, b"<div class='k8d-card'><div>State</div><div class='k8d-kpi'>")
-        if draining {
-            n = text.Put(out, n, b"<span class='k8d-pill k8d-pill-warn'>draining</span>")
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Total Micro-USD Burn</div><div id='kpi-burn' class='k8d-kpi'>")
+        n = put_usd_html(out, n, total_burn)
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Runs Directory</div><p><code>")
+        n = web.Escaped(out, n, runs_dir.as_bytes())
+        n = text.Put(out, n, b"</code></p></div></div>")
+
+        if listed_runs == 0 {
+            n = text.Put(out, n, b"<div class='k8d-card'><p>No persisted runs found yet. Run <code>eusocia run &lt;workflow.eus&gt;</code>.</p></div>")
         } else {
-            n = text.Put(out, n, b"<span class='k8d-pill'>ready</span>")
-        }
-        n = text.Put(out, n, b"</div></div></div>")
+            for ri in 0usize..listed_runs {
+                let rid = str.from_bytes(g_shimu_run_ids[ri][0..g_shimu_run_lens[ri]])
+                if !journal.LoadState(runs_dir, rid, &mut g_shimu_run_st) { continue }
+                n = text.Put(out, n, b"<div class='k8d-card'><div><strong><code>")
+                n = web.Escaped(out, n, g_shimu_run_st.RunID[0..g_shimu_run_st.RunIDLen])
+                n = text.Put(out, n, b"</code></strong> &middot; ")
+                n = web.Escaped(out, n, g_shimu_run_st.PipelineID[0..g_shimu_run_st.PipelineIDLen])
+                n = text.Put(out, n, b" ")
+                n = put_status_pill(out, n, g_shimu_run_st.Status[0..g_shimu_run_st.StatusLen])
+                n = text.Put(out, n, b" &middot; rev ")
+                n = put_i64_html(out, n, g_shimu_run_st.Revision as i64)
+                n = text.Put(out, n, b" &middot; cost ")
+                n = put_usd_html(out, n, g_shimu_run_st.TotalCostMicros)
+                n = text.Put(out, n, b"</div>")
 
-        n = text.Put(out, n, b"<h2>Execution Graph</h2><table class='k8d-tbl'><thead><tr><th>Step ID</th><th>Kind</th><th>Label</th></tr></thead><tbody>")
-        for i in 0usize..p.NodeCount {
-            let nd = p.Nodes[i]
-            n = text.Put(out, n, b"<tr><td><code>")
-            n = web.Escaped(out, n, ir.GetBytes(p, nd.ID))
-            n = text.Put(out, n, b"</code></td><td><span class='k8d-pill'>")
-            n = web.Escaped(out, n, ir.GetBytes(p, nd.KindName))
-            n = text.Put(out, n, b"</span></td><td>")
-            n = web.Escaped(out, n, ir.GetBytes(p, nd.Label))
-            n = text.Put(out, n, b"</td></tr>")
-        }
-        n = text.Put(out, n, b"</tbody></table>")
-        n = text.Put(out, n, b"<p>WebMCP endpoint: <code>/mcp</code> &middot; Manifest: <a href='/webmcp.json'>/webmcp.json</a> &middot; Live SSE: <a href='/events'>/events</a> &middot; <a href='/cluster' data-shimu-link>Inspect Kudanetes Cluster</a></p>")
-    }
+                let is_wait = bytes_eq(g_shimu_run_st.Status[0..g_shimu_run_st.StatusLen], b"waiting") || g_shimu_run_st.WaitingNodeLen > 0
+                if is_wait {
+                    n = text.Put(out, n, b"<p>Waiting on gate <code>")
+                    n = web.Escaped(out, n, g_shimu_run_st.WaitingNode[0..g_shimu_run_st.WaitingNodeLen])
+                    n = text.Put(out, n, b"</code>: ")
+                    n = web.Escaped(out, n, g_shimu_run_st.WaitMessage[0..g_shimu_run_st.WaitMessageLen])
+                    n = text.Put(out, n, b"</p><div><button class='k8d-btn' data-action='approve' data-run-id='")
+                    n = web.Escaped(out, n, g_shimu_run_st.RunID[0..g_shimu_run_st.RunIDLen])
+                    n = text.Put(out, n, b"' data-rev='")
+                    n = put_i64_html(out, n, g_shimu_run_st.Revision as i64)
+                    n = text.Put(out, n, b"'>Approve Gate</button><button class='k8d-btn k8d-btn-alt' data-action='reject' data-run-id='")
+                    n = web.Escaped(out, n, g_shimu_run_st.RunID[0..g_shimu_run_st.RunIDLen])
+                    n = text.Put(out, n, b"' data-rev='")
+                    n = put_i64_html(out, n, g_shimu_run_st.Revision as i64)
+                    n = text.Put(out, n, b"'>Reject Gate</button></div>")
+                }
 
-    if partial {
-        n = text.Put(out, n, b"</main>")
+                if g_shimu_run_st.NodeCount > 0 {
+                    n = text.Put(out, n, b"<table class='k8d-tbl'><thead><tr><th>Step</th><th>Status</th><th>Exit</th><th>Log</th></tr></thead><tbody>")
+                    for ni in 0usize..g_shimu_run_st.NodeCount {
+                        let nd = g_shimu_run_st.Nodes[ni]
+                        if !nd.Done && !nd.Started { continue }
+                        n = text.Put(out, n, b"<tr><td><code>")
+                        n = web.Escaped(out, n, nd.ID[0..nd.IDLen])
+                        n = text.Put(out, n, b"</code></td><td>")
+                        n = put_status_pill(out, n, nd.Status[0..nd.StatusLen])
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_i64_html(out, n, nd.ExitCode as i64)
+                        n = text.Put(out, n, b"</td><td><pre class='k8d-pre'>")
+                        var log_n = nd.StdoutLen
+                        if log_n > 512 { log_n = 512 }
+                        n = web.Escaped(out, n, nd.Stdout[0..log_n])
+                        n = text.Put(out, n, b"</pre></td></tr>")
+                    }
+                    n = text.Put(out, n, b"</tbody></table>")
+                }
+                n = text.Put(out, n, b"</div>")
+            }
+        }
+    } else if route_path == "/races" {
+        n = text.Put(out, n, b"<div class='eyebrow'>Zero-Checkout CoW Worktrees &middot; prbot / inu</div><h1 style='font-size:2.4rem'>Speculative CoW Races</h1>")
+        n = text.Put(out, n, b"<div class='k8d-grid'><div class='k8d-card'><div>Recorded Races</div><div id='kpi-races' class='k8d-kpi'>")
+        n = put_i64_html(out, n, race_cnt as i64)
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Total Micro-USD Burn</div><div id='kpi-burn' class='k8d-kpi'>")
+        n = put_usd_html(out, n, total_burn)
+        n = text.Put(out, n, b"</div></div><div class='k8d-card'><div>Races Directory</div><p><code>")
+        n = web.Escaped(out, n, races_dir.as_bytes())
+        n = text.Put(out, n, b"</code></p></div></div>")
+
+        if race_cnt == 0 {
+            n = text.Put(out, n, b"<div class='k8d-card'><p>No CoW races recorded yet. Run <code>prbot race --agent inu --races-dir .eusocia/races ...</code>.</p></div>")
+        } else {
+            for ci in 0usize..race_cnt {
+                let rcid = str.from_bytes(g_shimu_race_ids[ci][0..g_shimu_race_lens[ci]])
+                if !LoadRace(races_dir, rcid, &mut g_shimu_race_rec) { continue }
+                let pct = put_burn_pct(g_shimu_race_rec.SpentMicros, g_shimu_race_rec.BudgetMicros)
+                n = text.Put(out, n, b"<div class='k8d-card'><div><strong><code>")
+                n = web.Escaped(out, n, g_shimu_race_rec.RaceID[0..g_shimu_race_rec.RaceIDLen])
+                n = text.Put(out, n, b"</code></strong> ")
+                n = put_status_pill(out, n, g_shimu_race_rec.Status[0..g_shimu_race_rec.StatusLen])
+                n = text.Put(out, n, b" &middot; agent <code>")
+                n = web.Escaped(out, n, g_shimu_race_rec.Agent[0..g_shimu_race_rec.AgentLen])
+                n = text.Put(out, n, b"</code> &middot; tier ")
+                n = put_i64_html(out, n, g_shimu_race_rec.Tier as i64)
+                n = text.Put(out, n, b" &middot; rev ")
+                n = put_i64_html(out, n, g_shimu_race_rec.Revision as i64)
+                if g_shimu_race_rec.WinnerLen > 0 {
+                    n = text.Put(out, n, b" &middot; winner <strong>")
+                    n = web.Escaped(out, n, g_shimu_race_rec.Winner[0..g_shimu_race_rec.WinnerLen])
+                    n = text.Put(out, n, b"</strong>")
+                }
+                if g_shimu_race_rec.Promoted {
+                    n = text.Put(out, n, b" <span class='k8d-pill k8d-pill-ok'>promoted</span>")
+                }
+                n = text.Put(out, n, b"</div>")
+
+                n = text.Put(out, n, b"<div style='margin:.6rem 0'><strong>Micro-USD Burn Gauge:</strong> ")
+                n = put_usd_html(out, n, g_shimu_race_rec.SpentMicros)
+                n = text.Put(out, n, b" / ")
+                n = put_usd_html(out, n, g_shimu_race_rec.BudgetMicros)
+                n = text.Put(out, n, b" (")
+                n = put_i64_html(out, n, pct)
+                n = text.Put(out, n, b"%)<div class='k8d-meter'><span style='width:")
+                n = put_i64_html(out, n, pct)
+                n = text.Put(out, n, b"%'></span></div></div>")
+
+                if !g_shimu_race_rec.Promoted && g_shimu_race_rec.WinnerWsLen > 0 {
+                    n = text.Put(out, n, b"<div style='margin:.5rem 0'><button class='k8d-btn' data-action='promote' data-race-id='")
+                    n = web.Escaped(out, n, g_shimu_race_rec.RaceID[0..g_shimu_race_rec.RaceIDLen])
+                    n = text.Put(out, n, b"' data-rev='")
+                    n = put_i64_html(out, n, g_shimu_race_rec.Revision as i64)
+                    n = text.Put(out, n, b"'>Promote Winning CoW Diff</button></div>")
+                }
+
+                if g_shimu_race_rec.CandCount > 0 {
+                    n = text.Put(out, n, b"<table class='k8d-tbl'><thead><tr><th>Branch</th><th>Status</th><th>check</th><th>verify</th><th>test</th><th>Cost</th></tr></thead><tbody>")
+                    for bi in 0usize..g_shimu_race_rec.CandCount {
+                        let c = g_shimu_race_rec.Cands[bi]
+                        n = text.Put(out, n, b"<tr><td><code>")
+                        n = web.Escaped(out, n, c.Name[0..c.NameLen])
+                        n = text.Put(out, n, b"</code></td><td>")
+                        n = put_status_pill(out, n, c.Status[0..c.StatusLen])
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_i64_html(out, n, c.CheckRC as i64)
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_i64_html(out, n, c.VerifyRC as i64)
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_i64_html(out, n, c.TestRC as i64)
+                        n = text.Put(out, n, b"</td><td>")
+                        n = put_usd_html(out, n, c.CostMicros)
+                        n = text.Put(out, n, b"</td></tr>")
+                    }
+                    n = text.Put(out, n, b"</tbody></table>")
+
+                    n = text.Put(out, n, b"<h3>Side-by-Side Branch Diffs</h3><div class='k8d-diff-grid'>")
+                    for bi in 0usize..g_shimu_race_rec.CandCount {
+                        let c = g_shimu_race_rec.Cands[bi]
+                        n = text.Put(out, n, b"<div class='k8d-card'><strong>")
+                        n = web.Escaped(out, n, c.Name[0..c.NameLen])
+                        n = text.Put(out, n, b"</strong> ")
+                        n = put_status_pill(out, n, c.Status[0..c.StatusLen])
+                        n = text.Put(out, n, b"<pre class='k8d-pre'>")
+                        if c.DiffLen > 0 {
+                            n = web.Escaped(out, n, c.Diff[0..c.DiffLen])
+                        } else if c.LogLen > 0 {
+                            n = web.Escaped(out, n, c.LogExcerpt[0..c.LogLen])
+                        } else {
+                            n = text.Put(out, n, b"(no diff)")
+                        }
+                        n = text.Put(out, n, b"</pre></div>")
+                    }
+                    n = text.Put(out, n, b"</div>")
+                } else if g_shimu_race_rec.DiffLen > 0 {
+                    n = text.Put(out, n, b"<h3>Winning Diff</h3><pre class='k8d-pre'>")
+                    n = web.Escaped(out, n, g_shimu_race_rec.Diff[0..g_shimu_race_rec.DiffLen])
+                    n = text.Put(out, n, b"</pre>")
+                }
+                n = text.Put(out, n, b"</div>")
+            }
+        }
     } else {
-        n = text.Put(out, n, b"</main><footer><span>Eusocia + Kudanetes (k8d)</span><span>Rendered by Shimu v0.11.0 &middot; zero JS framework</span></footer></body></html>")
+        n = write_overview_body(out, n, p, plan_hash, run_count, race_cnt as u64, total_burn, draining)
     }
-    return n
+    return write_shell_foot(out, n, partial)
 }

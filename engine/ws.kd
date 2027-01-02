@@ -115,6 +115,42 @@ func FindCellsBin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
     return ""
 }
 
+// FindInuBin locates the `inu` coding agent binary via INU_BIN, PATH,
+// ~/.local/bin/inu, ~/work/inu/dist/inu, or standard install locations.
+func FindInuBin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let env_ib = env.GetOr("INU_BIN", "")
+    if env_ib.len > 0 && fs.exists(env_ib) {
+        let n = copy_b(dst, env_ib.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let path_env = env.GetOr("PATH", "/usr/local/bin:/usr/bin:/bin")
+    let pb = path_env.as_bytes()
+    var s = 0usize
+    while s <= pb.len {
+        var e = s
+        while e < pb.len && pb[e] != 58u8 { e = e + 1 }
+        if e > s {
+            var p = copy_b(dst, pb[s..e])
+            if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+            p = p + copy_b(dst[p..dst.len], b"inu")
+            let cand = str.from_bytes(dst[0..p])
+            if fs.exists(cand) { return cand }
+        }
+        if e >= pb.len { break }
+        s = e + 1
+    }
+    let home = env.GetOr("HOME", "")
+    if home.len > 0 {
+        let cand = ws_join(home, b".local/bin/inu", dst)
+        if fs.exists(cand) { return cand }
+        let dev = ws_join(home, b"work/inu/dist/inu", dst)
+        if fs.exists(dev) { return dev }
+    }
+    if fs.exists("/usr/local/bin/inu") { return "/usr/local/bin/inu" }
+    if fs.exists("/usr/bin/inu") { return "/usr/bin/inu" }
+    return ""
+}
+
 // ws_exec_cells invokes `cells` directly via proc.run (or /usr/bin/env when overriding
 // CELLS_STATE_DIR) with zero shell interpolation.
 func ws_exec_cells(
@@ -338,6 +374,8 @@ func exec_single_node_in_ws(
         st.Nodes[ni].Done = true
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"skipped")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"skipped", b"")
+        var empty_tail: [1]str
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), "", empty_tail[0..0], "", 0, b"skipped", 0, b"", b"")
         return 0
     }
 
@@ -404,6 +442,11 @@ func exec_single_node_in_ws(
     var attempts = 1u32
     if n.Controls.HasRetry { attempts = 1u32 + n.Controls.RetryAdditional }
     var try_idx = 0u32
+    var rec_bin = ""
+    var rec_tail: [31]str
+    var rec_tail_n = 0usize
+    var rec_cmd = ""
+    var plat_flag: [128]u8
 
     if ir.StrEqLit(p, n.KindDialect, "kuda") && find_attr(p, n, "argv") == ir.NONE_IDX && find_attr(p, n, "command") == ir.NONE_IDX {
         eff_opts.UseKuda = true
@@ -421,7 +464,6 @@ func exec_single_node_in_ws(
             if ncv == "true" && kc < 16 { kargs[kc] = "--no-cache"; kc = kc + 1 }
         }
         let plat_ex = find_attr(p, n, "platform")
-        var plat_flag: [128]u8
         if plat_ex != ir.NONE_IDX {
             let pv = resolve_expr_str(p, st, opts, plat_ex, b"", b"", 0, 0, 0)
             if pv.len > 0 && kc < 16 {
@@ -456,6 +498,11 @@ func exec_single_node_in_ws(
             let fv = resolve_expr_str(p, st, opts, file_ex, b"", b"", 0, 0, 0)
             if fv.len > 0 { kargs[kc] = fv; kc = kc + 1 }
         }
+        rec_bin = "kuda"
+        rec_tail_n = 0
+        for rk in 0usize..kc {
+            if rec_tail_n < 31 { rec_tail[rec_tail_n] = kargs[rk]; rec_tail_n = rec_tail_n + 1 }
+        }
         while try_idx < attempts {
             try_idx = try_idx + 1u32
             exit_code = WsRun(cells_bin, ws_name, &eff_opts, "kuda", kargs[0..kc], g_cmd_out[0..g_cmd_out.len], &mut out_len)
@@ -484,6 +531,10 @@ func exec_single_node_in_ws(
                     var tail: [31]str
                     var tn = 0usize
                     for k in 1usize..arg_cnt { tail[tn] = arg_strs[k]; tn = tn + 1 }
+                    rec_bin = arg_strs[0]
+                    rec_tail_n = tn
+                    for rk in 0usize..tn { rec_tail[rk] = tail[rk] }
+                    rec_cmd = ""
                     exit_code = WsRun(cells_bin, ws_name, &eff_opts, arg_strs[0], tail[0..tn], g_cmd_out[0..g_cmd_out.len], &mut out_len)
                 }
             } else if cmd_ex != ir.NONE_IDX {
@@ -491,6 +542,9 @@ func exec_single_node_in_ws(
                 var sargs: [2]str
                 sargs[0] = "-c"
                 sargs[1] = cmd_str
+                rec_bin = ""
+                rec_tail_n = 0
+                rec_cmd = cmd_str
                 exit_code = WsRun(cells_bin, ws_name, &eff_opts, "/bin/sh", sargs[0..2], g_cmd_out[0..g_cmd_out.len], &mut out_len)
             } else {
                 exit_code = 0
@@ -516,15 +570,18 @@ func exec_single_node_in_ws(
     if !check_budget(p, n, st, step_cost) {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"EUS5101: budget ceiling exceeded")
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, g_cmd_out[0..safe_out_len], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
         return 1
     }
     if exit_code == 0 {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"ok")
         let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"ok", b"")
+        TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"ok", step_cost, g_cmd_out[0..safe_out_len], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
         return 0
     }
     st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
     let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, b"domain_failed", b"")
+    TapeRecordStep(nid, ir.GetBytes(p, n.KindName), rec_bin, rec_tail[0..rec_tail_n], rec_cmd, exit_code, b"domain_failed", step_cost, g_cmd_out[0..safe_out_len], st.Nodes[ni].Stderr[0..st.Nodes[ni].StderrLen])
     return 1
 }
 
@@ -538,12 +595,13 @@ func ExecutePlanInWs(
     st: &mut journal.RunState,
     opts: &RunOptions,
     mut stdout_buf: []mut u8,
-) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro {
     let run_id = str.from_bytes(st.RunID[0..st.RunIDLen])
     if !journal.AcquireClaim(opts.RunsDir, run_id) {
         return 3
     }
     collect_all_program_secrets(p)
+    TapeBegin(opts.WorkDir, b"cells-ws", opts.EgressTapeRef, p)
     let _ = journal.RecordEvent(opts.RunsDir, st, "run_started", b"", b"running", b"cells-ws")
 
     var staged_vm = ws_opts.Tier >= 2
@@ -599,6 +657,13 @@ func ExecutePlanInWs(
     }
     let key = env.GetOr("EUSOCIA_PROVENANCE_KEY", "")
     let _ = history.WriteProvenanceForRun(opts.RunsDir, st, "cells-ws", "", key.as_bytes(), g_ws_prov_buf[0..g_ws_prov_buf.len])
+    var wdiff_n = 0usize
+    let _ = WsDiff(cells_bin, ws_opts.StateDir, ws_name, g_ws_prov_buf[0..g_ws_prov_buf.len], &mut wdiff_n)
+    var wdiff_hex: [64]u8
+    let wdiff_hl = history.Sha256Hex(g_ws_prov_buf[0..wdiff_n], wdiff_hex[0..64])
+    if !TapeFinalizeAndWrite(st, opts, wdiff_hex[0..wdiff_hl]) && opts.RecordTapePath.len > 0 {
+        final_rc = 1
+    }
     journal.ReleaseClaim(opts.RunsDir, run_id)
     return final_rc
 }

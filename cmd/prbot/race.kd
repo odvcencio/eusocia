@@ -1,8 +1,11 @@
 // Autonomous `prbot race` speculative CoW worktree workflow.
-// Forks candidate patches into isolated CoW `cells ws` branches, runs
-// `kuda check` + `kuda test` inside the isolated cell under an exact
-// micro-USD budget ceiling (EUS5101), promotes the winning CoW diff via
-// `cells ws diff` + `cells ws apply`, and emits a signed eusocia.provenance/v1 receipt.
+// Supports both static patch overlays (`--agent overlay`) and parallel `inu`
+// agent sessions (`--agent inu`) across isolated CoW `cells ws` branches
+// (--tier=1 or --tier=2 --warm), verifying each branch with `kuda check` +
+// optional `kuda verify` + `kuda test` under an exact micro-USD budget ceiling
+// (EUS5101), recording UI race snapshots (`--races-dir`), promoting the winning
+// CoW diff via `cells ws diff` + `cells ws apply`, and emitting signed
+// `eusocia.provenance/v1` receipts with zero ~/work clutter.
 pkg main
 
 import (
@@ -20,44 +23,75 @@ const MAX_RACE_CANDS: usize = 8
 
 struct RaceCand {
     Name: str,
-    OverlayDir: str,
+    OverlayDir: str, // overlay dir in overlay mode; prompt text in --agent inu mode
     BranchWs: [128]u8,
     BranchWsLen: usize,
     Status: [32]u8,
     StatusLen: usize,
+    AgentRC: i32,
     CheckRC: i32,
+    VerifyRC: i32,
     TestRC: i32,
     CostMicros: i64,
     OutHash: [64]u8,
+    Diff: [4096]u8,
+    DiffLen: usize,
+    LogExcerpt: [1024]u8,
+    LogLen: usize,
     Created: bool,
 }
 
 var g_race_cells_bin: [512]u8
+var g_race_inu_bin: [512]u8
 var g_race_state_dir: [512]u8
 var g_race_root_ws: [96]u8
 var g_race_base_abs: [512]u8
 var g_race_tgt_abs: [512]u8
+var g_race_races_abs: [512]u8
+var g_race_harness_abs: [512]u8
+var g_race_model_abs: [512]u8
 var g_race_cmd_out: [131072]u8
 var g_race_diff: [65536]u8
 var g_race_steps: [32768]u8
 var g_race_prov: [65536]u8
 var g_race_json: [131072]u8
+var g_race_rec_json: [131072]u8
 var g_race_hash_in: [65536]u8
 var g_race_cands: [8]RaceCand
+var g_race_inu_out: [8][16384]u8
+var g_race_inu_out_len: [8]usize
+var g_race_inu_env_state: [600]u8
+var g_race_inu_tier_flag: [32]u8
+var g_race_read_chunk: [4096]u8
+var g_race_pre_ws: [64][128]u8
+var g_race_pre_ws_lens: [64]usize
+var g_race_pre_ws_cnt: usize = 0
+var g_race_proc_lbuf: [65536]u8
+var g_race_proc_pids: [2048]i32
+var g_race_proc_ppids: [2048]i32
+var g_race_stat_buf: [512]u8
 
 func race_usage() uses /io/stderr:wo {
-    eprintln("usage: prbot race --base <dir> --candidate <name>=<overlay-dir> [--candidate ...] [options]")
+    eprintln("usage: prbot race --base <dir> --candidate <name>=<overlay-dir|prompt> [--candidate ...] [options]")
+    eprintln("  --agent overlay|inu          candidate runner mode (default overlay)")
+    eprintln("  --agent-bin <path>           explicit inu binary path")
+    eprintln("  --agent-harness <path>       offline inu --harness executable (absolute path)")
+    eprintln("  --agent-model <model|path>   inu --local MODEL or --model /abs/path")
     eprintln("  --pkg <kuda-pkg>             package/file for kuda check (default .)")
+    eprintln("  --verify <kuda-file>         optional file/pkg for kuda verify gate")
     eprintln("  --test <kuda-test-file>      test file/pkg for kuda test (default --pkg)")
     eprintln("  --tier 0|1|2                 cells isolation tier (default 1)")
-    eprintln("  --warm                       use warm Tier-2 KVM pool (cells v0.9.0)")
-    eprintln("  --vm-pool-sock <path>        warm KVM pool Unix socket (implies --warm)")
-    eprintln("  --factotum-sock <path>       host Factotum Unix socket (airgapped bridge)")
-    eprintln("  --egress-sock <path>         host L7 egress Unix socket (airgapped bridge)")
+    eprintln("  --warm                       use warm Tier-2 KVM pool (implies --tier=2)")
+    eprintln("  --vm-pool-sock <path>        warm KVM pool Unix socket (implies --warm --tier=2)")
+    eprintln("  --factotum-sock <path>       host Factotum Unix socket (S_IFSOCK validated)")
+    eprintln("  --egress-sock <path>         host L7 egress Unix socket (S_IFSOCK validated)")
+    eprintln("  --egress-url <url>           LLM completions URL forwarded over egress.sock")
     eprintln("  --budget <$usd|micros>       exact micro-USD budget ceiling (default $1.00)")
     eprintln("  --candidate-cost <$usd|u>    exact micro-USD cost per candidate (default $0.01)")
     eprintln("  --promote                    apply winning CoW diff to --base (or --target)")
     eprintln("  --target <dir>               target directory for promotion (implies --promote)")
+    eprintln("  --races-dir <dir>            persist race JSON for Shimu Control Center /races")
+    eprintln("  --keep-winner                keep winning CoW ws alive for UI one-click promote")
     eprintln("  --provenance <path>          write signed eusocia.provenance/v1 receipt")
     eprintln("  --provenance-key <secret>    HMAC-SHA256 signing key (prefer --provenance-key-env)")
     eprintln("  --provenance-key-env <VAR>   env var for HMAC-SHA256 key (default EUSOCIA_PROVENANCE_KEY)")
@@ -87,6 +121,13 @@ func race_parse_money_micros(raw: str, mut out: &mut i64) -> bool {
 
 func race_set_status(c: &mut RaceCand, s: []u8) {
     c.StatusLen = b_copy(c.Status[0..32], s)
+}
+
+func race_is_unix_sock(path: str) -> bool uses /fs:ro {
+    if path.len == 0 || !fs.exists(path) { return false }
+    let md = fs.mode(path)
+    if md.err != 0 { return false }
+    return (md.val & 61440usize) == 49152usize // S_IFMT == S_IFSOCK
 }
 
 // stage_overlay_dir copies regular files and subdirectories from src_dir into dst_dir,
@@ -137,9 +178,183 @@ func stage_overlay_dir(src_dir: str, dst_dir: str, depth: u32) -> bool uses /fs:
     return true
 }
 
-func race_cleanup(cells_bin: str, state_dir: str, root_ws: str, root_created: bool, cand_cnt: usize, owned_state: bool) uses /fs:rw, /proc:exec {
+func race_parse_pid_digits(s: []u8) -> i32 {
+    if s.len == 0 || s.len > 10 { return -1 }
+    var acc = 0i64
+    for i in 0usize..s.len {
+        if s[i] < 48u8 || s[i] > 57u8 { return -1 }
+        acc = acc * 10i64 + ((s[i] - 48u8) as i64)
+    }
+    return acc as i32
+}
+
+func race_read_ppid(pid: i32) -> i32 uses /fs:ro {
+    var pbuf: [64]u8
+    var nb: [16]u8
+    let ps = text.FormatI64(pid as i64, nb[0..16]) ?? b""
+    if ps.len == 0 { return -1 }
+    var p = b_copy(pbuf[0..64], b"/proc/")
+    p = p + b_copy(pbuf[p..64], ps)
+    p = p + b_copy(pbuf[p..64], b"/stat")
+    let fd = fs.open_ro(str.from_bytes(pbuf[0..p])) ?? -1i32
+    if fd < 0 { return -1 }
+    let got = fs.pread(fd, 0u64, g_race_stat_buf[0..512]) ?? 0usize
+    fs.close(fd)
+    if got < 6 { return -1 }
+    // Find last ')' in /proc/<pid>/stat; fields after it are: ' ' <state> ' ' <ppid> ' '
+    var rp = got
+    while rp > 0 {
+        rp = rp - 1
+        if g_race_stat_buf[rp] == 41u8 { break }
+    }
+    if g_race_stat_buf[rp] != 41u8 || rp + 4 >= got { return -1 }
+    var pos = rp + 1
+    while pos < got && g_race_stat_buf[pos] == 32u8 { pos = pos + 1 }
+    if pos < got { pos = pos + 1 } // state char
+    while pos < got && g_race_stat_buf[pos] == 32u8 { pos = pos + 1 }
+    let start = pos
+    while pos < got && g_race_stat_buf[pos] >= 48u8 && g_race_stat_buf[pos] <= 57u8 { pos = pos + 1 }
+    if pos <= start { return -1 }
+    return race_parse_pid_digits(g_race_stat_buf[start..pos])
+}
+
+// race_collect_descendants scans /proc to gather root_pid and all descendant PIDs
+// (breadth-first, parents before children) before signaling so reparenting cannot
+// hide grandchildren (e.g. inu -> cells -> cells-shim -> sh -> sleep).
+func race_collect_descendants(root_pid: i32, mut out: []mut i32) -> usize uses /fs:ro {
+    if root_pid <= 1 || out.len == 0 { return 0 }
+    let n = fs.list("/proc", g_race_proc_lbuf[0..65536]) ?? 0usize
+    var pcnt = 0usize
+    var off = 0usize
+    while off + 19 <= n && pcnt < 2048 {
+        let reclen = (g_race_proc_lbuf[off + 16] as usize) | ((g_race_proc_lbuf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > n { break }
+        var end = off + 19
+        while end < off + reclen && g_race_proc_lbuf[end] != 0u8 { end = end + 1 }
+        let nm = g_race_proc_lbuf[off + 19..end]
+        off = off + reclen
+        let pid_i = race_parse_pid_digits(nm)
+        if pid_i > 1 {
+            let ppid_i = race_read_ppid(pid_i)
+            if ppid_i > 0 {
+                g_race_proc_pids[pcnt] = pid_i
+                g_race_proc_ppids[pcnt] = ppid_i
+                pcnt = pcnt + 1
+            }
+        }
+    }
+    out[0] = root_pid
+    var dcnt = 1usize
+    var q = 0usize
+    while q < dcnt {
+        let parent = out[q]
+        q = q + 1
+        for k in 0usize..pcnt {
+            if g_race_proc_ppids[k] == parent {
+                let child = g_race_proc_pids[k]
+                var seen = false
+                for m in 0usize..dcnt {
+                    if out[m] == child { seen = true; break }
+                }
+                if !seen && dcnt < out.len {
+                    out[dcnt] = child
+                    dcnt = dcnt + 1
+                }
+            }
+        }
+    }
+    return dcnt
+}
+
+// race_terminate_subtree cleanly terminates root_pid AND its entire descendant tree
+// (SIGTERM leaves-first -> wait -> SIGKILL leaves-first + fresh sweep + reap).
+func race_terminate_subtree(root_pid: i32) uses /fs:ro, /proc:exec, /clock:ro {
+    if root_pid <= 1 { return }
+    var desc: [64]i32
+    let dcnt = race_collect_descendants(root_pid, desc[0..64])
+    // Send SIGTERM bottom-up (grandchildren -> children -> root).
+    var k = dcnt
+    while k > 0 {
+        k = k - 1
+        let _ = proc.kill(desc[k], 15)
+    }
+    var lcode = 137i32
+    var reaped = false
+    for _ in 0usize..15 {
+        let lwr = proc.wait_nb(root_pid, &mut lcode)
+        if lwr.err != 0 || lwr.val { reaped = true; break }
+        clock.sleep_ms(10u32)
+    }
+    // Re-scan in case root spawned another child before dying, then SIGKILL all saved & newly found.
+    var desc2: [64]i32
+    let dcnt2 = race_collect_descendants(root_pid, desc2[0..64])
+    k = dcnt2
+    while k > 0 {
+        k = k - 1
+        let _ = proc.kill(desc2[k], 9)
+    }
+    k = dcnt
+    while k > 0 {
+        k = k - 1
+        let _ = proc.kill(desc[k], 9)
+    }
+    if !reaped {
+        for _ in 0usize..30 {
+            let lwr = proc.wait_nb(root_pid, &mut lcode)
+            if lwr.err != 0 || lwr.val { break }
+            clock.sleep_ms(10u32)
+        }
+    }
+    clock.sleep_ms(30u32)
+}
+
+func race_snapshot_existing_ws(cells_bin: str, state_dir: str) uses /proc:exec {
+    g_race_pre_ws_cnt = 0
+    var lbuf: [16384]u8
+    var ln = 0usize
+    if engine.WsList(cells_bin, state_dir, lbuf[0..16384], &mut ln) != 0 || ln == 0 {
+        return
+    }
+    var pos = 0usize
+    while pos < ln && g_race_pre_ws_cnt < 64 {
+        let s = pos
+        while pos < ln && lbuf[pos] != 10u8 { pos = pos + 1 }
+        let e = pos
+        if pos < ln { pos = pos + 1 }
+        var we = s
+        while we < e && lbuf[we] != 32u8 && lbuf[we] != 9u8 && lbuf[we] != 13u8 { we = we + 1 }
+        if we > s {
+            let wnm = str.from_bytes(lbuf[s..we])
+            if engine.ValidWsName(wnm) {
+                g_race_pre_ws_lens[g_race_pre_ws_cnt] = b_copy(g_race_pre_ws[g_race_pre_ws_cnt][0..128], lbuf[s..we])
+                g_race_pre_ws_cnt = g_race_pre_ws_cnt + 1
+            }
+        }
+    }
+}
+
+func race_was_preexisting_ws(name: str) -> bool {
+    let nb = name.as_bytes()
+    for i in 0usize..g_race_pre_ws_cnt {
+        if g_race_pre_ws_lens[i] == nb.len {
+            var eq = true
+            for j in 0usize..nb.len {
+                if g_race_pre_ws[i][j] != nb[j] { eq = false; break }
+            }
+            if eq { return true }
+        }
+    }
+    return false
+}
+
+func race_cleanup(cells_bin: str, state_dir: str, root_ws: str, root_created: bool, cand_cnt: usize, keep_idx: i32, owned_state: bool) uses /fs:rw, /proc:exec {
     var out_n = 0usize
+    var keep_ws = ""
+    if keep_idx >= 0 && (keep_idx as usize) < cand_cnt && g_race_cands[keep_idx as usize].Created {
+        keep_ws = str.from_bytes(g_race_cands[keep_idx as usize].BranchWs[0..g_race_cands[keep_idx as usize].BranchWsLen])
+    }
     for i in 0usize..cand_cnt {
+        if keep_idx >= 0 && (i as i32) == keep_idx { continue }
         if g_race_cands[i].Created {
             let bname = str.from_bytes(g_race_cands[i].BranchWs[0..g_race_cands[i].BranchWsLen])
             let _ = engine.WsRm(cells_bin, state_dir, bname, g_race_cmd_out[0..4096], &mut out_n)
@@ -149,15 +364,228 @@ func race_cleanup(cells_bin: str, state_dir: str, root_ws: str, root_created: bo
     if root_created {
         let _ = engine.WsRm(cells_bin, state_dir, root_ws, g_race_cmd_out[0..4096], &mut out_n)
     }
-    if owned_state {
+    // Always sweep every non-kept workspace created during this race (including canceled
+    // `inu` losers that hadn't printed JSON yet) via `cells ws rm` BEFORE `RemoveAll`,
+    // because overlayfs `work/work` has mode 0000 and fails raw unlink with EACCES.
+    var lbuf: [16384]u8
+    var ln = 0usize
+    if engine.WsList(cells_bin, state_dir, lbuf[0..16384], &mut ln) == 0 && ln > 0 {
+        var pos = 0usize
+        while pos < ln {
+            let s = pos
+            while pos < ln && lbuf[pos] != 10u8 { pos = pos + 1 }
+            let e = pos
+            if pos < ln { pos = pos + 1 }
+            var we = s
+            while we < e && lbuf[we] != 32u8 && lbuf[we] != 9u8 && lbuf[we] != 13u8 { we = we + 1 }
+            if we > s {
+                let wnm = str.from_bytes(lbuf[s..we])
+                if engine.ValidWsName(wnm) && wnm != keep_ws && (owned_state || !race_was_preexisting_ws(wnm)) {
+                    let _ = engine.WsRm(cells_bin, state_dir, wnm, g_race_cmd_out[0..4096], &mut out_n)
+                }
+            }
+        }
+    }
+    if owned_state && keep_idx < 0 {
         let _ = stdfs.RemoveAll(state_dir)
     }
 }
 
-func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+// race_extract_inu_workspace finds the JSON line emitted by `inu --json` and extracts
+// its "workspace" name (validating with engine.ValidWsName).
+func race_extract_inu_workspace(data: []u8, mut out: []mut u8) -> usize {
+    // Scan lines from end to start so the final JSON receipt line wins.
+    var end = data.len
+    while end > 0 {
+        while end > 0 && (data[end - 1] == 10u8 || data[end - 1] == 13u8 || data[end - 1] == 32u8) {
+            end = end - 1
+        }
+        if end == 0 { break }
+        var start = end
+        while start > 0 && data[start - 1] != 10u8 {
+            start = start - 1
+        }
+        let line = data[start..end]
+        if line.len >= 2 && line[0] == 123u8 {
+            let wf = json.Field(line, b"workspace")
+            if wf.err == 0 {
+                let raw = line[wf.val.start..wf.val.end]
+                if raw.len >= 2 && raw[0] == 34u8 {
+                    let ur = json.UnescapeString(raw, out)
+                    if ur.err == 0 && engine.ValidWsName(str.from_bytes(ur.val)) {
+                        return ur.val.len
+                    }
+                }
+            }
+        }
+        end = start
+    }
+    return 0
+}
+
+// race_verify_branch runs kuda check -> optional kuda verify -> kuda test inside branch_ws
+// and captures per-candidate diff + log excerpt. Returns true iff all gates pass.
+func race_verify_branch(
+    cells_bin: str,
+    state_dir: str,
+    ws_opts: &engine.WsRunOpts,
+    ci: usize,
+    pkg_arg: str,
+    verify_arg: str,
+    test_arg: str,
+) -> bool uses /proc:exec {
+    let branch_ws = str.from_bytes(g_race_cands[ci].BranchWs[0..g_race_cands[ci].BranchWsLen])
+    var out_n = 0usize
+
+    // Capture per-candidate CoW diff for UI side-by-side comparison.
+    var dn = 0usize
+    let _ = engine.WsDiff(cells_bin, state_dir, branch_ws, g_race_diff[0..g_race_diff.len], &mut dn)
+    g_race_cands[ci].DiffLen = b_copy(g_race_cands[ci].Diff[0..4096], g_race_diff[0..dn])
+
+    // 1. `kuda check --no-cache <pkg>`
+    var chk_args: [3]str
+    chk_args[0] = "check"
+    chk_args[1] = "--no-cache"
+    chk_args[2] = pkg_arg
+    let chk_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", chk_args[0..3], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+    g_race_cands[ci].CheckRC = chk_rc
+    let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
+    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..out_n])
+    if chk_rc != 0 {
+        race_set_status(&mut g_race_cands[ci], b"check_failed")
+        return false
+    }
+
+    // 2. Optional `kuda verify <verify_arg>`
+    if verify_arg.len > 0 {
+        var ver_args: [2]str
+        ver_args[0] = "verify"
+        ver_args[1] = verify_arg
+        out_n = 0
+        let ver_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", ver_args[0..2], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+        g_race_cands[ci].VerifyRC = ver_rc
+        let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
+        g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..out_n])
+        if ver_rc != 0 {
+            race_set_status(&mut g_race_cands[ci], b"verify_failed")
+            return false
+        }
+    }
+
+    // 3. `kuda test <test_arg>`
+    var tst_args: [2]str
+    tst_args[0] = "test"
+    tst_args[1] = test_arg
+    out_n = 0
+    let tst_rc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", tst_args[0..2], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+    g_race_cands[ci].TestRC = tst_rc
+    let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
+    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], g_race_cmd_out[0..out_n])
+    if tst_rc != 0 {
+        race_set_status(&mut g_race_cands[ci], b"test_failed")
+        return false
+    }
+
+    race_set_status(&mut g_race_cands[ci], b"ok")
+    return true
+}
+
+func race_write_ui_record(
+    races_dir: str,
+    rid: []u8,
+    status_b: []u8,
+    agent_mode: str,
+    abs_base: str,
+    abs_target: str,
+    state_dir: str,
+    winner_name: []u8,
+    winner_ws: []u8,
+    promoted: bool,
+    tier: i32,
+    budget_micros: i64,
+    spent_micros: i64,
+    diff_b: []u8,
+    cand_cnt: usize,
+) -> bool uses /fs:rw, /rand:ro {
+    if races_dir.len == 0 { return true }
+    let _ = fs.mkdir_all(races_dir)
+    var w = json.JsonInit(g_race_rec_json.len)
+    json.ObjBegin(&mut w, g_race_rec_json[0..g_race_rec_json.len])
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"race_id")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], rid)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"status")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], status_b)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"revision")
+    json.U64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], 1u64)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"agent")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], agent_mode.as_bytes())
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"base_dir")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], abs_base.as_bytes())
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"target_dir")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], abs_target.as_bytes())
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"state_dir")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], state_dir.as_bytes())
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"winner")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], winner_name)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"winner_ws")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], winner_ws)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"promoted")
+    json.BoolVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], promoted)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"tier")
+    json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], tier as i64)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"budget_micros")
+    json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], budget_micros)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"spent_micros")
+    json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], spent_micros)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"diff")
+    json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], diff_b)
+    json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"candidates")
+    json.ArrBegin(&mut w, g_race_rec_json[0..g_race_rec_json.len])
+    for ci in 0usize..cand_cnt {
+        json.ObjBegin(&mut w, g_race_rec_json[0..g_race_rec_json.len])
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"name")
+        json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].Name.as_bytes())
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"status")
+        json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].Status[0..g_race_cands[ci].StatusLen])
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"check_rc")
+        json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].CheckRC as i64)
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"verify_rc")
+        json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].VerifyRC as i64)
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"test_rc")
+        json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].TestRC as i64)
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"cost_micros")
+        json.I64Val(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].CostMicros)
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"branch_ws")
+        json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].BranchWs[0..g_race_cands[ci].BranchWsLen])
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"diff")
+        json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].Diff[0..g_race_cands[ci].DiffLen])
+        json.Key(&mut w, g_race_rec_json[0..g_race_rec_json.len], b"log_excerpt")
+        json.StrVal(&mut w, g_race_rec_json[0..g_race_rec_json.len], g_race_cands[ci].LogExcerpt[0..g_race_cands[ci].LogLen])
+        json.ObjEnd(&mut w, g_race_rec_json[0..g_race_rec_json.len])
+    }
+    json.ArrEnd(&mut w, g_race_rec_json[0..g_race_rec_json.len])
+    json.ObjEnd(&mut w, g_race_rec_json[0..g_race_rec_json.len])
+    if w.overflow || w.pos == 0 { return false }
+
+    var fn_b: [96]u8
+    var fp = b_copy(fn_b[0..96], rid)
+    fp = fp + b_copy(fn_b[fp..96], b".json")
+    var rp_b: [640]u8
+    let rp = join_p(races_dir, fn_b[0..fp], rp_b[0..640])
+    let wr = stdfs.WriteFileAtomic(rp, g_race_rec_json[0..w.pos])
+    return wr.err == 0 && wr.val == w.pos
+}
+
+func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var base_dir = ""
     var pkg_arg = "."
+    var verify_arg = ""
     var test_arg = ""
+    var agent_mode = "overlay"
+    var agent_bin = ""
+    var agent_harness = ""
+    var agent_model = ""
+    var egress_url = ""
     var tier = 1i32
     var warm_vm = false
     var vm_pool_sock = ""
@@ -168,6 +596,8 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
     var cand_cost = 10000i64       // $0.01 per candidate default
     var promote = false
     var target_dir = ""
+    var races_dir_in = ""
+    var keep_winner = false
     var prov_path = ""
     var prov_key = ""
     var prov_key_env = "EUSOCIA_PROVENANCE_KEY"
@@ -179,10 +609,22 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
     while i < argc {
         let a = os.argv(i)
         if a == "-h" || a == "--help" { race_usage(); return 0 }
+        else if a == "--agent" && i + 1 < argc { agent_mode = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--agent=") { agent_mode = str.slice(a, 8, a.len); i = i + 1; continue }
+        else if a == "--agent-bin" && i + 1 < argc { agent_bin = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--agent-bin=") { agent_bin = str.slice(a, 12, a.len); i = i + 1; continue }
+        else if a == "--agent-harness" && i + 1 < argc { agent_harness = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--agent-harness=") { agent_harness = str.slice(a, 16, a.len); i = i + 1; continue }
+        else if a == "--agent-model" && i + 1 < argc { agent_model = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--agent-model=") { agent_model = str.slice(a, 14, a.len); i = i + 1; continue }
+        else if a == "--egress-url" && i + 1 < argc { egress_url = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--egress-url=") { egress_url = str.slice(a, 13, a.len); i = i + 1; continue }
         else if a == "--base" && i + 1 < argc { base_dir = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--base=") { base_dir = str.slice(a, 7, a.len); i = i + 1; continue }
         else if a == "--pkg" && i + 1 < argc { pkg_arg = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--pkg=") { pkg_arg = str.slice(a, 6, a.len); i = i + 1; continue }
+        else if a == "--verify" && i + 1 < argc { verify_arg = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--verify=") { verify_arg = str.slice(a, 9, a.len); i = i + 1; continue }
         else if a == "--test" && i + 1 < argc { test_arg = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--test=") { test_arg = str.slice(a, 7, a.len); i = i + 1; continue }
         else if a == "--tier" && i + 1 < argc {
@@ -196,13 +638,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
             else { eprintln("prbot race: invalid --tier {}", tv); return 2 }
             i = i + 1; continue
         } else if a == "--kuda" {
-            i = i + 1; continue // always enabled for kuda check + kuda test
+            i = i + 1; continue
         } else if a == "--warm" {
-            warm_vm = true; i = i + 1; continue
+            warm_vm = true; tier = 2; i = i + 1; continue
         } else if a == "--vm-pool-sock" && i + 1 < argc {
-            vm_pool_sock = os.argv(i + 1); warm_vm = true; i = i + 2; continue
+            vm_pool_sock = os.argv(i + 1); warm_vm = true; tier = 2; i = i + 2; continue
         } else if str.starts_with(a, "--vm-pool-sock=") {
-            vm_pool_sock = str.slice(a, 15, a.len); warm_vm = true; i = i + 1; continue
+            vm_pool_sock = str.slice(a, 15, a.len); warm_vm = true; tier = 2; i = i + 1; continue
         } else if a == "--factotum-sock" && i + 1 < argc {
             factotum_sock = os.argv(i + 1); i = i + 2; continue
         } else if str.starts_with(a, "--factotum-sock=") {
@@ -238,6 +680,9 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         } else if a == "--promote" { promote = true; i = i + 1; continue }
         else if a == "--target" && i + 1 < argc { target_dir = os.argv(i + 1); promote = true; i = i + 2; continue }
         else if str.starts_with(a, "--target=") { target_dir = str.slice(a, 9, a.len); promote = true; i = i + 1; continue }
+        else if a == "--races-dir" && i + 1 < argc { races_dir_in = os.argv(i + 1); i = i + 2; continue }
+        else if str.starts_with(a, "--races-dir=") { races_dir_in = str.slice(a, 12, a.len); i = i + 1; continue }
+        else if a == "--keep-winner" { keep_winner = true; i = i + 1; continue }
         else if a == "--provenance" && i + 1 < argc { prov_path = os.argv(i + 1); i = i + 2; continue }
         else if str.starts_with(a, "--provenance=") { prov_path = str.slice(a, 13, a.len); i = i + 1; continue }
         else if a == "--provenance-key" && i + 1 < argc { prov_key = os.argv(i + 1); i = i + 2; continue }
@@ -252,13 +697,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
             let spec = os.argv(i + 1)
             let eq = str.index_of(spec, "=")
             if eq <= 0 || cand_cnt >= MAX_RACE_CANDS {
-                eprintln("prbot race: invalid --candidate '{}' (expected name=overlay_dir, max 8)", spec)
+                eprintln("prbot race: invalid --candidate '{}' (expected name=dir_or_prompt, max 8)", spec)
                 return 2
             }
             let cname = str.slice(spec, 0, eq as usize)
-            let cdir = str.slice(spec, (eq + 1) as usize, spec.len)
-            if !engine.ValidWsName(cname) || cdir.len == 0 {
-                eprintln("prbot race: invalid candidate name or dir '{}'", spec)
+            let cval = str.slice(spec, (eq + 1) as usize, spec.len)
+            if !engine.ValidWsName(cname) || cval.len == 0 {
+                eprintln("prbot race: invalid candidate name or spec '{}'", spec)
                 return 2
             }
             for dup in 0usize..cand_cnt {
@@ -269,12 +714,16 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
             }
             g_race_cands[cand_cnt] = RaceCand.{
                 Name: cname,
-                OverlayDir: cdir,
+                OverlayDir: cval,
                 BranchWsLen: 0,
                 StatusLen: 0,
+                AgentRC: -1,
                 CheckRC: -1,
+                VerifyRC: -1,
                 TestRC: -1,
                 CostMicros: 0,
+                DiffLen: 0,
+                LogLen: 0,
                 Created: false,
             }
             race_set_status(&mut g_race_cands[cand_cnt], b"pending")
@@ -284,13 +733,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
             let spec = str.slice(a, 12, a.len)
             let eq = str.index_of(spec, "=")
             if eq <= 0 || cand_cnt >= MAX_RACE_CANDS {
-                eprintln("prbot race: invalid --candidate '{}' (expected name=overlay_dir, max 8)", spec)
+                eprintln("prbot race: invalid --candidate '{}' (expected name=dir_or_prompt, max 8)", spec)
                 return 2
             }
             let cname = str.slice(spec, 0, eq as usize)
-            let cdir = str.slice(spec, (eq + 1) as usize, spec.len)
-            if !engine.ValidWsName(cname) || cdir.len == 0 {
-                eprintln("prbot race: invalid candidate name or dir '{}'", spec)
+            let cval = str.slice(spec, (eq + 1) as usize, spec.len)
+            if !engine.ValidWsName(cname) || cval.len == 0 {
+                eprintln("prbot race: invalid candidate name or spec '{}'", spec)
                 return 2
             }
             for dup in 0usize..cand_cnt {
@@ -301,12 +750,16 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
             }
             g_race_cands[cand_cnt] = RaceCand.{
                 Name: cname,
-                OverlayDir: cdir,
+                OverlayDir: cval,
                 BranchWsLen: 0,
                 StatusLen: 0,
+                AgentRC: -1,
                 CheckRC: -1,
+                VerifyRC: -1,
                 TestRC: -1,
                 CostMicros: 0,
+                DiffLen: 0,
+                LogLen: 0,
                 Created: false,
             }
             race_set_status(&mut g_race_cands[cand_cnt], b"pending")
@@ -322,6 +775,22 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         race_usage()
         return 2
     }
+    if agent_mode != "overlay" && agent_mode != "inu" {
+        eprintln("prbot race: invalid --agent '{}' (expected overlay or inu)", agent_mode)
+        return 2
+    }
+    if factotum_sock.len > 0 && !race_is_unix_sock(factotum_sock) {
+        eprintln("prbot race: --factotum-sock is not a valid Unix socket: {}", factotum_sock)
+        return 2
+    }
+    if egress_sock.len > 0 && !race_is_unix_sock(egress_sock) {
+        eprintln("prbot race: --egress-sock is not a valid Unix socket: {}", egress_sock)
+        return 2
+    }
+    if vm_pool_sock.len > 0 && !race_is_unix_sock(vm_pool_sock) {
+        eprintln("prbot race: --vm-pool-sock is not a valid Unix socket: {}", vm_pool_sock)
+        return 2
+    }
     if test_arg.len == 0 { test_arg = pkg_arg }
     if prov_key.len == 0 {
         prov_key = env.GetOr(prov_key_env, "")
@@ -333,6 +802,37 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         return 127
     }
 
+    var inu_bin = ""
+    if agent_mode == "inu" {
+        if tier != 1 && tier != 2 {
+            eprintln("prbot race --agent inu: --tier must be 1 or 2")
+            return 2
+        }
+        if agent_harness.len == 0 && agent_model.len == 0 {
+            eprintln("prbot race --agent inu: requires --agent-harness <path> or --agent-model <model|path>")
+            return 2
+        }
+        if agent_harness.len > 0 {
+            agent_harness = make_abs(agent_harness, g_race_harness_abs[0..512])
+            if !fs.exists(agent_harness) {
+                eprintln("prbot race: --agent-harness not found: {}", agent_harness)
+                return 2
+            }
+        }
+        if agent_model.len > 0 && (str.starts_with(agent_model, "./") || str.starts_with(agent_model, "../")) && fs.exists(agent_model) {
+            agent_model = make_abs(agent_model, g_race_model_abs[0..512])
+        }
+        if agent_bin.len > 0 {
+            inu_bin = agent_bin
+        } else {
+            inu_bin = engine.FindInuBin(g_race_inu_bin[0..512])
+        }
+        if inu_bin.len == 0 || !fs.exists(inu_bin) {
+            eprintln("prbot race --agent inu: `inu` binary not found (set --agent-bin or INU_BIN)")
+            return 127
+        }
+    }
+
     let abs_base = make_abs(base_dir, g_race_base_abs[0..512])
     if !fs.exists(abs_base) {
         eprintln("prbot race: base directory not found: {}", abs_base)
@@ -341,6 +841,10 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
     var abs_target = ""
     if target_dir.len > 0 {
         abs_target = make_abs(target_dir, g_race_tgt_abs[0..512])
+    }
+    var abs_races_dir = ""
+    if races_dir_in.len > 0 {
+        abs_races_dir = make_abs(races_dir_in, g_race_races_abs[0..512])
     }
 
     // Isolate CELLS_STATE_DIR cleanly unless caller supplied one.
@@ -364,23 +868,9 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         let _ = fs.mkdir_all(state_dir)
     }
 
-    // Build root workspace name: prbot-r-<pid>-<mono>
-    var rp = b_copy(g_race_root_ws[0..96], b"prbot-r-")
-    rp = rp + b_copy(g_race_root_ws[rp..96], pid_s)
-    g_race_root_ws[rp] = 45u8; rp = rp + 1
-    rp = rp + b_copy(g_race_root_ws[rp..96], mono_s)
-    let root_ws = str.from_bytes(g_race_root_ws[0..rp])
-
-    var out_n = 0usize
-    let cr_rc = engine.WsCreate(cells_bin, state_dir, root_ws, abs_base, g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
-    if cr_rc != 0 {
-        eprintln("prbot race: cells ws create failed (rc={}): {}", cr_rc, str.from_bytes(g_race_cmd_out[0..out_n]))
-        race_cleanup(cells_bin, state_dir, root_ws, false, cand_cnt, owned_state)
-        return 1
-    }
-
     var ws_opts = engine.DefaultWsRunOpts()
     ws_opts.Tier = tier
+    ws_opts.MinTier = tier
     ws_opts.UseKuda = true
     ws_opts.Warm = warm_vm
     ws_opts.VmPoolSock = vm_pool_sock
@@ -393,95 +883,268 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
     var spent_micros = 0i64
     var winner_idx: i32 = -1
     var budget_hit = false
+    var root_created = false
+    var root_ws = ""
 
-    for ci in 0usize..cand_cnt {
-        if winner_idx >= 0 {
-            race_set_status(&mut g_race_cands[ci], b"skipped_race_lost")
-            let _ = history.Sha256Hex(b"", g_race_cands[ci].OutHash[0..64])
-            continue
+    // Snapshot any pre-existing workspaces when caller passed an external --state-dir
+    // so race_cleanup sweeps ONLY workspaces created by this race.
+    g_race_pre_ws_cnt = 0
+    if !owned_state {
+        race_snapshot_existing_ws(cells_bin, state_dir)
+    }
+
+    if agent_mode == "inu" {
+        // Pre-admit candidates within the exact micro-USD budget ceiling (EUS5101).
+        var admitted: [8]bool
+        var active_pids: [8]i32
+        var active_pipes: [8]i32
+        var events: [8]u16
+        var ready: [8]u16
+        var active_left = 0usize
+
+        var env_p = b_copy(g_race_inu_env_state[0..600], b"CELLS_STATE_DIR=")
+        env_p = env_p + b_copy(g_race_inu_env_state[env_p..600], state_dir.as_bytes())
+        let state_env_str = str.from_bytes(g_race_inu_env_state[0..env_p])
+
+        var tb_b: [16]u8
+        let ts_b = text.FormatI64(tier as i64, tb_b[0..16]) ?? b"1"
+        var tfp = b_copy(g_race_inu_tier_flag[0..32], b"--tier=")
+        tfp = tfp + b_copy(g_race_inu_tier_flag[tfp..32], ts_b)
+        let tier_flag_str = str.from_bytes(g_race_inu_tier_flag[0..tfp])
+
+        var empty_env: [1]str
+        for ci in 0usize..cand_cnt {
+            admitted[ci] = false
+            active_pids[ci] = 0
+            active_pipes[ci] = -1
+            events[ci] = 1
+            ready[ci] = 0
+            g_race_inu_out_len[ci] = 0
+            if has_budget && spent_micros + cand_cost > budget_micros {
+                race_set_status(&mut g_race_cands[ci], b"budget_exceeded")
+                g_race_cands[ci].CheckRC = 51
+                let _ = history.Sha256Hex(b"EUS5101: budget ceiling exceeded", g_race_cands[ci].OutHash[0..64])
+                budget_hit = true
+                continue
+            }
+            spent_micros = spent_micros + cand_cost
+            g_race_cands[ci].CostMicros = cand_cost
+            admitted[ci] = true
+
+            // Launch parallel `inu` sessions inside isolated CoW branches via proc.start_pipes.
+            var wrap: [32]str
+            var wn = 0usize
+            wrap[wn] = state_env_str; wn = wn + 1
+            wrap[wn] = inu_bin; wn = wn + 1
+            wrap[wn] = "-p"; wn = wn + 1
+            wrap[wn] = g_race_cands[ci].OverlayDir; wn = wn + 1
+            if agent_harness.len > 0 {
+                wrap[wn] = "--harness"; wn = wn + 1
+                wrap[wn] = agent_harness; wn = wn + 1
+            } else if str.starts_with(agent_model, "/") {
+                wrap[wn] = "--model"; wn = wn + 1
+                wrap[wn] = agent_model; wn = wn + 1
+            } else {
+                wrap[wn] = "--local"; wn = wn + 1
+                wrap[wn] = agent_model; wn = wn + 1
+            }
+            wrap[wn] = tier_flag_str; wn = wn + 1
+            if warm_vm {
+                wrap[wn] = "--warm"; wn = wn + 1
+            }
+            if vm_pool_sock.len > 0 {
+                wrap[wn] = "--vm-pool-sock"; wn = wn + 1
+                wrap[wn] = vm_pool_sock; wn = wn + 1
+            }
+            wrap[wn] = "--kuda"; wn = wn + 1
+            if factotum_sock.len > 0 {
+                wrap[wn] = "--factotum-sock"; wn = wn + 1
+                wrap[wn] = factotum_sock; wn = wn + 1
+            }
+            if egress_sock.len > 0 {
+                wrap[wn] = "--egress-sock"; wn = wn + 1
+                wrap[wn] = egress_sock; wn = wn + 1
+            }
+            if egress_url.len > 0 {
+                wrap[wn] = "--egress-url"; wn = wn + 1
+                wrap[wn] = egress_url; wn = wn + 1
+            }
+            wrap[wn] = "--json"; wn = wn + 1
+
+            var in_fd = -1i32
+            var out_fd = -1i32
+            let pid = proc.start_pipes("/usr/bin/env", wrap[0..wn], empty_env[0..0], abs_base, &mut in_fd, &mut out_fd) ?? -1i32
+            if pid > 0 {
+                fs.close(in_fd)
+                active_pids[ci] = pid
+                active_pipes[ci] = out_fd
+                active_left = active_left + 1
+            } else {
+                race_set_status(&mut g_race_cands[ci], b"agent_spawn_failed")
+                g_race_cands[ci].AgentRC = 127
+                let _ = history.Sha256Hex(b"inu spawn failed", g_race_cands[ci].OutHash[0..64])
+            }
         }
-        if has_budget && spent_micros + cand_cost > budget_micros {
-            race_set_status(&mut g_race_cands[ci], b"budget_exceeded")
-            g_race_cands[ci].CheckRC = 51
-            let _ = history.Sha256Hex(b"EUS5101: budget ceiling exceeded", g_race_cands[ci].OutHash[0..64])
-            budget_hit = true
-            continue
+
+        // Poll all parallel `inu` branches until completion or speculative race win.
+        let deadline_ns = clock.mono_ns() + 180000000000u64 // 180s hard cap
+        while active_left > 0 {
+            if clock.mono_ns() > deadline_ns {
+                for ci in 0usize..cand_cnt {
+                    if active_pids[ci] > 0 {
+                        if active_pipes[ci] >= 0 { fs.close(active_pipes[ci]); active_pipes[ci] = -1 }
+                        race_terminate_subtree(active_pids[ci])
+                        active_pids[ci] = 0
+                        active_left = active_left - 1
+                        race_set_status(&mut g_race_cands[ci], b"agent_timeout")
+                        g_race_cands[ci].AgentRC = 124
+                    }
+                }
+                break
+            }
+            let polled = net.poll(active_pipes[0..cand_cnt], events[0..cand_cnt], ready[0..cand_cnt], 25)
+            for ci in 0usize..cand_cnt {
+                if active_pids[ci] <= 0 { continue }
+                if active_pipes[ci] >= 0 {
+                    if polled.err == 0 && ready[ci] != 0 {
+                        let got = fs.read_fd(active_pipes[ci], g_race_read_chunk[0..4096]) ?? 0usize
+                        if got > 0 {
+                            let off = g_race_inu_out_len[ci]
+                            let added = b_copy(g_race_inu_out[ci][off..16384], g_race_read_chunk[0..got])
+                            g_race_inu_out_len[ci] = off + added
+                            continue
+                        }
+                        fs.close(active_pipes[ci])
+                        active_pipes[ci] = -1
+                    } else if polled.err != 0 {
+                        fs.close(active_pipes[ci])
+                        active_pipes[ci] = -1
+                    } else {
+                        continue
+                    }
+                }
+                var code = 125i32
+                let wr = proc.wait_nb(active_pids[ci], &mut code)
+                if wr.err == 0 && !wr.val { continue }
+                if wr.err != 0 { code = 125 }
+                active_pids[ci] = 0
+                active_left = active_left - 1
+                g_race_cands[ci].AgentRC = code
+
+                let out_slice = g_race_inu_out[ci][0..g_race_inu_out_len[ci]]
+                let ws_n = race_extract_inu_workspace(out_slice, g_race_cands[ci].BranchWs[0..128])
+                if ws_n > 0 {
+                    g_race_cands[ci].BranchWsLen = ws_n
+                    g_race_cands[ci].Created = true
+                }
+                if winner_idx >= 0 {
+                    race_set_status(&mut g_race_cands[ci], b"skipped_race_lost")
+                    continue
+                }
+                if code != 0 || ws_n == 0 {
+                    race_set_status(&mut g_race_cands[ci], b"agent_failed")
+                    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], out_slice)
+                    let _ = history.Sha256Hex(out_slice, g_race_cands[ci].OutHash[0..64])
+                    continue
+                }
+                if race_verify_branch(cells_bin, state_dir, &ws_opts, ci, pkg_arg, verify_arg, test_arg) {
+                    winner_idx = ci as i32
+                    // Immediately cancel any still-running losing `inu` sessions (full process subtree) and reap them.
+                    for oi in 0usize..cand_cnt {
+                        if active_pids[oi] > 0 {
+                            if active_pipes[oi] >= 0 { fs.close(active_pipes[oi]); active_pipes[oi] = -1 }
+                            race_terminate_subtree(active_pids[oi])
+                            active_pids[oi] = 0
+                            active_left = active_left - 1
+                            race_set_status(&mut g_race_cands[oi], b"skipped_race_lost")
+                            let _ = history.Sha256Hex(b"canceled_race_lost", g_race_cands[oi].OutHash[0..64])
+                        }
+                    }
+                    break
+                }
+            }
         }
+    } else {
+        // Classic overlay mode: fork isolated CoW branches from a shared root workspace.
+        var rp = b_copy(g_race_root_ws[0..96], b"prbot-r-")
+        rp = rp + b_copy(g_race_root_ws[rp..96], pid_s)
+        g_race_root_ws[rp] = 45u8; rp = rp + 1
+        rp = rp + b_copy(g_race_root_ws[rp..96], mono_s)
+        root_ws = str.from_bytes(g_race_root_ws[0..rp])
 
-        // Fork isolated CoW branch from root workspace using bounded internal branch name
-        // (<root_ws>-c<idx>) so long candidate names never overflow ValidWsName's 64-byte cap.
-        var cidx_b: [16]u8
-        let cidx_s = text.FormatU64(ci as u64, cidx_b[0..16]) ?? b"0"
-        var bp = b_copy(g_race_cands[ci].BranchWs[0..128], root_ws.as_bytes())
-        bp = bp + b_copy(g_race_cands[ci].BranchWs[bp..128], b"-c")
-        bp = bp + b_copy(g_race_cands[ci].BranchWs[bp..128], cidx_s)
-        g_race_cands[ci].BranchWsLen = bp
-        let branch_ws = str.from_bytes(g_race_cands[ci].BranchWs[0..bp])
-
-        let br_rc = engine.WsBranch(cells_bin, state_dir, root_ws, branch_ws, g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
-        if br_rc != 0 {
-            race_set_status(&mut g_race_cands[ci], b"branch_failed")
-            let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
-            continue
+        var out_n = 0usize
+        let cr_rc = engine.WsCreate(cells_bin, state_dir, root_ws, abs_base, g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+        if cr_rc != 0 {
+            eprintln("prbot race: cells ws create failed (rc={}): {}", cr_rc, str.from_bytes(g_race_cmd_out[0..out_n]))
+            race_cleanup(cells_bin, state_dir, root_ws, false, cand_cnt, -1, owned_state)
+            return 1
         }
-        g_race_cands[ci].Created = true
+        root_created = true
 
-        // Stage candidate overlay into the isolated CoW branch upper layer (base remains 100% untouched).
-        var bdir_b: [640]u8
-        var up_b: [704]u8
-        let bdir = join_p(state_dir, branch_ws.as_bytes(), bdir_b[0..640])
-        let upper_dir = join_p(bdir, b"upper", up_b[0..704])
-        if !stage_overlay_dir(g_race_cands[ci].OverlayDir, upper_dir, 0u32) {
-            race_set_status(&mut g_race_cands[ci], b"stage_failed")
-            let _ = history.Sha256Hex(b"overlay stage failed", g_race_cands[ci].OutHash[0..64])
-            continue
+        for ci in 0usize..cand_cnt {
+            if winner_idx >= 0 {
+                race_set_status(&mut g_race_cands[ci], b"skipped_race_lost")
+                let _ = history.Sha256Hex(b"", g_race_cands[ci].OutHash[0..64])
+                continue
+            }
+            if has_budget && spent_micros + cand_cost > budget_micros {
+                race_set_status(&mut g_race_cands[ci], b"budget_exceeded")
+                g_race_cands[ci].CheckRC = 51
+                let _ = history.Sha256Hex(b"EUS5101: budget ceiling exceeded", g_race_cands[ci].OutHash[0..64])
+                budget_hit = true
+                continue
+            }
+
+            // Bounded internal branch name (<root_ws>-c<idx>) avoids ValidWsName 64-byte overflow.
+            var cidx_b: [16]u8
+            let cidx_s = text.FormatU64(ci as u64, cidx_b[0..16]) ?? b"0"
+            var bp = b_copy(g_race_cands[ci].BranchWs[0..128], root_ws.as_bytes())
+            bp = bp + b_copy(g_race_cands[ci].BranchWs[bp..128], b"-c")
+            bp = bp + b_copy(g_race_cands[ci].BranchWs[bp..128], cidx_s)
+            g_race_cands[ci].BranchWsLen = bp
+            let branch_ws = str.from_bytes(g_race_cands[ci].BranchWs[0..bp])
+
+            let br_rc = engine.WsBranch(cells_bin, state_dir, root_ws, branch_ws, g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
+            if br_rc != 0 {
+                race_set_status(&mut g_race_cands[ci], b"branch_failed")
+                let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
+                continue
+            }
+            g_race_cands[ci].Created = true
+
+            var bdir_b: [640]u8
+            var up_b: [704]u8
+            let bdir = join_p(state_dir, branch_ws.as_bytes(), bdir_b[0..640])
+            let upper_dir = join_p(bdir, b"upper", up_b[0..704])
+            if !stage_overlay_dir(g_race_cands[ci].OverlayDir, upper_dir, 0u32) {
+                race_set_status(&mut g_race_cands[ci], b"stage_failed")
+                let _ = history.Sha256Hex(b"overlay stage failed", g_race_cands[ci].OutHash[0..64])
+                continue
+            }
+
+            spent_micros = spent_micros + cand_cost
+            g_race_cands[ci].CostMicros = cand_cost
+
+            if race_verify_branch(cells_bin, state_dir, &ws_opts, ci, pkg_arg, verify_arg, test_arg) {
+                winner_idx = ci as i32
+            }
         }
-
-        // Charge candidate evaluation cost against the micro-USD budget ceiling.
-        spent_micros = spent_micros + cand_cost
-        g_race_cands[ci].CostMicros = cand_cost
-
-        // 1. Run `kuda check --no-cache <pkg>` inside the isolated CoW cell.
-        var chk_args: [3]str
-        chk_args[0] = "check"
-        chk_args[1] = "--no-cache"
-        chk_args[2] = pkg_arg
-        let chk_rc = engine.WsRun(cells_bin, branch_ws, &ws_opts, "kuda", chk_args[0..3], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
-        g_race_cands[ci].CheckRC = chk_rc
-        let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
-        if chk_rc != 0 {
-            race_set_status(&mut g_race_cands[ci], b"check_failed")
-            continue
-        }
-
-        // 2. Run `kuda test <test_arg>` inside the isolated CoW cell.
-        var tst_args: [2]str
-        tst_args[0] = "test"
-        tst_args[1] = test_arg
-        let tst_rc = engine.WsRun(cells_bin, branch_ws, &ws_opts, "kuda", tst_args[0..2], g_race_cmd_out[0..g_race_cmd_out.len], &mut out_n)
-        g_race_cands[ci].TestRC = tst_rc
-        let _ = history.Sha256Hex(g_race_cmd_out[0..out_n], g_race_cands[ci].OutHash[0..64])
-        if tst_rc != 0 {
-            race_set_status(&mut g_race_cands[ci], b"test_failed")
-            continue
-        }
-
-        race_set_status(&mut g_race_cands[ci], b"ok")
-        winner_idx = ci as i32
     }
 
     var diff_n = 0usize
     var promoted = false
     var status_b = b"domain_failed"
     var winner_name = b""
+    var winner_ws = b""
     if winner_idx >= 0 {
         let wi = winner_idx as usize
-        let win_ws = str.from_bytes(g_race_cands[wi].BranchWs[0..g_race_cands[wi].BranchWsLen])
+        let win_ws_str = str.from_bytes(g_race_cands[wi].BranchWs[0..g_race_cands[wi].BranchWsLen])
         winner_name = g_race_cands[wi].Name.as_bytes()
-        let _ = engine.WsDiff(cells_bin, state_dir, win_ws, g_race_diff[0..g_race_diff.len], &mut diff_n)
+        winner_ws = g_race_cands[wi].BranchWs[0..g_race_cands[wi].BranchWsLen]
+        let _ = engine.WsDiff(cells_bin, state_dir, win_ws_str, g_race_diff[0..g_race_diff.len], &mut diff_n)
         if promote {
             var apply_n = 0usize
-            let arc = engine.WsApply(cells_bin, state_dir, win_ws, abs_target, g_race_cmd_out[0..g_race_cmd_out.len], &mut apply_n)
+            let arc = engine.WsApply(cells_bin, state_dir, win_ws_str, abs_target, g_race_cmd_out[0..g_race_cmd_out.len], &mut apply_n)
             if arc == 0 {
                 promoted = true
                 status_b = b"ok"
@@ -496,13 +1159,47 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         status_b = b"budget_exceeded"
     }
 
-    // Always clean up every CoW branch and root workspace before returning.
-    race_cleanup(cells_bin, state_dir, root_ws, true, cand_cnt, owned_state)
-
-    // Emit signed eusocia.provenance/v1 receipt.
     var rid_b: [64]u8
     let rid_n = journal.NewRunID(rid_b[0..64])
+
+    var keep_idx: i32 = -1
+    if keep_winner && winner_idx >= 0 && !promoted && abs_races_dir.len > 0 {
+        keep_idx = winner_idx
+    }
+
+    var rec_write_ok = true
+    if abs_races_dir.len > 0 {
+        var rec_ws = b""
+        if keep_idx >= 0 { rec_ws = winner_ws }
+        rec_write_ok = race_write_ui_record(
+            abs_races_dir,
+            rid_b[0..rid_n],
+            status_b,
+            agent_mode,
+            abs_base,
+            abs_target,
+            state_dir,
+            winner_name,
+            rec_ws,
+            promoted,
+            tier,
+            budget_micros,
+            spent_micros,
+            g_race_diff[0..diff_n],
+            cand_cnt,
+        )
+        if !rec_write_ok {
+            eprintln("prbot race: failed to persist race record to {}", abs_races_dir)
+        }
+    }
+
+    // Clean up every CoW branch and root workspace (retaining winner ONLY when --keep-winner + --races-dir).
+    race_cleanup(cells_bin, state_dir, root_ws, root_created, cand_cnt, keep_idx, owned_state)
+
+    // Emit signed eusocia.provenance/v1 receipt.
     var hp = b_copy(g_race_hash_in[0..g_race_hash_in.len], abs_base.as_bytes())
+    hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], b"|")
+    hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], agent_mode.as_bytes())
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], b"|")
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], pkg_arg.as_bytes())
     hp = hp + b_copy(g_race_hash_in[hp..g_race_hash_in.len], b"|")
@@ -524,6 +1221,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         json.Key(&mut sw, g_race_steps[0..g_race_steps.len], b"status")
         json.StrVal(&mut sw, g_race_steps[0..g_race_steps.len], g_race_cands[ci].Status[0..g_race_cands[ci].StatusLen])
         var ec = g_race_cands[ci].CheckRC
+        if ec == 0 && verify_arg.len > 0 { ec = g_race_cands[ci].VerifyRC }
         if ec == 0 { ec = g_race_cands[ci].TestRC }
         json.Key(&mut sw, g_race_steps[0..g_race_steps.len], b"exit_code")
         json.I64Val(&mut sw, g_race_steps[0..g_race_steps.len], ec as i64)
@@ -564,6 +1262,8 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         json.ObjBegin(&mut w, g_race_json[0..g_race_json.len])
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"run_id")
         json.StrVal(&mut w, g_race_json[0..g_race_json.len], rid_b[0..rid_n])
+        json.Key(&mut w, g_race_json[0..g_race_json.len], b"agent")
+        json.StrVal(&mut w, g_race_json[0..g_race_json.len], agent_mode.as_bytes())
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"status")
         json.StrVal(&mut w, g_race_json[0..g_race_json.len], status_b)
         json.Key(&mut w, g_race_json[0..g_race_json.len], b"winner")
@@ -590,8 +1290,12 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
             json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].Name.as_bytes())
             json.Key(&mut w, g_race_json[0..g_race_json.len], b"status")
             json.StrVal(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].Status[0..g_race_cands[ci].StatusLen])
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"agent_rc")
+            json.I64Val(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].AgentRC as i64)
             json.Key(&mut w, g_race_json[0..g_race_json.len], b"check_rc")
             json.I64Val(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].CheckRC as i64)
+            json.Key(&mut w, g_race_json[0..g_race_json.len], b"verify_rc")
+            json.I64Val(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].VerifyRC as i64)
             json.Key(&mut w, g_race_json[0..g_race_json.len], b"test_rc")
             json.I64Val(&mut w, g_race_json[0..g_race_json.len], g_race_cands[ci].TestRC as i64)
             json.Key(&mut w, g_race_json[0..g_race_json.len], b"cost_micros")
@@ -602,16 +1306,16 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         json.ObjEnd(&mut w, g_race_json[0..g_race_json.len])
         println("{}", str.from_bytes(g_race_json[0..w.pos]))
     } else {
-        println("prbot race ({}): status={} winner={} promoted={} spent_micros={}/{}", str.from_bytes(rid_b[0..rid_n]), str.from_bytes(status_b), str.from_bytes(winner_name), promoted, spent_micros, budget_micros)
+        println("prbot race ({}, agent={}): status={} winner={} promoted={} spent_micros={}/{}", str.from_bytes(rid_b[0..rid_n]), agent_mode, str.from_bytes(status_b), str.from_bytes(winner_name), promoted, spent_micros, budget_micros)
         for ci in 0usize..cand_cnt {
-            println("  candidate {}: status={} check_rc={} test_rc={} cost_micros={}", g_race_cands[ci].Name, str.from_bytes(g_race_cands[ci].Status[0..g_race_cands[ci].StatusLen]), g_race_cands[ci].CheckRC, g_race_cands[ci].TestRC, g_race_cands[ci].CostMicros)
+            println("  candidate {}: status={} agent_rc={} check_rc={} verify_rc={} test_rc={} cost_micros={}", g_race_cands[ci].Name, str.from_bytes(g_race_cands[ci].Status[0..g_race_cands[ci].StatusLen]), g_race_cands[ci].AgentRC, g_race_cands[ci].CheckRC, g_race_cands[ci].VerifyRC, g_race_cands[ci].TestRC, g_race_cands[ci].CostMicros)
         }
         if diff_n > 0 {
             print("{}", str.from_bytes(g_race_diff[0..diff_n]))
         }
     }
 
-    if !prov_write_ok { return 1 }
+    if !prov_write_ok || !rec_write_ok { return 1 }
     if winner_idx >= 0 && str.from_bytes(status_b) == "ok" { return 0 }
     return 1
 }

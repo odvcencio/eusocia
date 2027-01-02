@@ -1,0 +1,446 @@
+// CoW Race record persistence, safe path validation, and micro-USD formatting
+// for the Eusocia Shimu Control Center (/races, /api/races/<id>/promote, /events).
+pkg ui
+
+import (
+    std.fs as stdfs
+    std.json
+    std.text
+)
+
+const (
+    MAX_UI_RACE_CANDS: usize = 8
+    MAX_UI_RACES_LIST: usize = 32
+    MAX_UI_RUNS_LIST: usize = 32
+)
+
+struct RaceCandRecord {
+    Name: [64]u8,
+    NameLen: usize,
+    Status: [32]u8,
+    StatusLen: usize,
+    CheckRC: i32,
+    VerifyRC: i32,
+    TestRC: i32,
+    CostMicros: i64,
+    BranchWs: [128]u8,
+    BranchWsLen: usize,
+    Diff: [4096]u8,
+    DiffLen: usize,
+    LogExcerpt: [1024]u8,
+    LogLen: usize,
+}
+
+struct RaceRecord {
+    RaceID: [64]u8,
+    RaceIDLen: usize,
+    Status: [32]u8,
+    StatusLen: usize,
+    Revision: u64,
+    Agent: [32]u8,
+    AgentLen: usize,
+    BaseDir: [512]u8,
+    BaseDirLen: usize,
+    TargetDir: [512]u8,
+    TargetDirLen: usize,
+    StateDir: [512]u8,
+    StateDirLen: usize,
+    Winner: [64]u8,
+    WinnerLen: usize,
+    WinnerWs: [128]u8,
+    WinnerWsLen: usize,
+    Promoted: bool,
+    Tier: i32,
+    BudgetMicros: i64,
+    SpentMicros: i64,
+    Diff: [8192]u8,
+    DiffLen: usize,
+    CandCount: usize,
+    Cands: [8]RaceCandRecord,
+}
+
+var g_race_io: [131072]u8
+var g_race_lbuf: [65536]u8
+
+// ValidSafeID permits strictly [a-zA-Z0-9._-] (1..64 bytes), rejecting '.', '..', '/', '\'.
+func ValidSafeID(id: str) -> bool {
+    let b = id.as_bytes()
+    if b.len == 0 || b.len > 64 { return false }
+    if id == "." || id == ".." { return false }
+    for i in 0usize..b.len {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+    }
+    return true
+}
+
+func has_dotdot_segment(p: []u8) -> bool {
+    var i = 0usize
+    while i < p.len {
+        while i < p.len && p[i] == 47u8 { i = i + 1 }
+        let start = i
+        while i < p.len && p[i] != 47u8 { i = i + 1 }
+        let seg = p[start..i]
+        if seg.len == 2 && seg[0] == 46u8 && seg[1] == 46u8 {
+            return true
+        }
+    }
+    return false
+}
+
+func has_unsafe_path_bytes(p: []u8) -> bool {
+    if p.len == 0 || p.len > 512 { return true }
+    for i in 0usize..p.len {
+        let c = p[i]
+        if c < 32u8 || c == 127u8 || c == 92u8 || c == 34u8 || c == 39u8 || c == 96u8 || c == 59u8 || c == 124u8 || c == 38u8 || c == 36u8 {
+            return true
+        }
+    }
+    return false
+}
+
+func strip_trailing_slashes(p: []u8) -> []u8 {
+    var end = p.len
+    while end > 1 && p[end - 1] == 47u8 {
+        end = end - 1
+    }
+    return p[0..end]
+}
+
+// path_contains_symlink checks every path prefix from root down to full_path,
+// failing closed if any component is a symbolic link.
+func path_contains_symlink(full_path: []u8) -> bool uses /fs:ro {
+    var rl: [256]u8
+    var i = 1usize
+    while i <= full_path.len {
+        if i == full_path.len || full_path[i] == 47u8 {
+            let sub = str.from_bytes(full_path[0..i])
+            if fs.readlink(sub, rl[0..256]).err == 0 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// IsSafeDirPath validates an absolute directory path with no '..' segments,
+// no control/shell metachars, no symlinks, and existing as S_IFDIR on disk.
+func IsSafeDirPath(path: str) -> bool uses /fs:ro {
+    let pb = strip_trailing_slashes(path.as_bytes())
+    if has_unsafe_path_bytes(pb) || pb[0] != 47u8 { return false }
+    if has_dotdot_segment(pb) { return false }
+    if path_contains_symlink(pb) { return false }
+    let md = fs.mode(str.from_bytes(pb))
+    if md.err != 0 { return false }
+    return (md.val & 61440usize) == 16384usize // S_IFDIR
+}
+
+// IsSafePromotePath enforces strict path-traversal & symlink resistance:
+// target_path MUST be absolute, free of '..' and symlinks, an existing directory
+// (S_IFDIR), and strictly inside allowed_root (or equal to allowed_root).
+func IsSafePromotePath(target_path: str, allowed_root: str) -> bool uses /fs:ro {
+    let tb = strip_trailing_slashes(target_path.as_bytes())
+    let rb = strip_trailing_slashes(allowed_root.as_bytes())
+    if has_unsafe_path_bytes(tb) || has_unsafe_path_bytes(rb) { return false }
+    if tb[0] != 47u8 || rb[0] != 47u8 { return false }
+    if has_dotdot_segment(tb) || has_dotdot_segment(rb) { return false }
+    if tb.len < rb.len { return false }
+    for i in 0usize..rb.len {
+        if tb[i] != rb[i] { return false }
+    }
+    // Enforce directory boundary unless allowed_root is "/".
+    if tb.len > rb.len && rb.len > 1 && tb[rb.len] != 47u8 {
+        return false
+    }
+    if path_contains_symlink(tb) { return false }
+    let md = fs.mode(str.from_bytes(tb))
+    if md.err != 0 { return false }
+    return (md.val & 61440usize) == 16384usize // S_IFDIR
+}
+
+func RacesDirFromRunsDir(runs_dir: str, mut dst: []mut u8) -> str {
+    var p = 0usize
+    if str.ends_with(runs_dir, "/runs") {
+        p = u_copy(dst, str.slice(runs_dir, 0, runs_dir.len - 5).as_bytes())
+    } else {
+        p = u_copy(dst, runs_dir.as_bytes())
+    }
+    p = p + u_copy(dst[p..dst.len], b"/races")
+    return str.from_bytes(dst[0..p])
+}
+
+func ui_join(a: str, b: []u8, mut dst: []mut u8) -> str {
+    var p = u_copy(dst, a.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + u_copy(dst[p..dst.len], b)
+    return str.from_bytes(dst[0..p])
+}
+
+// FormatMicrosUSD formats an exact integer micro-USD value as "$D.FFFFFF".
+func FormatMicrosUSD(micros: i64, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    var v = micros
+    if v < 0 {
+        if pos < dst.len { dst[pos] = 45u8; pos = pos + 1 }
+        v = -v
+    }
+    if pos < dst.len { dst[pos] = 36u8; pos = pos + 1 } // '$'
+    let whole = v / 1000000i64
+    let frac = v % 1000000i64
+    var nb: [32]u8
+    let ws = text.FormatI64(whole, nb[0..32]) ?? b"0"
+    pos = pos + u_copy(dst[pos..dst.len], ws)
+    if pos < dst.len { dst[pos] = 46u8; pos = pos + 1 } // '.'
+    var div = 100000i64
+    for _ in 0usize..6 {
+        let d = ((frac / div) % 10i64) as u8
+        if pos < dst.len { dst[pos] = 48u8 + d; pos = pos + 1 }
+        div = div / 10i64
+    }
+    return pos
+}
+
+func r_json_unesc(obj: []u8, key: []u8, mut dst: []mut u8) -> usize {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return 0 }
+    let raw = obj[f.val.start..f.val.end]
+    if raw.len < 2 || raw[0] != 34u8 { return 0 }
+    let res = json.UnescapeString(raw, dst)
+    if res.err != 0 { return 0 }
+    return res.val.len
+}
+
+func r_json_i64(obj: []u8, key: []u8, def: i64) -> i64 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return def }
+    return text.ParseInt(obj[f.val.start..f.val.end]) ?? def
+}
+
+func r_json_bool(obj: []u8, key: []u8) -> bool {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return false }
+    return bytes_eq(obj[f.val.start..f.val.end], b"true")
+}
+
+func ParseRaceJSON(data: []u8, out: &mut RaceRecord) -> bool {
+    out.RaceIDLen = r_json_unesc(data, b"race_id", out.RaceID[0..64])
+    if out.RaceIDLen == 0 {
+        out.RaceIDLen = r_json_unesc(data, b"run_id", out.RaceID[0..64])
+    }
+    if out.RaceIDLen == 0 { return false }
+    out.StatusLen = r_json_unesc(data, b"status", out.Status[0..32])
+    var rev = r_json_i64(data, b"revision", 1i64)
+    if rev < 1 { rev = 1 }
+    out.Revision = rev as u64
+    out.AgentLen = r_json_unesc(data, b"agent", out.Agent[0..32])
+    if out.AgentLen == 0 { out.AgentLen = u_copy(out.Agent[0..32], b"overlay") }
+    out.BaseDirLen = r_json_unesc(data, b"base_dir", out.BaseDir[0..512])
+    out.TargetDirLen = r_json_unesc(data, b"target_dir", out.TargetDir[0..512])
+    out.StateDirLen = r_json_unesc(data, b"state_dir", out.StateDir[0..512])
+    out.WinnerLen = r_json_unesc(data, b"winner", out.Winner[0..64])
+    out.WinnerWsLen = r_json_unesc(data, b"winner_ws", out.WinnerWs[0..128])
+    out.Promoted = r_json_bool(data, b"promoted")
+    out.Tier = r_json_i64(data, b"tier", 1i64) as i32
+    out.BudgetMicros = r_json_i64(data, b"budget_micros", 0i64)
+    out.SpentMicros = r_json_i64(data, b"spent_micros", 0i64)
+    out.DiffLen = r_json_unesc(data, b"diff", out.Diff[0..8192])
+    out.CandCount = 0
+
+    let cf = json.Field(data, b"candidates")
+    if cf.err != 0 { return true }
+    let arr = data[cf.val.start..cf.val.end]
+    if arr.len < 2 || arr[0] != 91u8 { return true }
+
+    var pos = 1usize
+    while pos < arr.len && out.CandCount < MAX_UI_RACE_CANDS {
+        while pos < arr.len && (arr[pos] == 32u8 || arr[pos] == 10u8 || arr[pos] == 13u8 || arr[pos] == 9u8 || arr[pos] == 44u8) {
+            pos = pos + 1
+        }
+        if pos >= arr.len || arr[pos] == 93u8 { break }
+        if arr[pos] != 123u8 { break }
+        let start = pos
+        var depth = 0i32
+        var in_str = false
+        var esc = false
+        while pos < arr.len {
+            let c = arr[pos]
+            if in_str {
+                if esc { esc = false }
+                else if c == 92u8 { esc = true }
+                else if c == 34u8 { in_str = false }
+            } else {
+                if c == 34u8 { in_str = true }
+                else if c == 123u8 { depth = depth + 1 }
+                else if c == 125u8 {
+                    depth = depth - 1
+                    if depth == 0 { pos = pos + 1; break }
+                }
+            }
+            pos = pos + 1
+        }
+        if depth != 0 { break }
+        let obj = arr[start..pos]
+        let idx = out.CandCount
+        out.Cands[idx].NameLen = r_json_unesc(obj, b"name", out.Cands[idx].Name[0..64])
+        out.Cands[idx].StatusLen = r_json_unesc(obj, b"status", out.Cands[idx].Status[0..32])
+        out.Cands[idx].CheckRC = r_json_i64(obj, b"check_rc", -1i64) as i32
+        out.Cands[idx].VerifyRC = r_json_i64(obj, b"verify_rc", -1i64) as i32
+        out.Cands[idx].TestRC = r_json_i64(obj, b"test_rc", -1i64) as i32
+        out.Cands[idx].CostMicros = r_json_i64(obj, b"cost_micros", 0i64)
+        out.Cands[idx].BranchWsLen = r_json_unesc(obj, b"branch_ws", out.Cands[idx].BranchWs[0..128])
+        out.Cands[idx].DiffLen = r_json_unesc(obj, b"diff", out.Cands[idx].Diff[0..4096])
+        out.Cands[idx].LogLen = r_json_unesc(obj, b"log_excerpt", out.Cands[idx].LogExcerpt[0..1024])
+        out.CandCount = idx + 1
+    }
+    return true
+}
+
+func WriteRaceJSON(r: &RaceRecord, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"race_id")
+    json.StrVal(&mut w, dst, r.RaceID[0..r.RaceIDLen])
+    json.Key(&mut w, dst, b"status")
+    json.StrVal(&mut w, dst, r.Status[0..r.StatusLen])
+    json.Key(&mut w, dst, b"revision")
+    json.U64Val(&mut w, dst, r.Revision)
+    json.Key(&mut w, dst, b"agent")
+    json.StrVal(&mut w, dst, r.Agent[0..r.AgentLen])
+    json.Key(&mut w, dst, b"base_dir")
+    json.StrVal(&mut w, dst, r.BaseDir[0..r.BaseDirLen])
+    json.Key(&mut w, dst, b"target_dir")
+    json.StrVal(&mut w, dst, r.TargetDir[0..r.TargetDirLen])
+    json.Key(&mut w, dst, b"state_dir")
+    json.StrVal(&mut w, dst, r.StateDir[0..r.StateDirLen])
+    json.Key(&mut w, dst, b"winner")
+    json.StrVal(&mut w, dst, r.Winner[0..r.WinnerLen])
+    json.Key(&mut w, dst, b"winner_ws")
+    json.StrVal(&mut w, dst, r.WinnerWs[0..r.WinnerWsLen])
+    json.Key(&mut w, dst, b"promoted")
+    json.BoolVal(&mut w, dst, r.Promoted)
+    json.Key(&mut w, dst, b"tier")
+    json.I64Val(&mut w, dst, r.Tier as i64)
+    json.Key(&mut w, dst, b"budget_micros")
+    json.I64Val(&mut w, dst, r.BudgetMicros)
+    json.Key(&mut w, dst, b"spent_micros")
+    json.I64Val(&mut w, dst, r.SpentMicros)
+    json.Key(&mut w, dst, b"diff")
+    json.StrVal(&mut w, dst, r.Diff[0..r.DiffLen])
+    json.Key(&mut w, dst, b"candidates")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..r.CandCount {
+        let c = r.Cands[i]
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, c.Name[0..c.NameLen])
+        json.Key(&mut w, dst, b"status")
+        json.StrVal(&mut w, dst, c.Status[0..c.StatusLen])
+        json.Key(&mut w, dst, b"check_rc")
+        json.I64Val(&mut w, dst, c.CheckRC as i64)
+        json.Key(&mut w, dst, b"verify_rc")
+        json.I64Val(&mut w, dst, c.VerifyRC as i64)
+        json.Key(&mut w, dst, b"test_rc")
+        json.I64Val(&mut w, dst, c.TestRC as i64)
+        json.Key(&mut w, dst, b"cost_micros")
+        json.I64Val(&mut w, dst, c.CostMicros)
+        json.Key(&mut w, dst, b"branch_ws")
+        json.StrVal(&mut w, dst, c.BranchWs[0..c.BranchWsLen])
+        json.Key(&mut w, dst, b"diff")
+        json.StrVal(&mut w, dst, c.Diff[0..c.DiffLen])
+        json.Key(&mut w, dst, b"log_excerpt")
+        json.StrVal(&mut w, dst, c.LogExcerpt[0..c.LogLen])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func LoadRace(races_dir: str, race_id: str, out: &mut RaceRecord) -> bool uses /fs:ro {
+    if !ValidSafeID(race_id) || races_dir.len == 0 { return false }
+    var fname: [96]u8
+    var fp = u_copy(fname[0..96], race_id.as_bytes())
+    fp = fp + u_copy(fname[fp..96], b".json")
+    var pbuf: [640]u8
+    let path = ui_join(races_dir, fname[0..fp], pbuf[0..640])
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return false }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz == 0u64 || sz > (g_race_io.len as u64) {
+        fs.close(fd)
+        return false
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, g_race_io[off..n]) ?? 0usize
+        if got == 0 { break }
+        off = off + got
+    }
+    fs.close(fd)
+    return ParseRaceJSON(g_race_io[0..off], out)
+}
+
+func SaveRaceAtomic(races_dir: str, r: &RaceRecord) -> bool uses /fs:rw, /rand:ro {
+    let rid = str.from_bytes(r.RaceID[0..r.RaceIDLen])
+    if !ValidSafeID(rid) || races_dir.len == 0 { return false }
+    let _ = fs.mkdir_all(races_dir)
+    let n = WriteRaceJSON(r, g_race_io[0..g_race_io.len])
+    if n == 0 { return false }
+    var fname: [96]u8
+    var fp = u_copy(fname[0..96], rid.as_bytes())
+    fp = fp + u_copy(fname[fp..96], b".json")
+    var pbuf: [640]u8
+    let path = ui_join(races_dir, fname[0..fp], pbuf[0..640])
+    let wr = stdfs.WriteFileAtomic(path, g_race_io[0..n])
+    return wr.err == 0 && wr.val == n
+}
+
+func ListRaceIDs(races_dir: str, mut out_ids: []mut [64]u8, mut out_lens: []mut usize) -> usize uses /fs:ro {
+    if races_dir.len == 0 || !fs.exists(races_dir) { return 0 }
+    let n = fs.list(races_dir, g_race_lbuf[0..65536]) ?? 0usize
+    var off = 0usize
+    var cnt = 0usize
+    while off + 19 <= n && cnt < out_ids.len && cnt < out_lens.len {
+        let reclen = (g_race_lbuf[off + 16] as usize) | ((g_race_lbuf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > n { break }
+        var end = off + 19
+        while end < off + reclen && g_race_lbuf[end] != 0u8 { end = end + 1 }
+        let nm = str.from_bytes(g_race_lbuf[off + 19..end])
+        off = off + reclen
+        if str.ends_with(nm, ".json") && nm.len > 5 {
+            let base = str.slice(nm, 0, nm.len - 5)
+            if ValidSafeID(base) {
+                out_lens[cnt] = u_copy(out_ids[cnt][0..64], base.as_bytes())
+                cnt = cnt + 1
+            }
+        }
+    }
+    return cnt
+}
+
+func ListRunIDs(runs_dir: str, mut out_ids: []mut [64]u8, mut out_lens: []mut usize) -> usize uses /fs:ro {
+    if runs_dir.len == 0 || !fs.exists(runs_dir) { return 0 }
+    let n = fs.list(runs_dir, g_race_lbuf[0..65536]) ?? 0usize
+    var off = 0usize
+    var cnt = 0usize
+    while off + 19 <= n && cnt < out_ids.len && cnt < out_lens.len {
+        let reclen = (g_race_lbuf[off + 16] as usize) | ((g_race_lbuf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > n { break }
+        var end = off + 19
+        while end < off + reclen && g_race_lbuf[end] != 0u8 { end = end + 1 }
+        let nm = str.from_bytes(g_race_lbuf[off + 19..end])
+        off = off + reclen
+        if ValidSafeID(nm) {
+            out_lens[cnt] = u_copy(out_ids[cnt][0..64], nm.as_bytes())
+            cnt = cnt + 1
+        }
+    }
+    return cnt
+}

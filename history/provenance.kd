@@ -54,17 +54,27 @@ func HmacSha256Hex(key: []u8, msg: []u8, mut hex_out: []mut u8) -> usize {
     return crypto.HmacSha256Hex(key, msg, hex_out) ?? 0usize
 }
 
-// FileSha256Hex stream-hashes path into hex_out (returns 0 if missing or unreadable).
+// FileSha256Hex stream-hashes a regular file (S_IFREG, up to 64 MiB) into hex_out.
+// Rejects character/block devices, FIFOs, sockets, and directories fail-closed.
 func FileSha256Hex(path: str, mut hex_out: []mut u8) -> usize uses /fs:ro {
     if path.len == 0 || hex_out.len < 64 || !fs.exists(path) { return 0 }
+    let md = fs.mode(path)
+    if md.err != 0 || (md.val & 61440usize) != 32768usize { return 0 } // require S_IFREG
     let fd = fs.open_ro(path) ?? -1i32
     if fd < 0 { return 0 }
+    let fsz = fs.fsize(fd) ?? 0u64
+    if fsz > 67108864u64 {
+        fs.close(fd)
+        return 0
+    }
     var st: crypto.Sha256State
     crypto.Sha256Init(&mut st)
     var chunk: [4096]u8
     var off = 0u64
-    while true {
-        let got = fs.pread(fd, off, chunk[0..4096]) ?? 0usize
+    while off < fsz {
+        var want = 4096usize
+        if fsz - off < 4096u64 { want = (fsz - off) as usize }
+        let got = fs.pread(fd, off, chunk[0..want]) ?? 0usize
         if got == 0 { break }
         crypto.Sha256Update(&mut st, chunk[0..got])
         off = off + (got as u64)
@@ -189,7 +199,7 @@ func WriteProvenanceForRun(
     lockfile_path: str,
     hmac_key: []u8,
     mut out_buf: []mut u8,
-) -> usize uses /fs:rw {
+) -> usize uses /fs:rw, /rand:ro {
     var env: EnvSnapshot
     CaptureEnv(env_target, &mut env)
     var lock_hex: [64]u8

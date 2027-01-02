@@ -3,6 +3,8 @@ pkg engine
 import (
     eusocia.ir
     eusocia.journal
+    std.crypto
+    std.hex
 )
 
 // Independent literal exec steps with explicit unlimited timeouts can run
@@ -82,17 +84,21 @@ func launch_literal(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions
 
 // Drain all pipes while the children run, even past the journal's output
 // limit. Waiting for one process first could block its peers on full pipes.
-func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, nodes: []usize) -> i32 uses /proc:exec, /fs:rw, /net:rw, /clock:ro {
+func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptions, nodes: []usize) -> i32 uses /proc:exec, /fs:rw, /net:rw, /env:ro, /clock:ro {
     var active: [32]LiveExec
     var pipes: [32]i32
     var events: [32]u16
     var ready: [32]u16
+    var sha_st: [32]crypto.Sha256State
+    var sha_seen: [32]usize
     var rc = 0i32
     var left = nodes.len
     for i in 0..nodes.len {
         active[i] = launch_literal(p, st, opts, nodes[i])
         pipes[i] = active[i].pipe
         events[i] = 1
+        crypto.Sha256Init(&mut sha_st[i])
+        sha_seen[i] = 0
     }
     while left > 0 {
         let polled = net.poll(pipes[..nodes.len], events[..nodes.len], ready[..nodes.len], 20)
@@ -104,6 +110,12 @@ func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptio
                 if polled.err == 0 {
                     let count = fs.read_fd(pipes[i], g_cmd_out[..]) ?? 0usize
                     if count > 0 {
+                        if sha_seen[i] < 65536 {
+                            var take = count
+                            if sha_seen[i] + take > 65536 { take = 65536 - sha_seen[i] }
+                            crypto.Sha256Update(&mut sha_st[i], g_cmd_out[..take])
+                            sha_seen[i] = sha_seen[i] + take
+                        }
                         let off = st.Nodes[child.slot].StdoutLen
                         let added = copy_b(st.Nodes[child.slot].Stdout[off..], g_cmd_out[..count])
                         st.Nodes[child.slot].StdoutLen = off + added
@@ -134,6 +146,22 @@ func run_literal_wave(p: &ir.Program, st: &mut journal.RunState, opts: &RunOptio
             }
             st.Nodes[slot].StatusLen = copy_b(st.Nodes[slot].Status[..], status)
             let _ = journal.RecordEvent(opts.RunsDir, st, "node_completed", nid, status, b"")
+            let nref = p.Nodes[child.node]
+            let list = p.Exprs[find_attr(p, &nref, "argv") as usize]
+            var rbin = ""
+            var rtail: [31]str
+            var rtn = 0usize
+            for j in 0u32..list.ArgCount {
+                let ex = p.Exprs[p.ExprArgs[(list.ArgStart + j) as usize] as usize]
+                let sv = ir.GetStr(p, p.Values[ex.LitIdx as usize].Text)
+                if j == 0u32 { rbin = sv }
+                else if rtn < 31 { rtail[rtn] = sv; rtn = rtn + 1 }
+            }
+            var dig: crypto.Sha256Digest
+            crypto.Sha256Final(&mut sha_st[i], &mut dig)
+            var hhex: [64]u8
+            let hn = hex.Encode(dig.bytes[0..32], hhex[0..64]) ?? 0usize
+            TapeRecordStepWithStdoutHash(nid, ir.GetBytes(p, nref.KindName), rbin, rtail[0..rtn], "", code, status, 0, st.Nodes[slot].Stdout[0..st.Nodes[slot].StdoutLen], hhex[0..hn], b"")
             active[i].pid = 0
             left -= 1
         }
