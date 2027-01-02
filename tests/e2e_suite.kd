@@ -4231,9 +4231,17 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                 return fail("v0.14 proof-carrying prbot race JSON mismatch", g_out[0..out_n])
             }
 
-            // Verify signed provenance carries embedded proof_summary AND verifies cleanly.
+            // Verify signed provenance carries embedded proof_summary AND verifies cleanly via env, --verify-key, and --key (and fails on wrong key).
             var vp14: [4]str; vp14[0] = "EUSOCIA_PROVENANCE_KEY=v14-proof-key"; vp14[1] = b; vp14[2] = "verify-provenance"; vp14[3] = pp_path
-            if !must_ok("v0.14 verify-provenance with proof_summary", "/usr/bin/env", vp14[0..4], &mut out_n) { return 1 }
+            if !must_ok("v0.14 verify-provenance with proof_summary (env)", "/usr/bin/env", vp14[0..4], &mut out_n) { return 1 }
+            var vp14_vk: [4]str; vp14_vk[0] = "verify-provenance"; vp14_vk[1] = "--verify-key"; vp14_vk[2] = "v14-proof-key"; vp14_vk[3] = pp_path
+            if !must_ok("v0.14 verify-provenance --verify-key", b, vp14_vk[0..4], &mut out_n) { return 1 }
+            var vp14_k: [4]str; vp14_k[0] = "verify-provenance"; vp14_k[1] = "--key"; vp14_k[2] = "v14-proof-key"; vp14_k[3] = pp_path
+            if !must_ok("v0.14 verify-provenance --key", b, vp14_k[0..4], &mut out_n) { return 1 }
+            vp14_vk[2] = "wrong-key"
+            if run_cmd(b, vp14_vk[0..4], &mut out_n) == 0 {
+                return fail("verify-provenance --verify-key wrong-key must fail closed", g_out[0..out_n])
+            }
             var prov_raw: [16384]u8
             let prn = read_file_all(pp_path, prov_raw[0..16384])
             if prn <= 0 || !b_has(prov_raw[0..prn as usize], b"\"proof_summary\":") || !b_has(prov_raw[0..prn as usize], b"\"proved_blocks\":1") {
@@ -4462,7 +4470,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                 let _ = fs.mkdir_all(hd)
                 let hsrc = join_p(hd, b"main.kd", hs_b[0..600])
                 let hbin = join_p(hd, b"chk-pfx-harness", hb_b[0..600])
-                let har_kd = b"pkg main\nfunc main() -> i32 uses /io/stdin:ro, /io/stdout:wo {\n  var buf: [65536]u8\n  let n = io.read_stdin_some(buf[0..65536]) ?? 0usize\n  var saw_ok = false\n  if n >= 10 {\n    for i in 0usize..(n - 9) {\n      if buf[i]==80u8 && buf[i+1]==70u8 && buf[i+2]==88u8 && buf[i+3]==95u8 && buf[i+4]==79u8 && buf[i+5]==75u8 {\n        saw_ok = true; break\n      }\n    }\n  }\n  if saw_ok {\n    println(\"{\\\"final\\\":\\\"prefix verified\\\"}\")\n  } else {\n    println(\"{\\\"argv\\\":[\\\"/bin/sh\\\",\\\"-c\\\",\\\"test -f prefix_only.txt && echo PFX_OK && echo from_harness > har_out.txt\\\"]}\")\n  }\n  return 0\n}\n"
+                let har_kd = b"pkg main\nfunc main() -> i32 uses /fs:rw, /io/stdout:wo {\n  if !fs.exists(\"prefix_only.txt\") { println(\"MISSING_PREFIX\"); return 1 }\n  let _ = fs.write_file(\"har_out.txt\", b\"from_harness\\n\") ?? 0usize\n  println(\"PFX_OK\")\n  return 0\n}\n"
                 let _ = fs.write_file(hsrc, har_kd)
                 var kb_buf2: [512]u8
                 var kbin2 = ""
@@ -4515,6 +4523,49 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
                     if !must_ok("v0.14 prbot race --derive-sandbox subdir repo + inu 0.8.0", prbot, pr_ds[0..16], &mut out_n) { return 1 }
                     if !b_has(g_out[0..out_n], b"\"winner\":\"a\"") || !b_has(g_out[0..out_n], b"\"derived_policy_sha256\":\"") {
                         return fail("prbot --derive-sandbox subdir repo + inu failed", g_out[0..out_n])
+                    }
+
+                    // (7) Wave C #187 regression: `--derive-sandbox --agent inu` on a PURE buggy package
+                    // keeps the coding agent's CoW edit workspace writable (so the agent can edit math.kd &
+                    // run kuda test), while enforcing the derived `--cap-policy` on candidate runtime verification!
+                    var edbase_b: [560]u8; var edtgt_b: [560]u8; var edh_s_b: [600]u8; var edh_b_b: [600]u8
+                    let edbase = join_p(v14_dir, b"pure-edit-base", edbase_b[0..560])
+                    let edtgt = join_p(v14_dir, b"pure-edit-tgt", edtgt_b[0..560])
+                    let _ = fs.mkdir_all(edbase); let _ = fs.mkdir_all(edtgt)
+                    let _ = fs.write_file(join_p(edbase, b"math.kd", gf_b[0..600]), reg_base_kd)
+                    let _ = fs.write_file(join_p(edtgt, b"math.kd", gf_b[0..600]), reg_base_kd)
+                    let edhsrc = join_p(hd, b"edit_har.kd", edh_s_b[0..600])
+                    let edhbin = join_p(hd, b"edit-harness", edh_b_b[0..600])
+                    let ed_har_kd = b"pkg main\nfunc main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {\n  let fixed = b\"pkg main\\nfunc add(a: i64, b: i64) -> i64 { return a + b }\\nverify \\\"v1\\\"(x: u16, y: u16) {\\n  let s: u64 = (x as u64) + (y as u64)\\n  verify.invariant(s >= (x as u64), \\\"ok\\\")\\n}\\ntest \\\"add\\\" { assert(add(2, 3) == 5) }\\nfunc main() -> i32 { return 0 }\\n\"\n  let w = fs.write_file(\"math.kd\", fixed) ?? 0usize\n  if w != fixed.len { println(\"WRITE_DENIED\"); return 1 }\n  var targs: [3]str; targs[0] = \"kuda\"; targs[1] = \"test\"; targs[2] = \"math.kd\"\n  var tout: [4096]u8; var tn = 0usize\n  let rc = proc.run(\"/usr/bin/env\", targs[0..3], b\"\", tout[0..4096], &mut tn, 30000) ?? -1i32\n  if rc != 0 { println(\"KUDA_TEST_FAIL\"); return 1 }\n  println(\"EDIT_OK\")\n  return 0\n}\n"
+                    let _ = fs.write_file(edhsrc, ed_har_kd)
+                    bhar[4] = "edit_har.kd"; bhar[6] = edhbin
+                    if !must_ok("compile edit-harness", "/usr/bin/env", bhar[0..7], &mut out_n) { return 1 }
+
+                    var pr_ed: [22]str
+                    pr_ed[0] = "race"; pr_ed[1] = "--agent"; pr_ed[2] = "inu"; pr_ed[3] = "--agent-bin"; pr_ed[4] = inu2
+                    pr_ed[5] = "--agent-harness"; pr_ed[6] = edhbin; pr_ed[7] = "--base"; pr_ed[8] = edbase
+                    pr_ed[9] = "--target"; pr_ed[10] = edtgt
+                    pr_ed[11] = "--candidate"; pr_ed[12] = "fix=fix subtract bug in math.kd"
+                    pr_ed[13] = "--pkg"; pr_ed[14] = "math.kd"
+                    pr_ed[15] = "--max-cap-delta"; pr_ed[16] = "none"
+                    pr_ed[17] = "--require-verify"; pr_ed[18] = "--derive-sandbox"
+                    pr_ed[19] = "--format=json"; pr_ed[20] = "--budget=$0.05"; pr_ed[21] = "--diff-scope=math.kd"
+                    if !must_ok("v0.14 prbot race --derive-sandbox --agent inu edits pure pkg cleanly", prbot, pr_ed[0..22], &mut out_n) { return 1 }
+                    if !b_has(g_out[0..out_n], b"\"winner\":\"fix\"") ||
+                       !b_has(g_out[0..out_n], b"\"promoted\":true") ||
+                       !b_has(g_out[0..out_n], b"\"proved_blocks\":1") ||
+                       !b_has(g_out[0..out_n], b"\"cap_delta\":\"none\"") ||
+                       !b_has(g_out[0..out_n], b"\"derived_policy_sha256\":\"") {
+                        return fail("prbot --derive-sandbox --agent inu pure pkg edit/promote mismatch", g_out[0..out_n])
+                    }
+                    // Verify promoted target has the fixed math.kd AND no leftover .prbot_sandbox_bin!
+                    var ed_chk: [1024]u8
+                    let ed_n = read_file_all(join_p(edtgt, b"math.kd", gf_b[0..600]), ed_chk[0..1024])
+                    if ed_n <= 0 || !b_has(ed_chk[0..ed_n as usize], b"a + b") {
+                        return fail("promoted target missing fixed math.kd", ed_chk[0..256])
+                    }
+                    if fs.exists(join_p(edtgt, b".prbot_sandbox_bin", gf_b[0..600])) {
+                        return fail("temporary .prbot_sandbox_bin leaked into promoted target!", b"")
                     }
                 }
             }

@@ -6578,14 +6578,30 @@ func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env
     var i = start_i
     var path = ""
     var key_env = "EUSOCIA_PROVENANCE_KEY"
+    var key_override = ""
+    var has_key_override = false
     var flags = true
     while i < argc {
         let arg = os.argv(i)
         if flags && (arg == "-h" || arg == "--help") {
-            println("usage: eusocia verify-provenance [--key-env EUSOCIA_PROVENANCE_KEY] <provenance.json>")
+            println("usage: eusocia verify-provenance [--verify-key KEY | --key KEY | --key-env EUSOCIA_PROVENANCE_KEY] <provenance.json>")
             return 0
         } else if flags && arg == "--" { flags = false }
-        else if flags && arg == "--key-env" {
+        else if flags && (arg == "--verify-key" || arg == "--key") {
+            i = i + 1
+            if i >= argc {
+                eprintln("eusocia verify-provenance: flag {} requires a value", arg)
+                return 2
+            }
+            key_override = os.argv(i)
+            has_key_override = true
+        } else if flags && str.starts_with(arg, "--verify-key=") {
+            key_override = str.slice(arg, 13, arg.len)
+            has_key_override = true
+        } else if flags && str.starts_with(arg, "--key=") {
+            key_override = str.slice(arg, 6, arg.len)
+            has_key_override = true
+        } else if flags && arg == "--key-env" {
             i = i + 1
             if i >= argc {
                 eprintln("eusocia verify-provenance: flag --key-env requires a value")
@@ -6603,10 +6619,13 @@ func cmd_verify_provenance(start_i: usize, argc: usize) -> i32 uses /fs:ro, /env
         i = i + 1
     }
     if path.len == 0 {
-        eprintln("usage: eusocia verify-provenance [--key-env EUSOCIA_PROVENANCE_KEY] <provenance.json>")
+        eprintln("usage: eusocia verify-provenance [--verify-key KEY | --key KEY | --key-env EUSOCIA_PROVENANCE_KEY] <provenance.json>")
         return 2
     }
-    let key = env.GetOr(key_env, "")
+    var key = key_override
+    if !has_key_override {
+        key = env.GetOr(key_env, "")
+    }
     var msg_buf: [512]u8
     for k in 0usize..512 { msg_buf[k] = 0u8 }
     let ok = history.VerifyProvenanceFile(path, key.as_bytes(), msg_buf[0..512])

@@ -32,6 +32,7 @@ struct WsRunOpts {
     StateDir: str,
     FactotumSock: str,
     EgressSock: str,
+    CapPolicyPath: str,
     ExtraRO: [4]str,
     ExtraROCount: usize,
     ExtraEnv: [8]str,
@@ -51,6 +52,7 @@ func DefaultWsRunOpts() -> WsRunOpts {
         StateDir: "",
         FactotumSock: "",
         EgressSock: "",
+        CapPolicyPath: "",
         ExtraROCount: 0,
         ExtraEnvCount: 0,
         NoSeccomp: false,
@@ -324,6 +326,10 @@ func WsRun(
     if opts.EgressSock.len > 0 && ac + 1 < 56 {
         args[ac] = "--egress-sock"; ac = ac + 1
         args[ac] = opts.EgressSock; ac = ac + 1
+    }
+    if opts.CapPolicyPath.len > 0 && ac + 1 < 56 {
+        args[ac] = "--cap-policy"; ac = ac + 1
+        args[ac] = opts.CapPolicyPath; ac = ac + 1
     }
     var ro_n = opts.ExtraROCount
     if ro_n > 4 { ro_n = 4 }

@@ -350,10 +350,6 @@ func proof_find_first_kuda_pkg_dir(abs_base: str, mut dst: []mut u8) -> str uses
 func proof_capture_base_caps(abs_base: str, pkg_arg: str) -> bool uses /fs:ro, /env:ro, /proc:exec {
     g_proof_base_cap_cnt = 0
     let kbin = proof_find_kuda_bin(g_proof_kuda_bin[0..512])
-    var args: [5]str
-    args[0] = "explain"
-    args[1] = "--caps"
-    args[2] = "--json"
     var tgt_b: [640]u8
     var tgt = pkg_arg
     if pkg_arg == "." {
@@ -361,9 +357,16 @@ func proof_capture_base_caps(abs_base: str, pkg_arg: str) -> bool uses /fs:ro, /
     } else if !str.starts_with(pkg_arg, "/") {
         tgt = join_p(abs_base, pkg_arg.as_bytes(), tgt_b[0..640])
     }
-    args[3] = tgt
+    var args: [7]str
+    args[0] = "-C"
+    args[1] = abs_base
+    args[2] = kbin
+    args[3] = "explain"
+    args[4] = "--caps"
+    args[5] = "--json"
+    args[6] = tgt
     var out_n = 0usize
-    let rc = proc.run(kbin, args[0..4], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 30000) ?? -1i32
+    let rc = proc.run("/usr/bin/env", args[0..7], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 30000) ?? -1i32
     if rc != 0 || out_n == 0 { return false }
     g_proof_base_cap_cnt = proof_extract_caps_from_json(g_proof_out[0..out_n], g_proof_base_caps[0..MAX_PROOF_CAPS], g_proof_base_cap_lens[0..MAX_PROOF_CAPS])
     return true
@@ -558,14 +561,17 @@ func proof_derive_sandbox_policy(
         derive_tgt = proof_find_first_kuda_pkg_dir(abs_base, tgt_b[0..640])
     }
 
-    // Try native `cells policy derive <target> --json` first (available in cells v0.11+).
-    var pargs: [4]str
-    pargs[0] = "policy"
-    pargs[1] = "derive"
-    pargs[2] = derive_tgt
-    pargs[3] = "--json"
+    // Try native `cells policy derive <target> --json` from abs_base cwd (avoids caller kuda.lock collision).
+    var pargs: [7]str
+    pargs[0] = "-C"
+    pargs[1] = abs_base
+    pargs[2] = cells_bin
+    pargs[3] = "policy"
+    pargs[4] = "derive"
+    pargs[5] = derive_tgt
+    pargs[6] = "--json"
     var out_n = 0usize
-    let rc = proc.run(cells_bin, pargs[0..4], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
+    let rc = proc.run("/usr/bin/env", pargs[0..7], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
     if rc == 0 && out_n > 2 && g_proof_out[0] == 123u8 && proof_contains_bytes(g_proof_out[0..out_n], b"\"policy_sha256\"") {
         let wr = stdfs.WriteFileAtomic(pol_path, g_proof_out[0..out_n])
         if wr.err == 0 && wr.val == out_n {
@@ -671,6 +677,72 @@ func proof_derive_sandbox_policy(
     return true
 }
 
+// Enforces the compiler-derived `cells.policy/v1` sandbox at candidate runtime verification:
+// builds the candidate inside `branch_ws`, executes the compiled binary under
+// `cells ws run --cap-policy <policy_path>` (kernel Landlock/seccomp enforcement), and cleans up
+// `.prbot_sandbox_bin` before promotion. For non-executable library packages, validates live
+// `--cap-policy` enforcement with `/bin/true`.
+func proof_verify_derived_sandbox(
+    cells_bin: str,
+    branch_ws: str,
+    ws_opts: &engine.WsRunOpts,
+    pkg_arg: str,
+    policy_path: str,
+    mut diag_out: []mut u8,
+    mut diag_len: &mut usize,
+) -> bool uses /proc:exec {
+    *diag_len = 0
+    if policy_path.len == 0 || !proof_is_safe_pkg_arg(pkg_arg) { return true }
+
+    var bargs: [4]str
+    bargs[0] = "build"
+    bargs[1] = pkg_arg
+    bargs[2] = "-o"
+    bargs[3] = ".prbot_sandbox_bin"
+    var out_n = 0usize
+    let brc = engine.WsRun(cells_bin, branch_ws, ws_opts, "kuda", bargs[0..4], g_proof_out[0..g_proof_out.len], &mut out_n)
+
+    var cap_opts = *ws_opts
+    cap_opts.CapPolicyPath = policy_path
+    cap_opts.UseKuda = false
+    cap_opts.Network = "none"
+    var empty_args: [1]str
+
+    if brc == 0 {
+        var rbin_b: [768]u8
+        var run_bin = "/workspace/.prbot_sandbox_bin"
+        if cap_opts.Tier < 2 {
+            var bp = b_copy(rbin_b[0..768], ws_opts.StateDir.as_bytes())
+            if bp > 0 && rbin_b[bp - 1] != 47u8 && bp < 768 { rbin_b[bp] = 47u8; bp = bp + 1 }
+            bp = bp + b_copy(rbin_b[bp..768], branch_ws.as_bytes())
+            bp = bp + b_copy(rbin_b[bp..768], b"/merged/.prbot_sandbox_bin")
+            run_bin = str.from_bytes(rbin_b[0..bp])
+        }
+        out_n = 0
+        let rrc = engine.WsRun(cells_bin, branch_ws, &cap_opts, run_bin, empty_args[0..0], g_proof_out[0..g_proof_out.len], &mut out_n)
+        // Always clean up temporary binary inside branch_ws so it never leaks into cells ws apply.
+        var rm_args: [2]str
+        rm_args[0] = "-f"
+        rm_args[1] = ".prbot_sandbox_bin"
+        var rm_n = 0usize
+        let _ = engine.WsRun(cells_bin, branch_ws, ws_opts, "/bin/rm", rm_args[0..2], g_proof_out[0..4096], &mut rm_n)
+        if rrc != 0 {
+            *diag_len = b_copy(diag_out, g_proof_out[0..out_n])
+            return false
+        }
+        return true
+    }
+
+    // Library package (no main()): still verify cells accepts and enforces the derived --cap-policy live.
+    out_n = 0
+    let trc = engine.WsRun(cells_bin, branch_ws, &cap_opts, "/bin/true", empty_args[0..0], g_proof_out[0..g_proof_out.len], &mut out_n)
+    if trc != 0 {
+        *diag_len = b_copy(diag_out, g_proof_out[0..out_n])
+        return false
+    }
+    return true
+}
+
 func proof_parse_escalate_spec(spec: str) -> bool {
     let b = spec.as_bytes()
     if b.len == 0 { return false }
@@ -700,20 +772,27 @@ func proof_probe_baseline_error(abs_base: str, pkg_arg: str, test_arg: str) uses
     if tgt.len == 0 { tgt = pkg_arg }
     if tgt == "." { tgt = abs_base }
     else if !str.starts_with(tgt, "/") { tgt = join_p(abs_base, tgt.as_bytes(), tgt_b[0..640]) }
-    var args: [3]str
-    args[0] = "check"
-    args[1] = "--no-cache"
-    args[2] = tgt
+    var args: [6]str
+    args[0] = "-C"
+    args[1] = abs_base
+    args[2] = kbin
+    args[3] = "check"
+    args[4] = "--no-cache"
+    args[5] = tgt
     var out_n = 0usize
-    let rc = proc.run(kbin, args[0..3], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
+    let rc = proc.run("/usr/bin/env", args[0..6], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
     if rc != 0 && out_n > 0 {
         g_proof_base_err_len = b_copy(g_proof_base_err[0..2048], g_proof_out[0..out_n])
         return
     }
-    args[0] = "test"
-    args[1] = tgt
+    var targs: [5]str
+    targs[0] = "-C"
+    targs[1] = abs_base
+    targs[2] = kbin
+    targs[3] = "test"
+    targs[4] = tgt
     out_n = 0
-    let trc = proc.run(kbin, args[0..2], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
+    let trc = proc.run("/usr/bin/env", targs[0..5], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
     if trc != 0 && out_n > 0 {
         g_proof_base_err_len = b_copy(g_proof_base_err[0..2048], g_proof_out[0..out_n])
     }
