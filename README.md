@@ -8,7 +8,7 @@ Write a **recipe** in a `.eus` file. Give each step a name and say which results
 
 ## Run your first recipe
 
-Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.25.0** (`deltadb@v0.9.0`, `kudanetes@v0.25.0`, `shimu@v0.11.0`), build from source with zero Go and zero CGO:
+Download an [archive for your system](https://github.com/odvcencio/eusocia/releases/latest) and verify its SHA-256 against `SHA256SUMS`. Extract the executable onto your path. With **Kuda 0.25.0** (`deltadb@v0.9.0`, `kudanetes@v0.25.1`, `shimu@v0.11.0`), build from source with zero Go and zero CGO:
 
 ```sh
 kuda run build.kd -- build
@@ -37,7 +37,7 @@ dist/eusocia run --ws-ephemeral --tier=1 --kuda pipeline.eus
 dist/prbot race --agent inu --agent-harness /abs/harness --base . --candidate fix1="fix bug A" --candidate fix2="fix bug B" --pkg ./cmd/app --verify proof.kd --budget '$0.05' --races-dir .eusocia/races --provenance race.prov.json
 dist/eusocia ui --port 7891 --dir . --races-dir .eusocia/races --token SECRET pipeline.eus
 
-# Standalone Kudanetes (k8d) lives in github.com/odvcencio/kudanetes@v0.25.0
+# Standalone Kudanetes (k8d) lives in github.com/odvcencio/kudanetes@v0.25.1
 # Lockfile kuda.lock is committed and verified with `kuda lock --verify`.
 dist/eusocia import k8s deploy.yaml             # pure zero-capability K8s YAML translation
 dist/eusocia import k8s deploy.yaml --apply --skip-secrets
