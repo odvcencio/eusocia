@@ -99,15 +99,21 @@ func MemoryScrubSecrets(src: []u8, mut dst: []mut u8) -> usize {
             }
             if is_priv {
                 out = mem_append_b(dst, out, red)
+                var found_end = false
                 var end_p = j
-                while end_p + 10 <= src.len {
+                while end_p + 9 <= src.len {
                     if mem_starts_with(src, end_p, b"-----END ") {
                         while end_p < src.len && src[end_p] != 10u8 { end_p = end_p + 1 }
+                        found_end = true
                         break
                     }
                     end_p = end_p + 1
                 }
-                i = end_p
+                if found_end {
+                    i = end_p
+                } else {
+                    i = src.len
+                }
                 continue
             }
         }
@@ -141,7 +147,12 @@ func MemoryScrubSecrets(src: []u8, mut dst: []mut u8) -> usize {
         else if mem_starts_with(src, i, b"ghp_") || mem_starts_with(src, i, b"gho_") { pfx_len = 4; min_tail = 8 }
         else if mem_starts_with(src, i, b"AKIA") { pfx_len = 4; min_tail = 12 }
         else if mem_starts_with(src, i, b"sk-") {
-            if i == 0 || !mem_is_tok_char(src[i - 1]) {
+            var prev_alnum = false
+            if i > 0 {
+                let pc = src[i - 1]
+                prev_alnum = (pc >= 48u8 && pc <= 57u8) || (pc >= 65u8 && pc <= 90u8) || (pc >= 97u8 && pc <= 122u8)
+            }
+            if !prev_alnum {
                 pfx_len = 3; min_tail = 8
             }
         }
@@ -231,7 +242,21 @@ func mem_path_has_symlink(path: str) -> bool uses /fs:ro {
     return false
 }
 
+func mem_validate_input_path(db_in: str) -> bool uses /fs:ro {
+    if db_in.len == 0 { return true }
+    if mem_path_has_symlink(db_in) { return false }
+    if fs.exists(db_in) {
+        let md = fs.mode(db_in)
+        if md.err != 0 { return false }
+        let ft = md.val & 61440usize
+        // Allow regular file (S_IFREG) or directory (S_IFDIR); reject FIFOs, sockets, devices!
+        if ft != 32768usize && ft != 16384usize { return false }
+    }
+    return true
+}
+
 func load_memory_db(db_in: str, m: &mut MemTables) -> bool uses /fs:rw {
+    if !mem_validate_input_path(db_in) { return false }
     let path = mem_resolve_db_path(db_in, g_mem_path[0..512])
     if mem_path_has_symlink(path) { return false }
     let pdir = mem_parent_dir(path, g_mem_parent[0..512])
@@ -294,14 +319,18 @@ func MemoryIndexPatch(
     let fix_n = MemoryScrubSecrets(fix_summary, g_mem_scrub_b[0..1024])
     let dif_n = MemoryScrubSecrets(diff_excerpt, g_mem_scrub_c[0..1024])
     let tag_n = MemoryScrubSecrets(tags, g_mem_scrub_d[0..512])
+    var repo_sc: [256]u8
+    let repo_n = MemoryScrubSecrets(repo, repo_sc[0..256])
+    var proof_sc: [512]u8
+    let proof_n = MemoryScrubSecrets(proof_meta, proof_sc[0..512])
 
     var id_buf: [128]u8
     var id_n = 0usize
     if id_in.len > 0 {
-        id_n = mem_copy_b(id_buf[0..128], id_in)
+        id_n = MemoryScrubSecrets(id_in, id_buf[0..128])
     } else {
         var h_in: [512]u8
-        var hp = mem_copy_b(h_in[0..512], repo)
+        var hp = mem_copy_b(h_in[0..512], repo_sc[0..repo_n])
         hp = mem_append_b(h_in[0..512], hp, b"|")
         hp = mem_append_b(h_in[0..512], hp, g_mem_scrub_a[0..err_n])
         hp = mem_append_b(h_in[0..512], hp, b"|")
@@ -315,11 +344,11 @@ func MemoryIndexPatch(
     let row = hist_upsert(m.Patches, id_buf[0..id_n])
     if row < 0 { return false }
     let _ = storage.TblSetCell(row, 1, b"patch")
-    let _ = storage.TblSetCell(row, 2, repo)
+    let _ = storage.TblSetCell(row, 2, repo_sc[0..repo_n])
     let _ = storage.TblSetCell(row, 3, g_mem_scrub_a[0..err_n])
     let _ = storage.TblSetCell(row, 4, g_mem_scrub_b[0..fix_n])
     let _ = storage.TblSetCell(row, 5, g_mem_scrub_c[0..dif_n])
-    let _ = storage.TblSetCell(row, 6, proof_meta)
+    let _ = storage.TblSetCell(row, 6, proof_sc[0..proof_n])
     let _ = storage.TblSetCell(row, 7, g_mem_scrub_d[0..tag_n])
     return save_memory_db(db_in)
 }
@@ -336,13 +365,21 @@ func MemoryIndexSunset(
     if pipeline_id.len == 0 { return false }
     var m: MemTables
     if !load_memory_db(db_in, &mut m) { return false }
+    var pid_sc: [256]u8
+    let pid_n = MemoryScrubSecrets(pipeline_id, pid_sc[0..256])
+    var sp_sc: [256]u8
+    let sp_n = MemoryScrubSecrets(source_path, sp_sc[0..256])
     let rn = MemoryScrubSecrets(reason, g_mem_scrub_a[0..1024])
-    let row = hist_upsert(m.Sunsets, pipeline_id)
+    var rb_sc: [256]u8
+    let rb_n = MemoryScrubSecrets(replaced_by, rb_sc[0..256])
+    var dg_sc: [128]u8
+    let dg_n = MemoryScrubSecrets(digest, dg_sc[0..128])
+    let row = hist_upsert(m.Sunsets, pid_sc[0..pid_n])
     if row < 0 { return false }
-    let _ = storage.TblSetCell(row, 1, source_path)
+    let _ = storage.TblSetCell(row, 1, sp_sc[0..sp_n])
     let _ = storage.TblSetCell(row, 2, g_mem_scrub_a[0..rn])
-    let _ = storage.TblSetCell(row, 3, replaced_by)
-    let _ = storage.TblSetCell(row, 4, digest)
+    let _ = storage.TblSetCell(row, 3, rb_sc[0..rb_n])
+    let _ = storage.TblSetCell(row, 4, dg_sc[0..dg_n])
     return save_memory_db(db_in)
 }
 
@@ -726,11 +763,15 @@ func MemoryFormatContextMarkdown(db_in: str, query: []u8, limit_in: usize, mut d
 
 // MemoryStatsJSON reports DeltaDB institutional memory table counts and snapshot size.
 func MemoryStatsJSON(db_in: str, mut dst: []mut u8) -> usize uses /fs:rw {
+    if !mem_validate_input_path(db_in) { return 0 }
     var path_b: [512]u8
     let rpath = mem_resolve_db_path(db_in, path_b[0..512])
+    if mem_path_has_symlink(rpath) { return 0 }
     let exists = fs.exists(rpath)
     var fbytes = 0u64
     if exists {
+        let md = fs.mode(rpath)
+        if md.err != 0 || (md.val & 61440usize) != 32768usize { return 0 }
         let fd = fs.open_ro(rpath) ?? -1i32
         if fd >= 0 {
             fbytes = fs.fsize(fd) ?? 0u64

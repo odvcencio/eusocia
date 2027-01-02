@@ -36,6 +36,7 @@ struct ProofGateOpts {
     DerivedPolicySha: [64]u8,
     DerivedPolicyShaLen: usize,
     CellsSupportsCapPolicy: bool,
+    InuSupportsDeriveSandbox: bool,
     InuSupportsContextFile: bool,
 }
 
@@ -73,6 +74,7 @@ func proof_empty_opts() -> ProofGateOpts {
         DerivedPolicyPathLen: 0,
         DerivedPolicyShaLen: 0,
         CellsSupportsCapPolicy: false,
+        InuSupportsDeriveSandbox: false,
         InuSupportsContextFile: false,
     }
 }
@@ -107,11 +109,17 @@ func proof_glob_match_at(pat: []u8, pi_in: usize, txt: []u8, ti_in: usize, depth
         if pat[pi] == 42u8 {
             if pi + 1 < pat.len && pat[pi + 1] == 42u8 {
                 var npi = pi + 2
-                if npi < pat.len && pat[npi] == 47u8 { npi = npi + 1 }
+                var had_slash = false
+                if npi < pat.len && pat[npi] == 47u8 {
+                    npi = npi + 1
+                    had_slash = true
+                }
                 if npi == pat.len { return true }
                 var k = ti
                 while k <= txt.len {
-                    if proof_glob_match_at(pat, npi, txt, k, depth + 1u32) { return true }
+                    if !had_slash || k == ti || (k > 0 && txt[k - 1] == 47u8) {
+                        if proof_glob_match_at(pat, npi, txt, k, depth + 1u32) { return true }
+                    }
                     k = k + 1
                 }
                 return false
@@ -283,7 +291,60 @@ func proof_extract_caps_from_json(data: []u8, mut caps: []mut [64]u8, mut lens: 
 }
 
 func proof_cap_is_ro(cap_b: []u8) -> bool {
-    return cap_b.len >= 3 && cap_b[cap_b.len - 3] == 58u8 && cap_b[cap_b.len - 2] == 114u8 && cap_b[cap_b.len - 1] == 111u8
+    if cap_b.len < 3 || cap_b[cap_b.len - 3] != 58u8 || cap_b[cap_b.len - 2] != 114u8 || cap_b[cap_b.len - 1] != 111u8 {
+        return false
+    }
+    // Reject sensitive read capabilities (/env:ro secret read, /net:ro, /proc:ro) under allow-ro.
+    if cap_b.len >= 4 && proof_bytes_eq(cap_b[0..4], b"/env") { return false }
+    if cap_b.len >= 4 && proof_bytes_eq(cap_b[0..4], b"/net") { return false }
+    if cap_b.len >= 5 && proof_bytes_eq(cap_b[0..5], b"/proc") { return false }
+    return true
+}
+
+var g_proof_disc_lbuf: [32768]u8
+var g_proof_disc_q: [64][512]u8
+var g_proof_disc_qlens: [64]usize
+var g_proof_disc_qdepth: [64]u32
+
+// Discovers the first directory (starting at abs_base, BFS up to depth 4) containing a `.kd` file.
+func proof_find_first_kuda_pkg_dir(abs_base: str, mut dst: []mut u8) -> str uses /fs:ro {
+    var qh = 0usize
+    var qt = 1usize
+    g_proof_disc_qlens[0] = b_copy(g_proof_disc_q[0][0..512], abs_base.as_bytes())
+    g_proof_disc_qdepth[0] = 0u32
+
+    while qh < qt {
+        var cur_b: [512]u8
+        let clen = b_copy(cur_b[0..512], g_proof_disc_q[qh][0..g_proof_disc_qlens[qh]])
+        let depth = g_proof_disc_qdepth[qh]
+        qh = qh + 1
+        let cur = str.from_bytes(cur_b[0..clen])
+        let n = fs.list(cur, g_proof_disc_lbuf[0..32768]) ?? 0usize
+        var off = 0usize
+        while off + 19 <= n {
+            let reclen = (g_proof_disc_lbuf[off + 16] as usize) | ((g_proof_disc_lbuf[off + 17] as usize) << 8)
+            if reclen < 19 || off + reclen > n { break }
+            let dtype = g_proof_disc_lbuf[off + 18]
+            var end = off + 19
+            while end < off + reclen && g_proof_disc_lbuf[end] != 0u8 { end = end + 1 }
+            let nm = str.from_bytes(g_proof_disc_lbuf[off + 19..end])
+            off = off + reclen
+            if nm.len == 0 || nm == "." || nm == ".." || nm == ".git" || nm == ".eusocia" || nm == ".kuda" || nm == "dist" { continue }
+            if dtype != 4u8 && str.ends_with(nm, ".kd") {
+                let rn = b_copy(dst, cur_b[0..clen])
+                return str.from_bytes(dst[0..rn])
+            }
+            if dtype == 4u8 && depth < 4u32 && qt < 64 {
+                var sub_b: [512]u8
+                let sub = join_p(cur, nm.as_bytes(), sub_b[0..512])
+                g_proof_disc_qlens[qt] = b_copy(g_proof_disc_q[qt][0..512], sub.as_bytes())
+                g_proof_disc_qdepth[qt] = depth + 1u32
+                qt = qt + 1
+            }
+        }
+    }
+    let rn = b_copy(dst, abs_base.as_bytes())
+    return str.from_bytes(dst[0..rn])
 }
 
 func proof_capture_base_caps(abs_base: str, pkg_arg: str) -> bool uses /fs:ro, /env:ro, /proc:exec {
@@ -296,7 +357,7 @@ func proof_capture_base_caps(abs_base: str, pkg_arg: str) -> bool uses /fs:ro, /
     var tgt_b: [640]u8
     var tgt = pkg_arg
     if pkg_arg == "." {
-        tgt = abs_base
+        tgt = proof_find_first_kuda_pkg_dir(abs_base, tgt_b[0..640])
     } else if !str.starts_with(pkg_arg, "/") {
         tgt = join_p(abs_base, pkg_arg.as_bytes(), tgt_b[0..640])
     }
@@ -464,8 +525,20 @@ func proof_probe_cli_flag(bin: str, flag_needle: []u8) -> bool uses /proc:exec {
     return proof_contains_bytes(g_proof_out[0..out_n], flag_needle)
 }
 
-// Derives a least-privilege `cells.policy/v1` JSON document from baseline Kuda capabilities
-// (using `cells policy derive` when available, else synthesizing directly from g_proof_base_caps).
+func proof_bytes_cmp(a: []u8, b: []u8) -> i32 {
+    var m = a.len
+    if b.len < m { m = b.len }
+    for i in 0usize..m {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+// Derives a least-privilege canonical `cells.policy/v1` JSON document matching `cells 0.11.0`
+// (`cells policy derive <target> --json`, with exact canonical `policy_sha256` fallback).
 func proof_derive_sandbox_policy(
     cells_bin: str,
     state_dir: str,
@@ -481,16 +554,19 @@ func proof_derive_sandbox_policy(
     if pkg_arg.len > 0 && pkg_arg != "." {
         if str.starts_with(pkg_arg, "/") { derive_tgt = pkg_arg }
         else { derive_tgt = join_p(abs_base, pkg_arg.as_bytes(), tgt_b[0..640]) }
+    } else {
+        derive_tgt = proof_find_first_kuda_pkg_dir(abs_base, tgt_b[0..640])
     }
 
-    // Try native `cells policy derive <target>` first (available in cells v0.11+).
-    var pargs: [3]str
+    // Try native `cells policy derive <target> --json` first (available in cells v0.11+).
+    var pargs: [4]str
     pargs[0] = "policy"
     pargs[1] = "derive"
     pargs[2] = derive_tgt
+    pargs[3] = "--json"
     var out_n = 0usize
-    let rc = proc.run(cells_bin, pargs[0..3], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
-    if rc == 0 && out_n > 2 && g_proof_out[0] == 123u8 {
+    let rc = proc.run(cells_bin, pargs[0..4], b"", g_proof_out[0..g_proof_out.len], &mut out_n, 15000) ?? -1i32
+    if rc == 0 && out_n > 2 && g_proof_out[0] == 123u8 && proof_contains_bytes(g_proof_out[0..out_n], b"\"policy_sha256\"") {
         let wr = stdfs.WriteFileAtomic(pol_path, g_proof_out[0..out_n])
         if wr.err == 0 && wr.val == out_n {
             let _ = fs.chmod(pol_path, 384usize)
@@ -500,39 +576,90 @@ func proof_derive_sandbox_policy(
         }
     }
 
-    // Fallback: synthesize least-privilege `cells.policy/v1` directly from `kuda explain --caps --json`.
+    // Fallback: synthesize canonical `cells.policy/v1` matching `cells 0.11.0` `runtime/policy.kd` byte-for-byte.
+    // Sort g_proof_base_caps lexicographically.
+    var sorted_idx: [64]usize
+    for i in 0usize..g_proof_base_cap_cnt { sorted_idx[i] = i }
+    for i in 1usize..g_proof_base_cap_cnt {
+        let key_idx = sorted_idx[i]
+        var j = i
+        while j > 0 {
+            let prev_idx = sorted_idx[j - 1]
+            if proof_bytes_cmp(g_proof_base_caps[prev_idx][0..g_proof_base_cap_lens[prev_idx]], g_proof_base_caps[key_idx][0..g_proof_base_cap_lens[key_idx]]) > 0 {
+                sorted_idx[j] = prev_idx
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        sorted_idx[j] = key_idx
+    }
+
     var allow_net = false
-    var allow_fs_rw = false
-    var allow_proc = false
+    var allow_write = false
+    var allow_exec = false
     var allow_env = false
     for i in 0usize..g_proof_base_cap_cnt {
-        let cb = g_proof_base_caps[i][0..g_proof_base_cap_lens[i]]
-        if proof_contains_bytes(cb, b"/net") { allow_net = true }
-        if proof_contains_bytes(cb, b"/fs:rw") || proof_contains_bytes(cb, b"/fs:wo") { allow_fs_rw = true }
-        if proof_contains_bytes(cb, b"/proc") { allow_proc = true }
-        if proof_contains_bytes(cb, b"/env") { allow_env = true }
+        let idx = sorted_idx[i]
+        let u = str.from_bytes(g_proof_base_caps[idx][0..g_proof_base_cap_lens[idx]])
+        if u == "/net" || str.starts_with(u, "/net:") || str.starts_with(u, "/net/") { allow_net = true }
+        if str.starts_with(u, "/fs") && (str.ends_with(u, ":rw") || str.ends_with(u, ":wo")) { allow_write = true }
+        if u == "/proc:exec" || u == "/proc/fork:ctl" || str.starts_with(u, "/proc:exec") || str.starts_with(u, "/proc/fork") { allow_exec = true }
+        if u == "/env" || str.starts_with(u, "/env:") || str.starts_with(u, "/env/") { allow_env = true }
     }
+    var cap_flags = 1u64
+    if allow_net { cap_flags = cap_flags | 2u64 }
+    if allow_write { cap_flags = cap_flags | 4u64 }
+    if allow_exec { cap_flags = cap_flags | 8u64 }
+    if allow_env { cap_flags = cap_flags | 16u64 }
+
+    var canon_in: [4096]u8
+    var cp = b_copy(canon_in[0..4096], b"cells.policy/v1\n")
+    if allow_net { cp = cp + b_copy(canon_in[cp..4096], b"net=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"net=0\n") }
+    if allow_write { cp = cp + b_copy(canon_in[cp..4096], b"write=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"write=0\n") }
+    if allow_exec { cp = cp + b_copy(canon_in[cp..4096], b"exec=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"exec=0\n") }
+    if allow_env { cp = cp + b_copy(canon_in[cp..4096], b"env=1\n") } else { cp = cp + b_copy(canon_in[cp..4096], b"env=0\n") }
+    cp = cp + b_copy(canon_in[cp..4096], b"uses=")
+    for i in 0usize..g_proof_base_cap_cnt {
+        let idx = sorted_idx[i]
+        if i > 0 && cp < 4096 { canon_in[cp] = 44u8; cp = cp + 1 }
+        cp = cp + b_copy(canon_in[cp..4096], g_proof_base_caps[idx][0..g_proof_base_cap_lens[idx]])
+    }
+    cp = cp + b_copy(canon_in[cp..4096], b"\nsyscalls=\n")
+    var psha: [64]u8
+    let psha_n = history.Sha256Hex(canon_in[0..cp], psha[0..64])
+    if psha_n != 64 { return false }
+
     var w = json.JsonInit(g_proof_policy_json.len)
     json.ObjBegin(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
     json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"schema")
     json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"cells.policy/v1")
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"package")
+    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"main")
     json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"source")
-    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"kuda.explain.caps")
-    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"network")
-    if allow_net { json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"egress") }
-    else { json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"none") }
-    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"fs_write")
-    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_fs_rw)
-    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"proc_exec")
-    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_proc)
-    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"env_read")
+    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], derive_tgt.as_bytes())
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_net")
+    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_net)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_write")
+    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_write)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_exec")
+    json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_exec)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"allow_env")
     json.BoolVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], allow_env)
-    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"capabilities")
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"cap_flags")
+    json.U64Val(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], cap_flags)
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"declared_uses")
     json.ArrBegin(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
     for i in 0usize..g_proof_base_cap_cnt {
-        json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], g_proof_base_caps[i][0..g_proof_base_cap_lens[i]])
+        let idx = sorted_idx[i]
+        json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], g_proof_base_caps[idx][0..g_proof_base_cap_lens[idx]])
     }
     json.ArrEnd(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"syscalls")
+    json.ArrBegin(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    json.ArrEnd(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
+    json.Key(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], b"policy_sha256")
+    json.StrVal(&mut w, g_proof_policy_json[0..g_proof_policy_json.len], psha[0..64])
     json.ObjEnd(&mut w, g_proof_policy_json[0..g_proof_policy_json.len])
     if w.overflow || w.pos == 0 { return false }
 

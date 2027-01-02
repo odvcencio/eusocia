@@ -1046,10 +1046,13 @@ func race_verify_branch(
             var vok = false
             var proved_n = 0i64
             proof_parse_verify_json(g_race_cmd_out[0..safe_ver], &mut vok, &mut proved_n)
-            g_race_cands[ci].Proof.VerifyOK = ver_rc == 0 && vok
+            g_race_cands[ci].Proof.VerifyOK = ver_rc == 0 && vok && proved_n > 0
             g_race_cands[ci].Proof.ProvedBlocks = proved_n
-            if ver_rc != 0 || !vok {
+            if ver_rc != 0 || !vok || proved_n <= 0 {
                 race_set_status(&mut g_race_cands[ci], b"verify_failed")
+                if proved_n <= 0 && ver_rc == 0 && vok {
+                    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], b"verify gate failed: 0 proved verify blocks (require_verify demands >= 1)")
+                }
                 return false
             }
         } else {
@@ -1973,6 +1976,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
     if g_proof_opts.DeriveSandbox {
         let _ = proof_derive_sandbox_policy(cells_bin, state_dir, abs_base, pkg_arg, &mut g_proof_opts)
         if agent_mode == "inu" {
+            g_proof_opts.InuSupportsDeriveSandbox = proof_probe_cli_flag(inu_bin, b"--derive-sandbox")
             g_proof_opts.CellsSupportsCapPolicy = proof_probe_cli_flag(inu_bin, b"--cap-policy")
         }
     }
@@ -2068,7 +2072,9 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 wrap[wn] = "--context-file"; wn = wn + 1
                 wrap[wn] = str.from_bytes(g_proof_mem_file[0..g_proof_mem_file_len]); wn = wn + 1
             }
-            if g_proof_opts.DerivedPolicyPathLen > 0 && g_proof_opts.CellsSupportsCapPolicy {
+            if g_proof_opts.DeriveSandbox && g_proof_opts.InuSupportsDeriveSandbox {
+                wrap[wn] = "--derive-sandbox"; wn = wn + 1
+            } else if g_proof_opts.DerivedPolicyPathLen > 0 && g_proof_opts.CellsSupportsCapPolicy {
                 wrap[wn] = "--cap-policy"; wn = wn + 1
                 wrap[wn] = str.from_bytes(g_proof_opts.DerivedPolicyPath[0..g_proof_opts.DerivedPolicyPathLen]); wn = wn + 1
             }

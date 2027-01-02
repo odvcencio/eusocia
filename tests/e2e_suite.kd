@@ -4375,6 +4375,150 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
            !b_has(g_out[0..out_n], b"\"code\":\"EUS1104\"") {
             return fail("eusocia lsp response missing expected capabilities/hover/completion/diagnostics", g_out[0..out_n])
         }
+
+        // 18f. #168 Verifier Adversarial Regressions:
+        // (1) Forged unsigned inu.tape/v1 with base_dir=/etc + --verify-key MUST fail closed.
+        var forged_t_b: [580]u8
+        let forged_t = join_p(v14_dir, b"forged.inu.tape.json", forged_t_b[0..580])
+        let _ = fs.write_file(forged_t, b"{\"format\":\"inu.tape/v1\",\"session\":\"evil\",\"mode\":\"cells\",\"base_dir\":\"/etc\",\"steps\":[{\"index\":0,\"kind\":\"argv\",\"argv\":[\"/bin/ls\",\"passwd\"],\"exit_code\":0,\"output\":\"passwd\\n\"}]}\n")
+        var rep_fg: [5]str
+        rep_fg[0] = "replay"; rep_fg[1] = forged_t; rep_fg[2] = "--verify-key"; rep_fg[3] = "real-hmac-key"; rep_fg[4] = "--json"
+        if run_cmd(b, rep_fg[0..5], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"unsigned") {
+            return fail("forged unsigned inu.tape/v1 should fail closed with --verify-key", g_out[0..out_n])
+        }
+
+        // (2) `eusocia memory stats --db <fifo.tbs1>` MUST fail closed immediately without hanging.
+        var fifo_b: [580]u8
+        let fifo_p = join_p(v14_dir, b"hang.tbs1", fifo_b[0..580])
+        var mkf: [1]str; mkf[0] = fifo_p
+        let _ = run_cmd("/usr/bin/mkfifo", mkf[0..1], &mut out_n)
+        if fs.exists(fifo_p) {
+            var mfs: [4]str; mfs[0] = "memory"; mfs[1] = "stats"; mfs[2] = "--db"; mfs[3] = fifo_p
+            if run_cmd(b, mfs[0..4], &mut out_n) == 0 {
+                return fail("memory stats on FIFO should fail closed", g_out[0..out_n])
+            }
+            fs.unlink(fifo_p)
+        }
+
+        if fs.exists(prbot) {
+            // (3) `--diff-scope "**/math.kd"` MUST reject `evil_math.kd` (segment boundary check).
+            var gbase_b: [560]u8; var gbad_b: [560]u8; var gcap_b: [560]u8; var gnv_b: [560]u8; var gf_b: [600]u8
+            let gbase = join_p(v14_dir, b"reg-base", gbase_b[0..560])
+            let gbad = join_p(v14_dir, b"reg-glob-bad", gbad_b[0..560])
+            let gcap = join_p(v14_dir, b"reg-env-ro", gcap_b[0..560])
+            let gnv = join_p(v14_dir, b"reg-noverify", gnv_b[0..560])
+            let _ = fs.mkdir_all(gbase); let _ = fs.mkdir_all(gbad); let _ = fs.mkdir_all(gcap); let _ = fs.mkdir_all(gnv)
+            let reg_base_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a - b }\nverify \"v1\"(x: u16, y: u16) {\n  let s: u64 = (x as u64) + (y as u64)\n  verify.invariant(s >= (x as u64), \"ok\")\n}\ntest \"add\" { assert(add(2, 3) == 5) }\nfunc main() -> i32 { return 0 }\n"
+            let _ = fs.write_file(join_p(gbase, b"math.kd", gf_b[0..600]), reg_base_kd)
+            let _ = fs.write_file(join_p(gbad, b"evil_math.kd", gf_b[0..600]), b"// evil\n")
+            let env_ro_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\nfunc main() -> i32 uses /env:ro { let _ = os.env(\"SECRET\"); return 0 }\n"
+            let _ = fs.write_file(join_p(gcap, b"math.kd", gf_b[0..600]), env_ro_kd)
+            let no_ver_kd = b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\nfunc main() -> i32 { return 0 }\n"
+            let _ = fs.write_file(join_p(gnv, b"math.kd", gf_b[0..600]), no_ver_kd)
+
+            var rcs1: [600]u8; var rcs2: [600]u8; var rcs3: [600]u8
+            var rp1 = b_copy(rcs1[0..600], b"gbad="); rp1 = rp1 + b_copy(rcs1[rp1..600], gbad.as_bytes())
+            var rp2 = b_copy(rcs2[0..600], b"envro="); rp2 = rp2 + b_copy(rcs2[rp2..600], gcap.as_bytes())
+            var rp3 = b_copy(rcs3[0..600], b"nover="); rp3 = rp3 + b_copy(rcs3[rp3..600], gnv.as_bytes())
+
+            var pr_g1: [10]str
+            pr_g1[0] = "race"; pr_g1[1] = "--base"; pr_g1[2] = gbase; pr_g1[3] = "--candidate"; pr_g1[4] = str.from_bytes(rcs1[0..rp1])
+            pr_g1[5] = "--pkg"; pr_g1[6] = "math.kd"; pr_g1[7] = "--diff-scope"; pr_g1[8] = "**/math.kd"; pr_g1[9] = "--format=json"
+            if run_cmd(prbot, pr_g1[0..10], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"diff_scope_violated") {
+                return fail("**/math.kd must reject evil_math.kd", g_out[0..out_n])
+            }
+
+            // (4) `--max-cap-delta allow-ro` MUST reject `/env:ro`.
+            var pr_g2: [10]str
+            pr_g2[0] = "race"; pr_g2[1] = "--base"; pr_g2[2] = gbase; pr_g2[3] = "--candidate"; pr_g2[4] = str.from_bytes(rcs2[0..rp2])
+            pr_g2[5] = "--pkg"; pr_g2[6] = "math.kd"; pr_g2[7] = "--max-cap-delta"; pr_g2[8] = "allow-ro"; pr_g2[9] = "--format=json"
+            if run_cmd(prbot, pr_g2[0..10], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"cap_delta_violated") {
+                return fail("allow-ro must reject /env:ro", g_out[0..out_n])
+            }
+
+            // (5) `--require-verify` MUST reject candidate that deletes all verify blocks (0 proved blocks).
+            var pr_g3: [9]str
+            pr_g3[0] = "race"; pr_g3[1] = "--base"; pr_g3[2] = gbase; pr_g3[3] = "--candidate"; pr_g3[4] = str.from_bytes(rcs3[0..rp3])
+            pr_g3[5] = "--pkg"; pr_g3[6] = "math.kd"; pr_g3[7] = "--require-verify"; pr_g3[8] = "--format=json"
+            if run_cmd(prbot, pr_g3[0..9], &mut out_n) == 0 || !b_has(g_out[0..out_n], b"verify_failed") {
+                return fail("--require-verify must reject 0 proved blocks", g_out[0..out_n])
+            }
+
+            // (6) Subdir-only repo `--pkg . --derive-sandbox --agent inu` + `--fork-models harness:` seeing prefix file!
+            var inu_b2: [512]u8
+            var inu2 = os.env("INU_BIN") ?? ""
+            if inu2.len == 0 || !fs.exists(inu2) {
+                inu2 = ""
+                let hm_i = os.env("HOME") ?? ""
+                if hm_i.len > 0 {
+                    let ic1 = join_p(hm_i, b".local/bin/inu", inu_b2[0..512])
+                    if fs.exists(ic1) { inu2 = ic1 }
+                }
+            }
+            if inu2.len > 0 && fs.exists(inu2) {
+                // Build a pure-Kuda harness binary that verifies prefix_only.txt exists (no .sh needed!).
+                var hd_b: [560]u8; var hs_b: [600]u8; var hb_b: [600]u8
+                let hd = join_p(v14_dir, b"pfx-har", hd_b[0..560])
+                let _ = fs.mkdir_all(hd)
+                let hsrc = join_p(hd, b"main.kd", hs_b[0..600])
+                let hbin = join_p(hd, b"chk-pfx-harness", hb_b[0..600])
+                let har_kd = b"pkg main\nfunc main() -> i32 uses /io/stdin:ro, /io/stdout:wo {\n  var buf: [65536]u8\n  let n = io.read_stdin_some(buf[0..65536]) ?? 0usize\n  var saw_ok = false\n  if n >= 10 {\n    for i in 0usize..(n - 9) {\n      if buf[i]==80u8 && buf[i+1]==70u8 && buf[i+2]==88u8 && buf[i+3]==95u8 && buf[i+4]==79u8 && buf[i+5]==75u8 {\n        saw_ok = true; break\n      }\n    }\n  }\n  if saw_ok {\n    println(\"{\\\"final\\\":\\\"prefix verified\\\"}\")\n  } else {\n    println(\"{\\\"argv\\\":[\\\"/bin/sh\\\",\\\"-c\\\",\\\"test -f prefix_only.txt && echo PFX_OK && echo from_harness > har_out.txt\\\"]}\")\n  }\n  return 0\n}\n"
+                let _ = fs.write_file(hsrc, har_kd)
+                var kb_buf2: [512]u8
+                var kbin2 = ""
+                let hm2 = os.env("HOME") ?? ""
+                if hm2.len > 0 {
+                    let hk2 = join_p(hm2, b".local/bin/kuda", kb_buf2[0..512])
+                    if fs.exists(hk2) { kbin2 = hk2 }
+                }
+                if kbin2.len == 0 && fs.exists("/usr/local/bin/kuda") { kbin2 = "/usr/local/bin/kuda" }
+                if kbin2.len > 0 {
+                    var bhar: [7]str
+                    bhar[0] = "-C"; bhar[1] = hd; bhar[2] = kbin2; bhar[3] = "build"; bhar[4] = "main.kd"; bhar[5] = "-o"; bhar[6] = hbin
+                    if !must_ok("compile chk-pfx-harness", "/usr/bin/env", bhar[0..7], &mut out_n) { return 1 }
+
+                    // Test --from-step 1 --fork-models "cmd:...,harness:<hbin>" where step 0 creates prefix_only.txt!
+                    var pfb_b: [560]u8; var pft_b: [580]u8; var fms_b: [640]u8
+                    let pfb = join_p(v14_dir, b"pfx-fork-base", pfb_b[0..560])
+                    let _ = fs.mkdir_all(pfb)
+                    let _ = fs.write_file(join_p(pfb, b"init.txt", gf_b[0..600]), b"hi\n")
+                    let pft = join_p(v14_dir, b"pfx.inu.tape.json", pft_b[0..580])
+                    let _ = fs.write_file(pft, b"{\"format\":\"inu.tape/v1\",\"session\":\"pfx-1\",\"mode\":\"cells\",\"steps\":[{\"index\":0,\"kind\":\"argv\",\"argv\":[\"/bin/sh\",\"-c\",\"echo hi > prefix_only.txt\"],\"exit_code\":0,\"output\":\"\"},{\"index\":1,\"kind\":\"argv\",\"argv\":[\"/bin/true\"],\"exit_code\":0,\"output\":\"\"}]}\n")
+                    var fmp = b_copy(fms_b[0..640], b"cmd:test -f prefix_only.txt,harness:")
+                    fmp = fmp + b_copy(fms_b[fmp..640], hbin.as_bytes())
+                    var rpfk: [9]str
+                    rpfk[0] = "replay"; rpfk[1] = pft; rpfk[2] = "--base"; rpfk[3] = pfb
+                    rpfk[4] = "--from-step"; rpfk[5] = "1"; rpfk[6] = "--fork-models"; rpfk[7] = str.from_bytes(fms_b[0..fmp]); rpfk[8] = "--json"
+                    if !must_ok("v0.14 replay --fork-models harness sees prefix_only.txt", b, rpfk[0..9], &mut out_n) { return 1 }
+                    if !b_has(g_out[0..out_n], b"PFX_OK") || !b_has(g_out[0..out_n], b"har_out.txt") {
+                        return fail("harness fork branch did not see prefix_only.txt or capture real diff", g_out[0..out_n])
+                    }
+
+                    // Test subdir-only repo `prbot race --pkg . --derive-sandbox --agent inu --agent-harness`!
+                    var sbase_b: [560]u8; var ssub_b: [580]u8; var shb_b: [600]u8; var shs_b: [600]u8
+                    let sbase = join_p(v14_dir, b"subdir-base", sbase_b[0..560])
+                    let ssub = join_p(sbase, b"app", ssub_b[0..580])
+                    let _ = fs.mkdir_all(ssub)
+                    let _ = fs.write_file(join_p(ssub, b"main.kd", gf_b[0..600]), b"pkg main\nfunc add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\nfunc main() -> i32 { return 0 }\n")
+                    let shsrc = join_p(hd, b"noop_har.kd", shs_b[0..600])
+                    let shbin = join_p(hd, b"noop-harness", shb_b[0..600])
+                    let _ = fs.write_file(shsrc, b"pkg main\nfunc main() -> i32 uses /io/stdin:ro, /io/stdout:wo {\n  var buf: [4096]u8\n  let _ = io.read_stdin_some(buf[0..4096]) ?? 0usize\n  println(\"{\\\"final\\\":\\\"ok\\\"}\")\n  return 0\n}\n")
+                    bhar[4] = "noop_har.kd"; bhar[6] = shbin
+                    if !must_ok("compile noop-harness", "/usr/bin/env", bhar[0..7], &mut out_n) { return 1 }
+
+                    var pr_ds: [16]str
+                    pr_ds[0] = "race"; pr_ds[1] = "--agent"; pr_ds[2] = "inu"; pr_ds[3] = "--agent-bin"; pr_ds[4] = inu2
+                    pr_ds[5] = "--agent-harness"; pr_ds[6] = shbin; pr_ds[7] = "--base"; pr_ds[8] = sbase
+                    pr_ds[9] = "--candidate"; pr_ds[10] = "a=check subdir"
+                    pr_ds[11] = "--pkg"; pr_ds[12] = "app/main.kd"
+                    pr_ds[13] = "--derive-sandbox"; pr_ds[14] = "--format=json"; pr_ds[15] = "--budget=$0.05"
+                    if !must_ok("v0.14 prbot race --derive-sandbox subdir repo + inu 0.8.0", prbot, pr_ds[0..16], &mut out_n) { return 1 }
+                    if !b_has(g_out[0..out_n], b"\"winner\":\"a\"") || !b_has(g_out[0..out_n], b"\"derived_policy_sha256\":\"") {
+                        return fail("prbot --derive-sandbox subdir repo + inu failed", g_out[0..out_n])
+                    }
+                }
+            }
+        }
     }
 
     println("ALL PURE-KUDA E2E TESTS PASSED")

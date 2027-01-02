@@ -1123,7 +1123,7 @@ func test_v014_wave_a_five_frontiers() -> i32 uses /fs:rw, /rand:ro {
     let fn_part = ui.RenderControlCenterPage(b"GET /forks HTTP/1.1\r\nHost: x\r\nX-Shimu-Nav: 1\r\n\r\n", 21usize, "/forks", &g_ir, b"h14", ".eusocia/runs", 1u64, false, 3i32, &ct, g_unit_html[0..g_unit_html.len], hdr[0..1024], &mut hlen)
     if fn_part == 0 || !cluster.BytesHasSub(g_unit_html[0..fn_part], b"<title>Eusocia Mid-Run Model Forks</title><main id='main'") { return 1526 }
 
-    // 4. Frontier 5: DeltaDB institutional engineering memory + secret scrubbing.
+    // 4. Frontier 5: DeltaDB institutional engineering memory + secret scrubbing (incl. truncated PEM + metadata fields).
     var scrub_out: [512]u8
     let raw_sec = b"err sk-live1234567890abcd and AKIAIOSFODNN7EXAMPLE and ghp_abcdefghij123456 and Bearer eyJhbGciOiJIUzI1NiJ9.payload\nAuthorization: Basic dXNlcjpwYXNz\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----\nok"
     let scn = history.MemoryScrubSecrets(raw_sec, scrub_out[0..512])
@@ -1135,28 +1135,39 @@ func test_v014_wave_a_five_frontiers() -> i32 uses /fs:rw, /rand:ro {
        cluster.BytesHasSub(scrub_out[0..scn], b"MIIEvQIBADAN") {
         return 1527
     }
+    let trunc_pem = b"prefix -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANEAAoIBAQC"
+    let tpn = history.MemoryScrubSecrets(trunc_pem, scrub_out[0..512])
+    if cluster.BytesHasSub(scrub_out[0..tpn], b"MIIEvQ") || cluster.BytesHasSub(scrub_out[0..tpn], b"EAAoIBAQC") {
+        return 1533
+    }
 
     let mdb = "/tmp/eusocia-unit-v14-mem/memory.tbs1"
     let _ = stdfs.RemoveAll("/tmp/eusocia-unit-v14-mem")
     defer { let _ = stdfs.RemoveAll("/tmp/eusocia-unit-v14-mem") }
-    if !history.MemoryIndexPatch(mdb, b"p-1", b"eusocia", b"slice bounds overflow in parser token sk-secret1234567890", b"guard index before slice", b"+if idx < buf.len", b"{\"proved_blocks\":2}", b"kuda") {
+    if !history.MemoryIndexPatch(mdb, b"p-1-sk-secretid1234567890", b"eusocia-ghp_reposecret123456", b"slice bounds overflow in parser token sk-secret1234567890", b"guard index before slice", b"+if idx < buf.len", b"{\"proved_blocks\":2,\"tok\":\"sk-proofsecret1234567890\"}", b"kuda") {
         return 1528
     }
     if !history.MemoryIndexSunset(mdb, b"legacy_etl", b"etl.eus", b"replaced by streaming v2 pipeline", b"stream_v2", b"abc123") {
         return 1529
     }
     let mrn = history.MemoryRecallJSON(mdb, b"bounds overflow", 5usize, g_unit_jbuf[0..g_unit_jbuf.len])
-    if mrn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"\"id\":\"p-1\"") || cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"sk-secret1234567890") {
+    if mrn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"p-1-[REDACTED]") ||
+       cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"sk-secret1234567890") ||
+       cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"secretid1234567890") ||
+       cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"reposecret123456") ||
+       cluster.BytesHasSub(g_unit_jbuf[0..mrn], b"proofsecret1234567890") {
         return 1530
     }
     let mdn = history.MemoryFormatContextMarkdown(mdb, b"bounds overflow", 3usize, g_unit_jbuf[0..g_unit_jbuf.len])
-    if mdn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..mdn], b"Prior Verified Fix: p-1") || cluster.BytesHasSub(g_unit_jbuf[0..mdn], b"sk-secret1234567890") {
+    if mdn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..mdn], b"Prior Verified Fix: p-1-[REDACTED]") || cluster.BytesHasSub(g_unit_jbuf[0..mdn], b"sk-secret1234567890") {
         return 1531
     }
     let msn = history.MemoryStatsJSON(mdb, g_unit_jbuf[0..g_unit_jbuf.len])
     if msn == 0 || !cluster.BytesHasSub(g_unit_jbuf[0..msn], b"\"patch_count\":1") || !cluster.BytesHasSub(g_unit_jbuf[0..msn], b"\"sunset_count\":1") {
         return 1532
     }
+    // Non-regular device path must fail closed immediately in MemoryStatsJSON.
+    if history.MemoryStatsJSON("/dev/zero", g_unit_jbuf[0..g_unit_jbuf.len]) != 0 { return 1534 }
     return 0
 }
 
