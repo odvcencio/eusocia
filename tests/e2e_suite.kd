@@ -12,6 +12,7 @@ import (
 
 var g_out: [262144]u8
 var g_out2: [262144]u8
+var g_huge_txt: [270000]u8
 var g_http: [131072]u8
 var g_body: [65536]u8
 var g_tmp: [256]u8
@@ -3969,6 +3970,85 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
             fc7[4] = "--agent-timeout-ms"; fc7[5] = "50"
             fc7[6] = "--base"; fc7[7] = rbase; fc7[8] = "--candidate"; fc7[9] = "a=x"; fc7[10] = "--format=json"
             if run_cmd(prbot, fc7[0..11], &mut out_n) != 2 { return fail("too-small --agent-timeout-ms should exit 2", g_out[0..out_n]) }
+
+            var fc8: [9]str
+            fc8[0] = "race"; fc8[1] = "--agent"; fc8[2] = "overlay"; fc8[3] = "--egress-url"; fc8[4] = "http://127.0.0.1:8080"
+            fc8[5] = "--base"; fc8[6] = rbase; fc8[7] = "--candidate"; fc8[8] = "a=x"
+            if run_cmd(prbot, fc8[0..9], &mut out_n) != 2 { return fail("overlay + --egress-url should exit 2", g_out[0..out_n]) }
+
+            var fc9: [9]str
+            fc9[0] = "race"; fc9[1] = "--agent"; fc9[2] = "overlay"; fc9[3] = "--agent-timeout-ms"; fc9[4] = "5000"
+            fc9[5] = "--base"; fc9[6] = rbase; fc9[7] = "--candidate"; fc9[8] = "a=x"
+            if run_cmd(prbot, fc9[0..9], &mut out_n) != 2 { return fail("overlay + --agent-timeout-ms should exit 2", g_out[0..out_n]) }
+
+            // (viii) #123 LOW regression: `agent_failed` LogExcerpt keeps TAIL (not head) of >1 KiB output.
+            var tsrc_b: [600]u8; var tbin_b: [600]u8
+            let tsrc = join_p(mdir, b"tail_mock.kd", tsrc_b[0..600])
+            let tbin = join_p(mdir, b"tail-mock", tbin_b[0..600])
+            let tail_kd = b"pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n  for _ in 0usize..80 { println(\"HEAD_NOISE_LINE_0123456789ABCDEF\") }\n  println(\"TAIL_ERR_MARKER_998877\")\n  return 2\n}\n"
+            let _ = fs.write_file(tsrc, tail_kd)
+            var btail: [7]str
+            btail[0] = "-C"; btail[1] = mdir; btail[2] = kuda_b; btail[3] = "build"; btail[4] = "tail_mock.kd"; btail[5] = "-o"; btail[6] = tbin
+            if !must_ok("compile tail-mock", "/usr/bin/env", btail[0..7], &mut out_n) { return 1 }
+            var mt_j: [13]str
+            mt_j[0] = "race"; mt_j[1] = "--agent"; mt_j[2] = "inu"; mt_j[3] = "--agent-bin"; mt_j[4] = tbin
+            mt_j[5] = "--cursor"; mt_j[6] = "--base"; mt_j[7] = rbase
+            mt_j[8] = "--candidate"; mt_j[9] = "a=fix"; mt_j[10] = "--pkg"; mt_j[11] = "math.kd"; mt_j[12] = "--format=json"
+            let _ = run_cmd(prbot, mt_j[0..13], &mut out_n)
+            if !b_has(g_out[0..out_n], b"TAIL_ERR_MARKER_998877") {
+                return fail("agent_failed json LogExcerpt lost trailing error past 1 KiB", g_out[0..out_n])
+            }
+            mt_j[12] = "--format=text"
+            let _ = run_cmd(prbot, mt_j[0..13], &mut out_n)
+            if !b_has(g_out[0..out_n], b"TAIL_ERR_MARKER_998877") {
+                return fail("agent_failed text log lost trailing error past 1 KiB", g_out[0..out_n])
+            }
+        }
+
+        // 17e. #123 MEDIUM regression: >512-line Kuda file (750 lines) emits real unified hunk near line 748,
+        // AND >256 KiB plain-text file emits `diff truncated` (NOT false `Binary file`).
+        var big_base_b: [560]u8; var big_fix_b: [560]u8; var big_races_b: [560]u8; var big_f_b: [600]u8
+        let big_base = join_p(v131_dir, b"big-base", big_base_b[0..560])
+        let big_fix = join_p(v131_dir, b"big-fix", big_fix_b[0..560])
+        let big_races = join_p(v131_dir, b"big-races", big_races_b[0..560])
+        let _ = fs.mkdir_all(big_base); let _ = fs.mkdir_all(big_fix); let _ = fs.mkdir_all(big_races)
+
+        var big_buf: [16384]u8
+        var bp = b_copy(big_buf[0..16384], b"pkg main\n")
+        for pi in 0usize..150 {
+            var pnb: [16]u8
+            let pns = text.FormatU64(pi as u64, pnb[0..16]) ?? b"0"
+            bp = bp + b_copy(big_buf[bp..16384], b"const P")
+            bp = bp + b_copy(big_buf[bp..16384], pns)
+            bp = bp + b_copy(big_buf[bp..16384], b": i64 = 1\n\n\n\n\n")
+        }
+        let bp_bug = bp + b_copy(big_buf[bp..16384], b"func add(a: i64, b: i64) -> i64 { return a - b }\ntest \"add\" { assert(add(2, 3) == 5) }\n")
+        let _ = fs.write_file(join_p(big_base, b"big.kd", big_f_b[0..600]), big_buf[0..bp_bug])
+        let bp_fix = bp + b_copy(big_buf[bp..16384], b"func add(a: i64, b: i64) -> i64 { return a + b }\ntest \"add\" { assert(add(2, 3) == 5) }\n")
+        let _ = fs.write_file(join_p(big_fix, b"big.kd", big_f_b[0..600]), big_buf[0..bp_fix])
+
+        // Also add a >256 KiB plain-text file in big_fix to verify it says `diff truncated` (NOT `Binary file`).
+        for hi in 0usize..270000 {
+            if (hi % 64) == 63 { g_huge_txt[hi] = 10u8 } else { g_huge_txt[hi] = 65u8 }
+        }
+        let _ = fs.write_file(join_p(big_fix, b"large_notes.txt", big_f_b[0..600]), g_huge_txt[0..270000])
+
+        var bc_b: [600]u8
+        var bcp = b_copy(bc_b[0..600], b"bigfix="); bcp = bcp + b_copy(bc_b[bcp..600], big_fix.as_bytes())
+        var pr_big: [12]str
+        pr_big[0] = "race"; pr_big[1] = "--base"; pr_big[2] = big_base
+        pr_big[3] = "--candidate"; pr_big[4] = str.from_bytes(bc_b[0..bcp])
+        pr_big[5] = "--pkg"; pr_big[6] = "big.kd"
+        pr_big[7] = "--races-dir"; pr_big[8] = big_races
+        pr_big[9] = "--budget"; pr_big[10] = "$0.05"
+        pr_big[11] = "--format=json"
+        if !must_ok("prbot race >512-line unified diff + >256KiB text cap", prbot, pr_big[0..12], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"--- a/big.kd") ||
+           !b_has(g_out[0..out_n], b"@@ -74") ||
+           !b_has(g_out[0..out_n], b"+func add(a: i64, b: i64) -> i64 { return a + b }") ||
+           !b_has(g_out[0..out_n], b"diff truncated: large_notes.txt exceeds 256 KiB cap") ||
+           b_has(g_out[0..out_n], b"Binary file large_notes.txt") {
+            return fail(">512-line hunk or >256KiB text truncation check failed", g_out[0..out_n])
         }
     }
 

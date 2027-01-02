@@ -91,13 +91,14 @@ var g_race_tst_hash: [8][64]u8
 var g_race_tape: engine.ParsedTape
 var g_race_tape_json: [262144]u8
 
-// Pure-Kuda unified diff scratch buffers (bounded, zero heap).
-var g_udiff_old: [65536]u8
-var g_udiff_new: [65536]u8
-var g_udiff_ol_s: [512]usize
-var g_udiff_ol_e: [512]usize
-var g_udiff_nl_s: [512]usize
-var g_udiff_nl_e: [512]usize
+// Pure-Kuda unified diff scratch buffers (bounded, zero heap; supports up to 256 KiB / 8192 lines per file).
+const UDIFF_MAX_LINES: usize = 8192
+var g_udiff_old: [262144]u8
+var g_udiff_new: [262144]u8
+var g_udiff_ol_s: [8192]usize
+var g_udiff_ol_e: [8192]usize
+var g_udiff_nl_s: [8192]usize
+var g_udiff_nl_e: [8192]usize
 
 func race_usage() uses /io/stderr:wo {
     eprintln("usage: prbot race --base <dir> --candidate <name>=<overlay-dir|prompt> [--candidate ...] [options]")
@@ -590,8 +591,16 @@ func udiff_has_symlink_component(root: str, rel: []u8) -> bool uses /fs:ro {
     return false
 }
 
-func udiff_read_reg_text(root: str, rel: []u8, mut dst: []mut u8, mut is_bin: &mut bool) -> i64 uses /fs:ro {
+func race_copy_tail(mut dst: []mut u8, src: []u8) -> usize {
+    if src.len <= dst.len {
+        return b_copy(dst, src)
+    }
+    return b_copy(dst, src[src.len - dst.len..src.len])
+}
+
+func udiff_read_reg_text(root: str, rel: []u8, mut dst: []mut u8, mut is_bin: &mut bool, mut too_large: &mut bool) -> i64 uses /fs:ro {
     *is_bin = false
+    *too_large = false
     if udiff_has_symlink_component(root, rel) { return -1 }
     var p_b: [768]u8
     let path = join_p(root, rel, p_b[0..768])
@@ -601,8 +610,17 @@ func udiff_read_reg_text(root: str, rel: []u8, mut dst: []mut u8, mut is_bin: &m
     if fd < 0 { return -1 }
     let sz = fs.fsize(fd) ?? (dst.len as u64 + 1u64)
     if sz > (dst.len as u64) {
+        // Peek the first 4 KiB to distinguish genuinely binary files from large plain-text files.
+        var probe: [4096]u8
+        let pgot = fs.pread(fd, 0u64, probe[0..4096]) ?? 0usize
         fs.close(fd)
-        *is_bin = true
+        for pk in 0usize..pgot {
+            if probe[pk] == 0u8 {
+                *is_bin = true
+                return 0
+            }
+        }
+        *too_large = true
         return 0
     }
     let n = sz as usize
@@ -622,10 +640,15 @@ func udiff_read_reg_text(root: str, rel: []u8, mut dst: []mut u8, mut is_bin: &m
     return n as i64
 }
 
-func udiff_split_lines(buf: []u8, mut ls: []mut usize, mut le: []mut usize) -> usize {
+func udiff_split_lines(buf: []u8, mut ls: []mut usize, mut le: []mut usize, mut truncated: &mut bool) -> usize {
+    *truncated = false
     var cnt = 0usize
     var pos = 0usize
-    while pos < buf.len && cnt < ls.len {
+    while pos < buf.len {
+        if cnt >= ls.len {
+            *truncated = true
+            break
+        }
         let s = pos
         while pos < buf.len && buf[pos] != 10u8 { pos = pos + 1 }
         var e = pos
@@ -848,12 +871,14 @@ func race_build_unified_diff(
         var new_n = 0i64
         var old_bin = false
         var new_bin = false
+        var old_large = false
+        var new_large = false
         if kind == 77u8 || kind == 68u8 {
-            old_n = udiff_read_reg_text(abs_base, rel, g_udiff_old[0..g_udiff_old.len], &mut old_bin)
+            old_n = udiff_read_reg_text(abs_base, rel, g_udiff_old[0..g_udiff_old.len], &mut old_bin, &mut old_large)
             if old_n < 0 { continue }
         }
         if kind == 77u8 || kind == 65u8 {
-            new_n = udiff_read_reg_text(upper_dir, rel, g_udiff_new[0..g_udiff_new.len], &mut new_bin)
+            new_n = udiff_read_reg_text(upper_dir, rel, g_udiff_new[0..g_udiff_new.len], &mut new_bin, &mut new_large)
             if new_n < 0 { continue }
         }
         if old_bin || new_bin {
@@ -862,9 +887,22 @@ func race_build_unified_diff(
             let _ = udiff_append(unified_out, &mut pos, b" differs\n")
             continue
         }
-        let ol_cnt = udiff_split_lines(g_udiff_old[0..old_n as usize], g_udiff_ol_s[0..512], g_udiff_ol_e[0..512])
-        let nl_cnt = udiff_split_lines(g_udiff_new[0..new_n as usize], g_udiff_nl_s[0..512], g_udiff_nl_e[0..512])
+        if old_large || new_large {
+            let _ = udiff_append(unified_out, &mut pos, b"... (diff truncated: ")
+            let _ = udiff_append(unified_out, &mut pos, rel)
+            let _ = udiff_append(unified_out, &mut pos, b" exceeds 256 KiB cap)\n")
+            continue
+        }
+        var old_ltrunc = false
+        var new_ltrunc = false
+        let ol_cnt = udiff_split_lines(g_udiff_old[0..old_n as usize], g_udiff_ol_s[0..UDIFF_MAX_LINES], g_udiff_ol_e[0..UDIFF_MAX_LINES], &mut old_ltrunc)
+        let nl_cnt = udiff_split_lines(g_udiff_new[0..new_n as usize], g_udiff_nl_s[0..UDIFF_MAX_LINES], g_udiff_nl_e[0..UDIFF_MAX_LINES], &mut new_ltrunc)
         udiff_emit_file(rel, kind, g_udiff_old[0..old_n as usize], ol_cnt, g_udiff_new[0..new_n as usize], nl_cnt, unified_out, &mut pos)
+        if old_ltrunc || new_ltrunc {
+            let _ = udiff_append(unified_out, &mut pos, b"... (diff truncated: ")
+            let _ = udiff_append(unified_out, &mut pos, rel)
+            let _ = udiff_append(unified_out, &mut pos, b" exceeds 8192 line cap)\n")
+        }
     }
     return pos
 }
@@ -1174,7 +1212,9 @@ func race_write_ui_record(
 func race_print_compact_log(src: []u8) uses /io/stdout:wo {
     var buf: [256]u8
     var p = 0usize
-    for i in 0usize..src.len {
+    var start = 0usize
+    if src.len > 240 { start = src.len - 240 }
+    for i in start..src.len {
         if p >= 240 { break }
         let c = src[i]
         if c == 10u8 || c == 13u8 || c == 9u8 {
@@ -1582,8 +1622,8 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
         eprintln("prbot race: invalid --agent '{}' (expected overlay or inu)", agent_mode)
         return 2
     }
-    if agent_mode == "overlay" && (agent_backend.len > 0 || agent_harness.len > 0 || agent_model.len > 0 || agent_effort.len > 0 || agent_verify.len > 0 || egress_model_sock.len > 0 || egress_gateway.len > 0 || aws_region.len > 0 || aws_profile.len > 0) {
-        eprintln("prbot race: inu backend/egress/effort flags require --agent inu")
+    if agent_mode == "overlay" && (agent_backend.len > 0 || agent_harness.len > 0 || agent_model.len > 0 || agent_effort.len > 0 || agent_verify.len > 0 || agent_timeout_set || egress_model_sock.len > 0 || egress_gateway.len > 0 || egress_url.len > 0 || aws_region.len > 0 || aws_profile.len > 0) {
+        eprintln("prbot race: inu backend/egress/effort/timeout flags require --agent inu")
         return 2
     }
     if agent_model.len > 0 && str.starts_with(agent_model, "-") {
@@ -1903,7 +1943,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                         g_race_cands[ci].AgentRC = 124
                         let out_s = g_race_inu_out[ci][0..g_race_inu_out_len[ci]]
                         if out_s.len > 0 {
-                            g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], out_s)
+                            g_race_cands[ci].LogLen = race_copy_tail(g_race_cands[ci].LogExcerpt[0..1024], out_s)
                         } else {
                             g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], b"agent exceeded --agent-timeout-ms")
                         }
@@ -1963,7 +2003,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /proc:exec, /cl
                 }
                 if code != 0 || ws_n == 0 {
                     race_set_status(&mut g_race_cands[ci], b"agent_failed")
-                    g_race_cands[ci].LogLen = b_copy(g_race_cands[ci].LogExcerpt[0..1024], out_slice)
+                    g_race_cands[ci].LogLen = race_copy_tail(g_race_cands[ci].LogExcerpt[0..1024], out_slice)
                     let _ = history.Sha256Hex(out_slice, g_race_cands[ci].OutHash[0..64])
                     continue
                 }
