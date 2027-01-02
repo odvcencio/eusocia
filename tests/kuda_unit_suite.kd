@@ -665,10 +665,18 @@ func test_v012_pure_emit_isolation_and_volumes() -> i32 {
     dialect.Reset(&mut g_dialects)
     let opts = compile.CompileOptions.{ AllowSunset: false, TargetName: "kudanetes", HasTarget: true, Caps: target.CapabilitiesFor("kudanetes") }
 
-    // Invalid isolation attribute rejected at compile time (EUS1104).
+    // Invalid isolation and invalid volume/volumes attributes rejected at compile time (EUS1104).
     let bad_iso = b"pipeline \"bad\" {\n  isolation = \"quantum\"\n  exec \"s\" { argv = [\"/bin/true\"] }\n}\n"
     if compile.CompileSource("bad_iso.eus", bad_iso, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
         return 1312
+    }
+    let bad_vol1 = b"pipeline \"badv1\" {\n  volume = \"../escape:/etc:ro\"\n  exec \"s\" { argv = [\"/bin/true\"] }\n}\n"
+    if compile.CompileSource("bad_v1.eus", bad_vol1, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 1322
+    }
+    let bad_vol2 = b"pipeline \"badv2\" {\n  exec \"s\" {\n    volumes = [\"ok:/ok:ro\", \"bad:/mnt:exec\"]\n    argv = [\"/bin/true\"]\n  }\n}\n"
+    if compile.CompileSource("bad_v2.eus", bad_vol2, &mut g_ast, &mut g_ir, &g_dialects, opts, &mut g_diags) {
+        return 1323
     }
 
     // Valid isolation = "cells" + volume/volumes attributes compile and emit cleanly.

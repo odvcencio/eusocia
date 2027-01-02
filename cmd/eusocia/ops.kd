@@ -889,6 +889,10 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
     }
 
     if ws_mode {
+        if ws_name_arg.len > 0 && !engine.ValidWsName(ws_name_arg) {
+            eprintln("eusocia run --ws: invalid workspace name '{}'", ws_name_arg)
+            return 2
+        }
         let cells_bin = engine.FindCellsBin(g_ws_cli_bin[0..512])
         if cells_bin.len == 0 {
             eprintln("eusocia run --ws: `cells` binary not found")
@@ -916,8 +920,13 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
         }
         let wrc = engine.ExecutePlanInWs(cells_bin, wname, &ws_opts, &g_ir, &mut g_run_state, &opts, g_run_out[0..g_run_out.len])
         let dur_ms = ((clock.mono_ns() - t0) / 1000000u64) as i64
+        var apply_err = false
         if wrc == 0 && ws_apply {
-            let _ = engine.WsApply(cells_bin, ws_opts.StateDir, wname, "", g_ws_cli_out[0..g_ws_cli_out.len], &mut wout_n)
+            let arc = engine.WsApply(cells_bin, ws_opts.StateDir, wname, "", g_ws_cli_out[0..g_ws_cli_out.len], &mut wout_n)
+            if arc != 0 {
+                eprintln("eusocia run --ws: cells ws apply failed (rc={}): {}", arc, str.from_bytes(g_ws_cli_out[0..wout_n]))
+                apply_err = true
+            }
         }
         if created_eph && !ws_keep {
             let _ = engine.WsRm(cells_bin, ws_opts.StateDir, wname, g_ws_cli_out[0..g_ws_cli_out.len], &mut wout_n)
@@ -932,6 +941,7 @@ func cmd_run(start_i: usize, argc: usize) -> i32 uses /fs:rw, /proc:exec, /net:r
             dur_ms,
         )
         let _ = history.RecordRunStepsFromState(hist_dir, &g_run_state)
+        if apply_err { return 1 }
         if format == "json" {
             let rn = engine.WriteReceiptJSONWithTarget(&g_run_state, b"cells-ws", g_out[0..g_out.len])
             println("{}", str.from_bytes(g_out[0..rn]))
@@ -1816,35 +1826,74 @@ func cmd_history(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo,
     var limit = 20usize
     var arg1 = ""
     var arg2 = ""
+    var q_buf: [512]u8
+    var q_len = 0usize
+    var flags = true
     while i < argc {
         let arg = os.argv(i)
-        if arg == "--dir" {
+        if flags && arg == "--" {
+            flags = false
             i = i + 1
-            if i >= argc { return 2 }
-            dir = os.argv(i) }
-        else if arg == "--backend" { i = i + 1; if i >= argc { return 2 } }
-        else if arg == "--format" {
-            i = i + 1
-            if i >= argc { return 2 }
-            format = os.argv(i) }
-        else if str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
-        else if arg == "--limit" {
-            i = i + 1
-            if i >= argc { return 2 }
-            let lv = text.ParseInt(os.argv(i).as_bytes()) ?? 20i64
-            if lv > 0 { limit = lv as usize }
-        } else if str.starts_with(arg, "--limit=") {
-            let lv = text.ParseInt(str.slice(arg, 8, arg.len).as_bytes()) ?? 20i64
-            if lv > 0 { limit = lv as usize }
-        } else if arg == "--keep" {
-            i = i + 1
-            if i >= argc { return 2 }
-            let kv = text.ParseInt(os.argv(i).as_bytes()) ?? 10i64
-            if kv >= 0 { keep = kv as usize }
+            continue
         }
-        else if str.starts_with(arg, "-") { let _ = arg }
-        else if arg1.len == 0 { arg1 = arg }
-        else { arg2 = arg }
+        if flags && arg == "--dir" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --dir value"); return 2 }
+            dir = os.argv(i)
+        } else if flags && str.starts_with(arg, "--dir=") {
+            dir = str.slice(arg, 6, arg.len)
+        } else if flags && arg == "--backend" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --backend value"); return 2 }
+        } else if flags && str.starts_with(arg, "--backend=") {
+            let _ = arg
+        } else if flags && arg == "--format" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --format value"); return 2 }
+            format = os.argv(i)
+        } else if flags && str.starts_with(arg, "--format=") {
+            format = str.slice(arg, 9, arg.len)
+        } else if flags && arg == "--limit" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --limit value"); return 2 }
+            var lv = 0i64
+            if !v21_parse_i64_strict(os.argv(i), &mut lv) || lv <= 0 || lv > 64 {
+                eprintln("eusocia history: --limit must be an integer between 1 and 64")
+                return 2
+            }
+            limit = lv as usize
+        } else if flags && str.starts_with(arg, "--limit=") {
+            var lv = 0i64
+            if !v21_parse_i64_strict(str.slice(arg, 8, arg.len), &mut lv) || lv <= 0 || lv > 64 {
+                eprintln("eusocia history: --limit must be an integer between 1 and 64")
+                return 2
+            }
+            limit = lv as usize
+        } else if flags && arg == "--keep" {
+            i = i + 1
+            if i >= argc { eprintln("eusocia history: missing --keep value"); return 2 }
+            var kv = 0i64
+            if !v21_parse_i64_strict(os.argv(i), &mut kv) || kv < 0 {
+                eprintln("eusocia history: --keep must be a non-negative integer")
+                return 2
+            }
+            keep = kv as usize
+        } else if flags && str.starts_with(arg, "--keep=") {
+            var kv = 0i64
+            if !v21_parse_i64_strict(str.slice(arg, 7, arg.len), &mut kv) || kv < 0 {
+                eprintln("eusocia history: --keep must be a non-negative integer")
+                return 2
+            }
+            keep = kv as usize
+        } else if flags && str.starts_with(arg, "-") {
+            eprintln("eusocia history: unknown flag {}", arg)
+            return 2
+        } else {
+            if arg1.len == 0 { arg1 = arg }
+            else if arg2.len == 0 { arg2 = arg }
+            if q_len > 0 && q_len < 512 { q_buf[q_len] = 32u8; q_len = q_len + 1 }
+            q_len = q_len + copy_bytes_into(q_buf[q_len..512], arg.as_bytes())
+        }
         i = i + 1
     }
     if sub == "compact" {
@@ -1853,7 +1902,7 @@ func cmd_history(start_i: usize, argc: usize) -> i32 uses /fs:rw, /io/stdout:wo,
         return 0
     }
     if sub == "search" || sub == "recall" {
-        let n = history.SearchJSONWithLimit(dir, arg1.as_bytes(), limit, g_out[0..g_out.len])
+        let n = history.SearchJSONWithLimit(dir, q_buf[0..q_len], limit, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..n]))
         return 0
     }

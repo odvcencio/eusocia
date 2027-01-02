@@ -408,10 +408,13 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
             continue
         }
 
-        // Fork isolated CoW branch from root workspace.
+        // Fork isolated CoW branch from root workspace using bounded internal branch name
+        // (<root_ws>-c<idx>) so long candidate names never overflow ValidWsName's 64-byte cap.
+        var cidx_b: [16]u8
+        let cidx_s = text.FormatU64(ci as u64, cidx_b[0..16]) ?? b"0"
         var bp = b_copy(g_race_cands[ci].BranchWs[0..128], root_ws.as_bytes())
-        if bp < 128 { g_race_cands[ci].BranchWs[bp] = 45u8; bp = bp + 1 }
-        bp = bp + b_copy(g_race_cands[ci].BranchWs[bp..128], g_race_cands[ci].Name.as_bytes())
+        bp = bp + b_copy(g_race_cands[ci].BranchWs[bp..128], b"-c")
+        bp = bp + b_copy(g_race_cands[ci].BranchWs[bp..128], cidx_s)
         g_race_cands[ci].BranchWsLen = bp
         let branch_ws = str.from_bytes(g_race_cands[ci].BranchWs[0..bp])
 
@@ -542,8 +545,18 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         prov_key.as_bytes(),
         g_race_prov[0..g_race_prov.len],
     )
-    if prov_path.len > 0 && prov_n > 0 {
-        let _ = stdfs.WriteFileAtomic(prov_path, g_race_prov[0..prov_n])
+    var prov_write_ok = true
+    if prov_path.len > 0 {
+        if prov_n == 0 {
+            eprintln("prbot race: failed to serialize provenance receipt")
+            prov_write_ok = false
+        } else {
+            let wr = stdfs.WriteFileAtomic(prov_path, g_race_prov[0..prov_n])
+            if wr.err != 0 || wr.val != prov_n {
+                eprintln("prbot race: failed to write provenance receipt to {} (err={})", prov_path, wr.err)
+                prov_write_ok = false
+            }
+        }
     }
 
     if format == "json" {
@@ -598,6 +611,7 @@ func cmd_race(argc: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /clock:ro, /
         }
     }
 
+    if !prov_write_ok { return 1 }
     if winner_idx >= 0 && str.from_bytes(status_b) == "ok" { return 0 }
     return 1
 }

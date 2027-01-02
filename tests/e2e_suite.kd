@@ -2821,6 +2821,144 @@ func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:r
            !b_has(g_out[0..out_n], b"\"bm25_score\":") {
             return fail("history search missing BM25 sunset match", g_out[0..out_n])
         }
+
+        // 15e. Audit regression tests (MEDIUM #1-#4, LOW #1-#3).
+        // MEDIUM #4: `--dir=...`, multi-word unquoted query, unknown flag & `--limit 0` rejection.
+        var dir_eq_b: [620]u8
+        var dep = b_copy(dir_eq_b[0..620], b"--dir=")
+        dep = dep + b_copy(dir_eq_b[dep..620], hdir.as_bytes())
+        var hs_mw: [6]str
+        hs_mw[0] = "history"; hs_mw[1] = "search"; hs_mw[2] = str.from_bytes(dir_eq_b[0..dep])
+        hs_mw[3] = "legacy"; hs_mw[4] = "refund"; hs_mw[5] = "streaming"
+        if !must_ok("history search --dir= multi-word", b, hs_mw[0..6], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"v2/refund.eus") {
+            return fail("history search --dir= multi-word missed sunset", g_out[0..out_n])
+        }
+        var hs_bad_flag: [4]str
+        hs_bad_flag[0] = "history"; hs_bad_flag[1] = "search"; hs_bad_flag[2] = "--bogus"; hs_bad_flag[3] = "refund"
+        if run_cmd(b, hs_bad_flag[0..4], &mut out_n) == 0 {
+            return fail("history search should reject unknown flag", g_out[0..out_n])
+        }
+        var hs_bad_lim: [5]str
+        hs_bad_lim[0] = "history"; hs_bad_lim[1] = "search"; hs_bad_lim[2] = "--limit"; hs_bad_lim[3] = "0"; hs_bad_lim[4] = "refund"
+        if run_cmd(b, hs_bad_lim[0..5], &mut out_n) == 0 {
+            return fail("history search should reject --limit 0", g_out[0..out_n])
+        }
+
+        // MEDIUM #1: `run --ws-ephemeral --ws-apply` against read-only base fails closed and cleans up ws; invalid `--ws` rejected.
+        var ro_base_b: [560]u8; var ro_state_b: [560]u8
+        let ro_base = join_p(v12_dir, b"ro-base", ro_base_b[0..560])
+        let ro_state = join_p(v12_dir, b"ro-state", ro_state_b[0..560])
+        let _ = fs.mkdir_all(ro_base)
+        let _ = fs.mkdir_all(ro_state)
+        let _ = fs.write_file(join_p(ro_base, b"math.kd", ftmp[0..600]), fixed)
+        let _ = fs.chmod(ro_base, 365usize) // 0555 read-only dir
+        var ro_run: [14]str
+        ro_run[0] = "run"; ro_run[1] = "--ws-ephemeral"; ro_run[2] = "--ws-apply"; ro_run[3] = "--tier=1"; ro_run[4] = "--kuda"
+        ro_run[5] = "--dir"; ro_run[6] = ro_base; ro_run[7] = "--ws-state-dir"; ro_run[8] = ro_state
+        ro_run[9] = "--runs-dir"; ro_run[10] = join_p(ws_dir, b"ro-runs", ftmp[0..600])
+        ro_run[11] = "--history-dir"; ro_run[12] = join_p(ws_dir, b"ro-hist", hdir_runws_b[0..600])
+        ro_run[13] = ws_recipe
+        let ro_rc = run_cmd(b, ro_run[0..14], &mut out_n)
+        let _ = fs.chmod(ro_base, 493usize) // restore 0755 for cleanup
+        if ro_rc == 0 {
+            return fail("run --ws-ephemeral --ws-apply should fail on read-only base dir", g_out[0..out_n])
+        }
+        var ro_ls: [4]str
+        ro_ls[0] = "ws"; ro_ls[1] = "list"; ro_ls[2] = "--state-dir"; ro_ls[3] = ro_state
+        if !must_ok("ws list after failed ws-apply", b, ro_ls[0..4], &mut out_n) { return 1 }
+        if out_n > 0 { return fail("failed --ws-apply leaked ephemeral workspace", g_out[0..out_n]) }
+        var bad_ws_run: [4]str
+        bad_ws_run[0] = "run"; bad_ws_run[1] = "--ws"; bad_ws_run[2] = "../bad"; bad_ws_run[3] = ws_recipe
+        if run_cmd(b, bad_ws_run[0..4], &mut out_n) == 0 {
+            return fail("run --ws ../bad should fail validation", g_out[0..out_n])
+        }
+
+        // MEDIUM #2: `secret(...)` values redacted in local & ws history_steps and BM25 history search.
+        var sec_eus_b: [560]u8; var sec_hdir_b: [560]u8; var sec_rdir_b: [560]u8
+        let sec_eus = join_p(v12_dir, b"sec_hist.eus", sec_eus_b[0..560])
+        let sec_hdir = join_p(v12_dir, b"sec-hist", sec_hdir_b[0..560])
+        let sec_rdir = join_p(v12_dir, b"sec-runs", sec_rdir_b[0..560])
+        let _ = fs.write_file(sec_eus, b"pipeline \"sec_hist\" {\n  exec \"emit_sec\" {\n    env = { EUS_HIST_TEST_SECRET = secret(\"EUS_HIST_TEST_SECRET\") }\n    argv = [\"/bin/sh\", \"-c\", \"echo SECRET_MARK $EUS_HIST_TEST_SECRET\"]\n  }\n}\n")
+        var sr_loc: [9]str
+        sr_loc[0] = "EUS_HIST_TEST_SECRET=EUS_PLAINTEXT_SECRET_7711"; sr_loc[1] = b
+        sr_loc[2] = "run"; sr_loc[3] = "--runs-dir"; sr_loc[4] = sec_rdir
+        sr_loc[5] = "--history-dir"; sr_loc[6] = sec_hdir; sr_loc[7] = "--dir"; sr_loc[8] = v12_dir
+        var sr_loc10: [10]str
+        for ri in 0usize..9 { sr_loc10[ri] = sr_loc[ri] }
+        sr_loc10[9] = sec_eus
+        if !must_ok("run local secret redaction", "/usr/bin/env", sr_loc10[0..10], &mut out_n) { return 1 }
+        if b_has(g_out[0..out_n], b"EUS_PLAINTEXT_SECRET_7711") || !b_has(g_out[0..out_n], b"[REDACTED]") {
+            return fail("local run leaked secret in stdout", g_out[0..out_n])
+        }
+        var sr_ws: [13]str
+        sr_ws[0] = "EUS_HIST_TEST_SECRET=EUS_PLAINTEXT_SECRET_7711"; sr_ws[1] = b
+        sr_ws[2] = "ws"; sr_ws[3] = "exec"; sr_ws[4] = "--tier=1"
+        sr_ws[5] = "--base"; sr_ws[6] = ws_base; sr_ws[7] = "--state-dir"; sr_ws[8] = ws_state
+        sr_ws[9] = "--runs-dir"; sr_ws[10] = sec_rdir; sr_ws[11] = "--history-dir"; sr_ws[12] = sec_hdir
+        var sr_ws14: [14]str
+        for ri in 0usize..13 { sr_ws14[ri] = sr_ws[ri] }
+        sr_ws14[13] = sec_eus
+        if !must_ok("ws exec secret redaction", "/usr/bin/env", sr_ws14[0..14], &mut out_n) { return 1 }
+        if b_has(g_out[0..out_n], b"EUS_PLAINTEXT_SECRET_7711") || !b_has(g_out[0..out_n], b"[REDACTED]") {
+            return fail("ws exec leaked secret in stdout", g_out[0..out_n])
+        }
+        var hs_sec: [5]str
+        hs_sec[0] = "history"; hs_sec[1] = "search"; hs_sec[2] = "--dir"; hs_sec[3] = sec_hdir; hs_sec[4] = "EUS_PLAINTEXT_SECRET_7711"
+        if !must_ok("history search must not find redacted secret", b, hs_sec[0..5], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"matches\":[]") {
+            return fail("history search matched redacted secret!", g_out[0..out_n])
+        }
+        hs_sec[4] = "SECRET_MARK"
+        if !must_ok("history search SECRET_MARK redacted", b, hs_sec[0..5], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"[REDACTED]") || b_has(g_out[0..out_n], b"EUS_PLAINTEXT_SECRET_7711") {
+            return fail("history search SECRET_MARK leaked plaintext secret!", g_out[0..out_n])
+        }
+
+        // MEDIUM #3: Mixed-tier workflow (isolation="vm" -> isolation="cells") succeeds via automatic ws sync.
+        var mix_eus_b: [560]u8
+        let mix_eus = join_p(v12_dir, b"mixed_tier.eus", mix_eus_b[0..560])
+        let _ = fs.write_file(mix_eus, b"pipeline \"mixed_tier\" {\n  cell \"vm_write\" {\n    isolation = \"vm\"\n    argv = [\"/bin/sh\", \"-c\", \"echo FROM_VM_STEP > vm_note.txt\"]\n  }\n  cell \"cells_read\" {\n    after vm_write\n    isolation = \"cells\"\n    argv = [\"/bin/sh\", \"-c\", \"cat vm_note.txt\"]\n  }\n}\n")
+        var mix_ex: [12]str
+        mix_ex[0] = "ws"; mix_ex[1] = "exec"; mix_ex[2] = "--tier=1"
+        mix_ex[3] = "--base"; mix_ex[4] = ws_base; mix_ex[5] = "--state-dir"; mix_ex[6] = ws_state
+        mix_ex[7] = "--dir"; mix_ex[8] = ws_dir; mix_ex[9] = "--format"; mix_ex[10] = "json"
+        mix_ex[11] = mix_eus
+        if !must_ok("ws exec mixed-tier vm -> cells", b, mix_ex[0..12], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"status\":\"ok\"") || !b_has(g_out[0..out_n], b"FROM_VM_STEP") {
+            return fail("mixed-tier vm -> cells failed to propagate vm_note.txt", g_out[0..out_n])
+        }
+
+        // LOW #1 & #2: long candidate name (48 chars) succeeds; unwritable `--provenance` path fails closed.
+        var long_c: [640]u8
+        var lp = b_copy(long_c[0..640], b"very_long_candidate_name_exceeding_forty_chars_1=")
+        lp = lp + b_copy(long_c[lp..640], cgood.as_bytes())
+        var pr_long: [11]str
+        pr_long[0] = "race"; pr_long[1] = "--base"; pr_long[2] = rbase
+        pr_long[3] = "--candidate"; pr_long[4] = str.from_bytes(long_c[0..lp])
+        pr_long[5] = "--pkg"; pr_long[6] = "math.kd"
+        pr_long[7] = "--state-dir"; pr_long[8] = rstate
+        pr_long[9] = "--format"; pr_long[10] = "json"
+        if !must_ok("prbot race long candidate name", prbot, pr_long[0..11], &mut out_n) { return 1 }
+        if !b_has(g_out[0..out_n], b"\"winner\":\"very_long_candidate_name_exceeding_forty_chars_1\"") {
+            return fail("prbot race long candidate name mismatch", g_out[0..out_n])
+        }
+        var pr_badprov: [13]str
+        for ri in 0usize..11 { pr_badprov[ri] = pr_long[ri] }
+        pr_badprov[11] = "--provenance"; pr_badprov[12] = "/nonexistent_dir_xyz_99/prov.json"
+        if run_cmd(prbot, pr_badprov[0..13], &mut out_n) == 0 {
+            return fail("prbot race should fail when --provenance cannot be written", g_out[0..out_n])
+        }
+
+        // LOW #3: `eusocia check` rejects invalid `volume` attribute with EUS1104.
+        var badv_eus_b: [560]u8
+        let badv_eus = join_p(v12_dir, b"bad_vol.eus", badv_eus_b[0..560])
+        let _ = fs.write_file(badv_eus, b"pipeline \"bv\" {\n  volume = \"../escape:/etc:ro\"\n  exec \"s\" { argv = [\"/bin/true\"] }\n}\n")
+        var chk_bv: [2]str
+        chk_bv[0] = "check"; chk_bv[1] = badv_eus
+        if run_cmd(b, chk_bv[0..2], &mut out_n) == 0 {
+            return fail("eusocia check should reject invalid volume spec in .eus", g_out[0..out_n])
+        }
     }
 
     println("ALL PURE-KUDA E2E TESTS PASSED")

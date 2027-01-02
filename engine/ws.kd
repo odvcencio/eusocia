@@ -18,6 +18,8 @@ var g_ws_min_tier_flag: [32]u8
 var g_ws_net_flag: [64]u8
 var g_ws_timeout_buf: [32]u8
 var g_ws_prov_buf: [65536]u8
+var g_ws_sync_out: [4096]u8
+var g_ws_env_bufs: [8][640]u8
 
 struct WsRunOpts {
     Tier: i32,
@@ -322,6 +324,7 @@ func exec_single_node_in_ws(
     cells_bin: str,
     ws_name: str,
     ws_opts: &WsRunOpts,
+    mut staged_vm: &mut bool,
     p: &ir.Program,
     n: &ir.Node,
     st: &mut journal.RunState,
@@ -359,7 +362,37 @@ func exec_single_node_in_ws(
         if iso == "vm" || iso == "tier2" {
             eff_opts.Tier = 2
         } else if iso == "cells" || iso == "cell" {
-            if eff_opts.Tier < 1 { eff_opts.Tier = 1 }
+            eff_opts.Tier = 1
+        }
+    }
+    // Forward explicitly declared step env={...} bindings into the cell sandbox.
+    let env_ex = find_attr(p, n, "env")
+    if env_ex != ir.NONE_IDX && p.Exprs[env_ex as usize].Kind == ir.ExprKind.Record {
+        let rex = p.Exprs[env_ex as usize]
+        var w_slot = 0usize
+        for j in 0u32..rex.RecCount {
+            if eff_opts.ExtraEnvCount < 8 && w_slot < 8 {
+                let me = p.MapExprs[(rex.RecStart + j) as usize]
+                let kbytes = ir.GetBytes(p, me.Key)
+                let vstr = resolve_expr_str(p, st, opts, me.ExprIdx, b"", b"", 0, 0, 0)
+                var ep = copy_b(g_ws_env_bufs[w_slot][0..640], kbytes)
+                if ep < 640 { g_ws_env_bufs[w_slot][ep] = 61u8; ep = ep + 1 }
+                ep = ep + copy_b(g_ws_env_bufs[w_slot][ep..640], vstr.as_bytes())
+                eff_opts.ExtraEnv[eff_opts.ExtraEnvCount] = str.from_bytes(g_ws_env_bufs[w_slot][0..ep])
+                eff_opts.ExtraEnvCount = eff_opts.ExtraEnvCount + 1
+                w_slot = w_slot + 1
+            }
+        }
+    }
+    // Handle mixed-tier transitions (Tier-2 -> Tier-1): fold vmstage -> upper via
+    // `cells ws sync --to=overlay`, falling back monotonically to Tier-2 if sync fails.
+    if eff_opts.Tier < 2 && *staged_vm {
+        var sync_n = 0usize
+        let src = WsSync(cells_bin, eff_opts.StateDir, ws_name, "overlay", g_ws_sync_out[0..4096], &mut sync_n)
+        if src == 0 {
+            *staged_vm = false
+        } else {
+            eff_opts.Tier = 2
         }
     }
     if n.Controls.HasTimeout && n.Controls.TimeoutNs > 0 {
@@ -466,6 +499,10 @@ func exec_single_node_in_ws(
         }
     }
 
+    if eff_opts.Tier >= 2 {
+        *staged_vm = true
+    }
+
     let ni = journal.FindOrAddNode(st, nid)
     st.Nodes[ni].Done = true
     st.Nodes[ni].Started = false
@@ -473,7 +510,8 @@ func exec_single_node_in_ws(
     st.Nodes[ni].Attempts = try_idx
     st.Nodes[ni].CostMicros = step_cost
     st.TotalCostMicros = st.TotalCostMicros + step_cost
-    st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_cmd_out[0..out_len])
+    let safe_out_len = scrub_program_secrets(g_cmd_out[0..g_cmd_out.len], out_len)
+    st.Nodes[ni].StdoutLen = copy_b(st.Nodes[ni].Stdout[0..4096], g_cmd_out[0..safe_out_len])
 
     if !check_budget(p, n, st, step_cost) {
         st.Nodes[ni].StatusLen = copy_b(st.Nodes[ni].Status[0..32], b"domain_failed")
@@ -505,8 +543,10 @@ func ExecutePlanInWs(
     if !journal.AcquireClaim(opts.RunsDir, run_id) {
         return 3
     }
+    collect_all_program_secrets(p)
     let _ = journal.RecordEvent(opts.RunsDir, st, "run_started", b"", b"running", b"cells-ws")
 
+    var staged_vm = ws_opts.Tier >= 2
     var final_rc = 0i32
     var ob = 0usize
     var progress = true
@@ -537,7 +577,7 @@ func ExecutePlanInWs(
                 break
             }
             if !deps_ready { continue }
-            let rc = exec_single_node_in_ws(cells_bin, ws_name, ws_opts, p, &n, st, opts)
+            let rc = exec_single_node_in_ws(cells_bin, ws_name, ws_opts, &mut staged_vm, p, &n, st, opts)
             let ni = journal.FindOrAddNode(st, nid)
             ob = ob + copy_b(stdout_buf[ob..stdout_buf.len], st.Nodes[ni].Stdout[0..st.Nodes[ni].StdoutLen])
             if rc != 0 {

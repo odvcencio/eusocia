@@ -62,6 +62,59 @@ func IsValidIsolation(iso: str) -> bool {
         iso == "vm" || iso == "tier2" || iso == "gvisor" || iso == "sealed"
 }
 
+func vol_spec_has_dotdot(s: []u8) -> bool {
+    if s.len == 0 { return true }
+    var seg_start = 0usize
+    var i = 0usize
+    while i <= s.len {
+        if i == s.len || s[i] == 47u8 {
+            let seg = s[seg_start..i]
+            if seg.len == 2 && seg[0] == 46u8 && seg[1] == 46u8 { return true }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// IsValidVolumeSpec validates `<name>:<mount>[:ro|:rw]` purely (zero capabilities).
+func IsValidVolumeSpec(spec: []u8) -> bool {
+    if spec.len == 0 { return false }
+    var c1: i64 = -1
+    var c2: i64 = -1
+    for i in 0usize..spec.len {
+        if spec[i] == 58u8 {
+            if c1 < 0 { c1 = i as i64 }
+            else if c2 < 0 { c2 = i as i64 }
+            else { return false }
+        }
+    }
+    if c1 <= 0 { return false }
+    let nm = spec[0..c1 as usize]
+    var mt = b""
+    if c2 < 0 {
+        mt = spec[(c1 as usize) + 1..spec.len]
+    } else {
+        mt = spec[(c1 as usize) + 1..c2 as usize]
+        let mode = spec[(c2 as usize) + 1..spec.len]
+        let ok_mode = (mode.len == 2 && mode[0] == 114u8 && (mode[1] == 111u8 || mode[1] == 119u8))
+        if !ok_mode { return false }
+    }
+    if nm.len == 0 || nm.len > 64 { return false }
+    if (nm.len == 1 && nm[0] == 46u8) || (nm.len == 2 && nm[0] == 46u8 && nm[1] == 46u8) { return false }
+    for i in 0usize..nm.len {
+        let c = nm[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+    }
+    if mt.len == 0 || mt.len > 64 || vol_spec_has_dotdot(mt) { return false }
+    for i in 0usize..mt.len {
+        let c = mt[i]
+        if c < 33u8 || c > 126u8 || c == 58u8 || c == 92u8 { return false }
+    }
+    return true
+}
+
 // IsAllowedCoreAttr matches dialect/core/core.go KindSpec attributes.
 func IsAllowedCoreAttr(kind: str, attr: str) -> bool {
     if kind == "matrix" {
