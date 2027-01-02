@@ -14,7 +14,7 @@ import (
     std.text
 )
 
-const VERSION: str = "0.13.0"
+const VERSION: str = "0.13.1"
 const MAX_SOURCE: usize = 8388608
 
 var g_ir: ir.Program
